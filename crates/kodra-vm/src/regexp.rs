@@ -6379,59 +6379,105 @@ impl PrefixClause {
     }
 }
 
+const EMPTY_PREFIX_CLAUSE: PrefixClause = PrefixClause {
+    s0: AsciiSet::EMPTY,
+    s1: AsciiSet::EMPTY,
+    s2: None,
+};
+
 /// Sound prefix summary of the continuation following an AST node (including positive lookaheads,
 /// anchors, and guaranteed-matched non-empty backreferences).
-#[derive(Clone, Debug)]
+/// Inline fixed-size `[PrefixClause; 6]` (0 heap allocations, `Copy`!).
+#[derive(Clone, Copy, Debug)]
 struct FollowSpec {
     can_empty_anywhere: bool,
     allow_eof: bool,
+    num_clauses: u8,
     single: AsciiSet,
-    clauses: Vec<PrefixClause>,
+    clauses: [PrefixClause; 6],
 }
 
 impl FollowSpec {
+    #[inline(always)]
     fn end_of_match() -> Self {
         Self {
             can_empty_anywhere: true,
             allow_eof: true,
+            num_clauses: 0,
             single: AsciiSet::EMPTY,
-            clauses: Vec::new(),
+            clauses: [EMPTY_PREFIX_CLAUSE; 6],
         }
     }
 
+    #[inline(always)]
     fn unknown() -> Self {
         Self {
             can_empty_anywhere: true,
             allow_eof: true,
+            num_clauses: 0,
             single: AsciiSet::ALL,
-            clauses: Vec::new(),
+            clauses: [EMPTY_PREFIX_CLAUSE; 6],
         }
     }
 
+    #[inline(always)]
     fn never() -> Self {
         Self {
             can_empty_anywhere: false,
             allow_eof: false,
+            num_clauses: 0,
             single: AsciiSet::EMPTY,
-            clauses: Vec::new(),
+            clauses: [EMPTY_PREFIX_CLAUSE; 6],
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn single_clause(cl: PrefixClause) -> Self {
+        let mut clauses = [EMPTY_PREFIX_CLAUSE; 6];
+        clauses[0] = cl;
+        Self {
+            can_empty_anywhere: false,
+            allow_eof: false,
+            num_clauses: 1,
+            single: AsciiSet::EMPTY,
+            clauses,
+        }
+    }
+
+    #[inline(always)]
+    fn clauses_slice(&self) -> &[PrefixClause] {
+        &self.clauses[..self.num_clauses as usize]
+    }
+
+    #[inline(always)]
     fn is_never(&self) -> bool {
         !self.can_empty_anywhere
             && !self.allow_eof
             && self.single.is_empty()
-            && self.clauses.is_empty()
+            && self.num_clauses == 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn all_first_bytes(&self) -> AsciiSet {
         let mut s = self.single;
-        for cl in &self.clauses {
+        for cl in self.clauses_slice() {
             s = s.union(cl.s0);
         }
         s
+    }
+
+    #[inline]
+    fn retain_clauses(&mut self, mut pred: impl FnMut(&PrefixClause) -> bool) {
+        let mut write = 0usize;
+        let len = self.num_clauses as usize;
+        for read in 0..len {
+            let cl = self.clauses[read];
+            if pred(&cl) {
+                self.clauses[write] = cl;
+                write += 1;
+            }
+        }
+        self.num_clauses = write as u8;
     }
 
     fn union(mut self, other: Self) -> Self {
@@ -6446,23 +6492,25 @@ impl FollowSpec {
         }
         self.allow_eof |= other.allow_eof;
         self.single = self.single.union(other.single);
-        for cl in other.clauses {
+        for &cl in other.clauses_slice() {
             if cl.s0.diff(self.single).is_empty() {
                 continue;
             }
-            if let Some(existing) = self
-                .clauses
+            let n = self.num_clauses as usize;
+            if let Some(existing) = self.clauses[..n]
                 .iter_mut()
                 .find(|e| e.s1 == cl.s1 || e.s0 == cl.s0)
             {
                 *existing = existing.merge(cl);
-            } else if self.clauses.len() < 6 {
-                self.clauses.push(cl);
+            } else if n < 6 {
+                self.clauses[n] = cl;
+                self.num_clauses = (n + 1) as u8;
             } else {
                 self.single = self.single.union(cl.s0);
             }
         }
-        self.clauses.retain(|cl| !cl.s0.diff(self.single).is_empty());
+        let single = self.single;
+        self.retain_clauses(|cl| !cl.s0.diff(single).is_empty());
         self
     }
 
@@ -6474,40 +6522,32 @@ impl FollowSpec {
             return Self {
                 can_empty_anywhere: false,
                 allow_eof: false,
+                num_clauses: 0,
                 single: prefix_byte,
-                clauses: Vec::new(),
+                clauses: [EMPTY_PREFIX_CLAUSE; 6],
             };
         }
-        if rest.single.is_empty() && !rest.clauses.is_empty() {
-            let mut merged = rest.clauses[0];
-            for &cl in &rest.clauses[1..] {
+        if rest.single.is_empty() && rest.num_clauses > 0 {
+            let rc = rest.clauses_slice();
+            let mut merged = rc[0];
+            for &cl in &rc[1..] {
                 merged = merged.merge(cl);
             }
-            return Self {
-                can_empty_anywhere: false,
-                allow_eof: false,
-                single: AsciiSet::EMPTY,
-                clauses: vec![PrefixClause {
-                    s0: prefix_byte,
-                    s1: merged.s0,
-                    s2: Some(merged.s1),
-                }],
-            };
+            return Self::single_clause(PrefixClause {
+                s0: prefix_byte,
+                s1: merged.s0,
+                s2: Some(merged.s1),
+            });
         }
         let b1 = rest.all_first_bytes();
         if b1.is_empty() {
             return Self::never();
         }
-        Self {
-            can_empty_anywhere: false,
-            allow_eof: false,
-            single: AsciiSet::EMPTY,
-            clauses: vec![PrefixClause {
-                s0: prefix_byte,
-                s1: b1,
-                s2: None,
-            }],
-        }
+        Self::single_clause(PrefixClause {
+            s0: prefix_byte,
+            s1: b1,
+            s2: None,
+        })
     }
 
     /// Rough selectivity score (smaller = tighter stop guard).
@@ -6516,7 +6556,7 @@ impl FollowSpec {
             return u32::MAX;
         }
         let mut score = self.single.count() * 128 + if self.allow_eof { 1 } else { 0 };
-        for cl in &self.clauses {
+        for cl in self.clauses_slice() {
             let mut c0 = cl.s0.count();
             let c1 = cl.s1.count();
             if let Some(s2) = cl.s2 {
@@ -6545,7 +6585,7 @@ fn follow_spec_seq(
 ) -> FollowSpec {
     let (ic, ml, dot_all) = flags;
     match node {
-        Node::Empty | Node::AnchorStart | Node::WordBoundary(_) => rest.clone(),
+        Node::Empty | Node::AnchorStart | Node::WordBoundary(_) => *rest,
         Node::Lookaround {
             positive: false,
             lookbehind: false,
@@ -6553,20 +6593,20 @@ fn follow_spec_seq(
         } => {
             if !rest.can_empty_anywhere {
                 if let Some(neg) = node_single_ascii_set(body, flags, unicode, v_mode) {
-                    let mut out = rest.clone();
+                    let mut out = *rest;
                     out.single = out.single.diff(neg);
-                    for cl in &mut out.clauses {
+                    for cl in &mut out.clauses[..out.num_clauses as usize] {
                         cl.s0 = cl.s0.diff(neg);
                     }
-                    out.clauses.retain(|cl| !cl.s0.is_empty());
+                    out.retain_clauses(|cl| !cl.s0.is_empty());
                     return out;
                 }
             }
-            rest.clone()
+            *rest
         }
         Node::Lookaround {
             lookbehind: true, ..
-        } => rest.clone(),
+        } => *rest,
         Node::Lookaround {
             positive: true,
             lookbehind: false,
@@ -6584,12 +6624,13 @@ fn follow_spec_seq(
                 return FollowSpec::never();
             }
             if bs.can_empty_anywhere {
-                return rest.clone();
+                return *rest;
             }
             if rest.can_empty_anywhere {
                 return FollowSpec {
                     can_empty_anywhere: false,
                     allow_eof: bs.allow_eof && rest.allow_eof,
+                    num_clauses: bs.num_clauses,
                     single: bs.single,
                     clauses: bs.clauses,
                 };
@@ -6598,7 +6639,7 @@ fn follow_spec_seq(
             let mut chosen = if bs.selectivity_score() <= rest.selectivity_score() {
                 bs
             } else {
-                rest.clone()
+                *rest
             };
             chosen.allow_eof = allow_eof;
             chosen
@@ -6608,15 +6649,17 @@ fn follow_spec_seq(
                 FollowSpec {
                     can_empty_anywhere: false,
                     allow_eof: rest.allow_eof,
+                    num_clauses: 0,
                     single: AsciiSet::EMPTY,
-                    clauses: Vec::new(),
+                    clauses: [EMPTY_PREFIX_CLAUSE; 6],
                 }
             } else {
                 FollowSpec {
                     can_empty_anywhere: false,
                     allow_eof: rest.allow_eof,
+                    num_clauses: 0,
                     single: AsciiSet([(1u64 << b'\n') | (1u64 << b'\r'), 0]),
-                    clauses: Vec::new(),
+                    clauses: [EMPTY_PREFIX_CLAUSE; 6],
                 }
             }
         }
@@ -6659,7 +6702,7 @@ fn follow_spec_seq(
             cap_firsts,
         ),
         Node::Seq(xs) => {
-            let mut cur = rest.clone();
+            let mut cur = *rest;
             for x in xs.iter().rev() {
                 cur = follow_spec_seq(x, &cur, flags, unicode, v_mode, cap_firsts);
             }
@@ -6667,7 +6710,7 @@ fn follow_spec_seq(
         }
         Node::Alt(xs) => {
             if xs.is_empty() {
-                return rest.clone();
+                return *rest;
             }
             let mut acc = FollowSpec::never();
             for x in xs {
@@ -6683,19 +6726,19 @@ fn follow_spec_seq(
             body, min, max, ..
         } => {
             if *max == Some(0) {
-                return rest.clone();
+                return *rest;
             }
             if *min == 1 && *max == Some(1) {
                 return follow_spec_seq(body, rest, flags, unicode, v_mode, cap_firsts);
             }
             if *min == 0 {
                 let body_next = if *max == Some(1) {
-                    rest.clone()
+                    *rest
                 } else {
                     FollowSpec::unknown()
                 };
                 let bspec = follow_spec_seq(body, &body_next, flags, unicode, v_mode, cap_firsts);
-                return rest.clone().union(bspec);
+                return rest.union(bspec);
             }
             if *min >= 2 {
                 if let Some(s) = node_single_ascii_set(body, flags, unicode, v_mode) {
@@ -6709,12 +6752,7 @@ fn follow_spec_seq(
                     } else {
                         None
                     };
-                    return FollowSpec {
-                        can_empty_anywhere: false,
-                        allow_eof: false,
-                        single: AsciiSet::EMPTY,
-                        clauses: vec![PrefixClause { s0: s, s1: s, s2 }],
-                    };
+                    return FollowSpec::single_clause(PrefixClause { s0: s, s1: s, s2 });
                 }
             }
             follow_spec_seq(
@@ -6732,8 +6770,9 @@ fn follow_spec_seq(
                     return FollowSpec {
                         can_empty_anywhere: false,
                         allow_eof: false,
+                        num_clauses: 0,
                         single: *s,
-                        clauses: Vec::new(),
+                        clauses: [EMPTY_PREFIX_CLAUSE; 6],
                     };
                 }
             }
@@ -6742,6 +6781,77 @@ fn follow_spec_seq(
         Node::MultiBackref(_) | Node::DecimalEscape(_, _) | Node::NamedBackref(_) => {
             FollowSpec::unknown()
         }
+    }
+}
+
+/// Fast single-pass scan of an AST to detect whether any subtree needs `FollowSpec`
+/// (lazy repeats or alternations) or backreference capture-first tracking.
+fn ast_analyze_compile_needs(node: &Node) -> (bool, bool) {
+    match node {
+        Node::Empty
+        | Node::Char(_)
+        | Node::Dot
+        | Node::CharClass(_)
+        | Node::BuiltinClass(_)
+        | Node::VClass(_)
+        | Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBoundary(_) => (false, false),
+        Node::Backref(_)
+        | Node::MultiBackref(_)
+        | Node::DecimalEscape(_, _)
+        | Node::NamedBackref(_) => (false, true),
+        Node::Group { body, .. }
+        | Node::ModifierGroup { body, .. }
+        | Node::Lookaround { body, .. } => ast_analyze_compile_needs(body),
+        Node::Seq(xs) => {
+            let mut nf = false;
+            let mut br = false;
+            for x in xs {
+                let (a, b) = ast_analyze_compile_needs(x);
+                nf |= a;
+                br |= b;
+                if nf && br {
+                    break;
+                }
+            }
+            (nf, br)
+        }
+        Node::Alt(xs) => {
+            let mut br = false;
+            for x in xs {
+                let (_, b) = ast_analyze_compile_needs(x);
+                br |= b;
+                if br {
+                    break;
+                }
+            }
+            (true, br)
+        }
+        Node::Repeat { body, greedy, .. } => {
+            let (a, b) = ast_analyze_compile_needs(body);
+            (!*greedy || a, b)
+        }
+    }
+}
+
+/// Returns `true` iff `emit_node(node, ...)` can actually consume its `follow_spec` parameter
+/// (only `Node::Alt`, lazy `Node::Repeat`, or wrappers around them).
+#[inline]
+fn node_needs_follow_spec(node: &Node) -> bool {
+    match node {
+        Node::Alt(_) => true,
+        Node::Repeat { greedy: false, .. } => true,
+        Node::Repeat {
+            body,
+            min: 1,
+            max: Some(1),
+            ..
+        }
+        | Node::Group { body, .. }
+        | Node::ModifierGroup { body, .. } => node_needs_follow_spec(body),
+        Node::Seq(xs) => xs.iter().any(node_needs_follow_spec),
+        _ => false,
     }
 }
 
@@ -7057,6 +7167,34 @@ impl LazyStopGuard {
                     self.narrow_b0_union,
                     self.wide_b1_union,
                     self.wide_b2_union,
+                ));
+            }
+        }
+        None
+    }
+
+    /// When wide clauses exist (including 2-byte wide clauses where `!wide_all_have_s2`),
+    /// returns `(fast_skip_set, stop_single, narrow_b0, wide_b1)` where
+    /// `fast_skip_set = body_set \ (stop_single ∪ narrow_b0 ∪ wide_b1)`.
+    /// Every run of bytes in `fast_skip_set` is stop-free except possibly its last byte
+    /// `r_pos - 1` when `hay[r_pos] ∈ wide_b1`.
+    #[inline(always)]
+    pub(crate) fn fast_wide2_inline_sets(
+        &self,
+        body_set: AsciiSet,
+    ) -> Option<(AsciiSet, AsciiSet, AsciiSet, AsciiSet)> {
+        if self.num_clauses > self.num_narrow {
+            let fast = body_set.diff(
+                self.stop_single
+                    .union(self.narrow_b0_union)
+                    .union(self.wide_b1_union),
+            );
+            if !fast.is_empty() {
+                return Some((
+                    fast,
+                    self.stop_single,
+                    self.narrow_b0_union,
+                    self.wide_b1_union,
                 ));
             }
         }
@@ -8447,6 +8585,8 @@ struct AsciiCompiler {
     literal_alts: Vec<LiteralAltData>,
     lazy_guards: Vec<LazyStopGuard>,
     cap_firsts: Vec<Option<AsciiSet>>,
+    ast_needs_follow_spec: bool,
+    ast_has_backrefs: bool,
     in_lookbehind: bool,
     num_loops: usize,
     loop0_simple_unbounded: bool,
@@ -8459,7 +8599,13 @@ struct AsciiCompiler {
 }
 
 impl AsciiCompiler {
-    fn new(unicode: bool, v_mode: bool, num_captures: usize) -> Self {
+    fn new(
+        unicode: bool,
+        v_mode: bool,
+        num_captures: usize,
+        ast_needs_follow_spec: bool,
+        ast_has_backrefs: bool,
+    ) -> Self {
         #[cfg(target_arch = "x86_64")]
         let has_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
         #[cfg(not(target_arch = "x86_64"))]
@@ -8475,7 +8621,13 @@ impl AsciiCompiler {
             swar_blocks: Vec::new(),
             literal_alts: Vec::new(),
             lazy_guards: Vec::new(),
-            cap_firsts: vec![None; num_captures],
+            cap_firsts: if ast_has_backrefs {
+                vec![None; num_captures]
+            } else {
+                Vec::new()
+            },
+            ast_needs_follow_spec,
+            ast_has_backrefs,
             in_lookbehind: false,
             num_loops: 0,
             loop0_simple_unbounded: false,
@@ -8551,64 +8703,124 @@ impl AsciiCompiler {
         match node {
             Node::Empty => {}
             Node::Seq(xs) => {
-                // Precompute suffix follow sets right-to-left
-                let mut follows = vec![FollowSet::END_OF_MATCH; xs.len()];
-                let mut cur = follow;
-                for i in (0..xs.len()).rev() {
-                    follows[i] = cur;
-                    cur = compose_follow(summarize_node(&xs[i], flags, self.unicode, self.v_mode), cur);
+                const SEQ_STACK_MAX: usize = 16;
+                let n = xs.len();
+                // Precompute suffix follow sets right-to-left (stack-backed for `n <= 16`)
+                let mut follows_stack = [FollowSet::END_OF_MATCH; SEQ_STACK_MAX];
+                let mut follows_heap: Vec<FollowSet> = if n > SEQ_STACK_MAX {
+                    vec![FollowSet::END_OF_MATCH; n]
+                } else {
+                    Vec::new()
+                };
+                {
+                    let follows_sl: &mut [FollowSet] = if n > SEQ_STACK_MAX {
+                        &mut follows_heap
+                    } else {
+                        &mut follows_stack[..n]
+                    };
+                    let mut cur = follow;
+                    for i in (0..n).rev() {
+                        follows_sl[i] = cur;
+                        cur = compose_follow(
+                            summarize_node(&xs[i], flags, self.unicode, self.v_mode),
+                            cur,
+                        );
+                    }
                 }
+                let follows: &[FollowSet] = if n > SEQ_STACK_MAX {
+                    &follows_heap
+                } else {
+                    &follows_stack[..n]
+                };
 
-                // Track guaranteed-matched non-empty capture groups left-to-right for backref guards!
-                let saved_caps = self.cap_firsts.clone();
-                let mut caps_after: Vec<Vec<Option<AsciiSet>>> = Vec::with_capacity(xs.len());
-                let mut cur_caps = self.cap_firsts.clone();
-                for x in xs {
-                    if let Node::Group {
-                        index: Some(g),
-                        body,
-                    } = x
-                    {
-                        let idx = *g - 1;
-                        if idx < cur_caps.len() && cur_caps[idx].is_none() {
-                            let bg = compute_start_guard(body, flags, self.unicode, self.v_mode);
-                            if !bg.can_empty_anywhere
-                                && !bg.can_empty_at_eof
-                                && !bg.first_bytes.is_empty()
-                            {
-                                cur_caps[idx] = Some(bg.first_bytes);
+                // Track guaranteed-matched non-empty capture groups ONLY when pattern has backrefs!
+                let track_caps = self.ast_has_backrefs && !self.cap_firsts.is_empty();
+                let mut saved_caps: Vec<Option<AsciiSet>> = Vec::new();
+                let mut caps_after: Vec<Vec<Option<AsciiSet>>> = Vec::new();
+                if track_caps {
+                    saved_caps = self.cap_firsts.clone();
+                    caps_after.reserve(n);
+                    let mut cur_caps = self.cap_firsts.clone();
+                    for x in xs {
+                        if let Node::Group {
+                            index: Some(g),
+                            body,
+                        } = x
+                        {
+                            let idx = *g - 1;
+                            if idx < cur_caps.len() && cur_caps[idx].is_none() {
+                                let bg =
+                                    compute_start_guard(body, flags, self.unicode, self.v_mode);
+                                if !bg.can_empty_anywhere
+                                    && !bg.can_empty_at_eof
+                                    && !bg.first_bytes.is_empty()
+                                {
+                                    cur_caps[idx] = Some(bg.first_bytes);
+                                }
                             }
                         }
+                        caps_after.push(cur_caps.clone());
                     }
-                    caps_after.push(cur_caps.clone());
                 }
 
-                // Precompute sound multi-byte `FollowSpec` right-to-left using `caps_after`!
-                let mut fspecs: Vec<FollowSpec> = vec![FollowSpec::unknown(); xs.len()];
-                let mut cur_spec = follow_spec.clone();
-                for i in (0..xs.len()).rev() {
-                    fspecs[i] = cur_spec.clone();
-                    let caps_here = if i > 0 { &caps_after[i - 1] } else { &saved_caps };
-                    cur_spec = follow_spec_seq(
-                        &xs[i],
-                        &cur_spec,
-                        flags,
-                        self.unicode,
-                        self.v_mode,
-                        caps_here,
-                    );
+                // Precompute sound multi-byte `FollowSpec` right-to-left ONLY if at least one
+                // child in this `Seq` actually consumes `follow_spec` (`Alt` or lazy `Repeat`)!
+                let min_fspec_idx = if self.ast_needs_follow_spec {
+                    xs.iter().position(node_needs_follow_spec)
+                } else {
+                    None
+                };
+                let mut fspecs_stack = [FollowSpec::unknown(); SEQ_STACK_MAX];
+                let mut fspecs_heap: Vec<FollowSpec> = Vec::new();
+                if let Some(first_need) = min_fspec_idx {
+                    if n > SEQ_STACK_MAX {
+                        fspecs_heap = vec![FollowSpec::unknown(); n];
+                    }
+                    let fspecs_sl: &mut [FollowSpec] = if n > SEQ_STACK_MAX {
+                        &mut fspecs_heap
+                    } else {
+                        &mut fspecs_stack[..n]
+                    };
+                    let mut cur_spec = *follow_spec;
+                    let empty_caps: &[Option<AsciiSet>] = &[];
+                    for i in (first_need..n).rev() {
+                        fspecs_sl[i] = cur_spec;
+                        if i > first_need {
+                            let caps_here = if track_caps {
+                                if i > 0 { &caps_after[i - 1] } else { &saved_caps }
+                            } else {
+                                empty_caps
+                            };
+                            cur_spec = follow_spec_seq(
+                                &xs[i],
+                                &cur_spec,
+                                flags,
+                                self.unicode,
+                                self.v_mode,
+                                caps_here,
+                            );
+                        }
+                    }
                 }
+                let fspecs: &[FollowSpec] = if min_fspec_idx.is_none() {
+                    &[]
+                } else if n > SEQ_STACK_MAX {
+                    &fspecs_heap
+                } else {
+                    &fspecs_stack[..n]
+                };
 
                 // Walk items, coalescing consecutive ASCII `Char` nodes into `Literal` / `LiteralIcase`
                 // and folding leading single-byte lookaheads `(?!A)(?!B)C -> C \ (A ∪ B)`!
                 let mut i = 0usize;
                 let mut lit_buf: Vec<u8> = Vec::new();
-                while i < xs.len() {
+                let dummy_spec = FollowSpec::unknown();
+                while i < n {
                     if matches!(xs[i], Node::Lookaround { lookbehind: false, .. }) {
                         let mut j = i;
                         let mut pos_mask = AsciiSet::ALL;
                         let mut neg_mask = AsciiSet::EMPTY;
-                        while j < xs.len() {
+                        while j < n {
                             if let Node::Lookaround {
                                 positive,
                                 lookbehind: false,
@@ -8629,7 +8841,7 @@ impl AsciiCompiler {
                             }
                             break;
                         }
-                        if j > i && j < xs.len() {
+                        if j > i && j < n {
                             if let Some(base) =
                                 node_single_ascii_set(&xs[j], flags, self.unicode, self.v_mode)
                             {
@@ -8644,7 +8856,7 @@ impl AsciiCompiler {
                         if c < 128 {
                             let start = i;
                             lit_buf.clear();
-                            while i < xs.len() {
+                            while i < n {
                                 if let Node::Char(ch) = xs[i] {
                                     if ch < 128 && lit_buf.len() < u16::MAX as usize {
                                         let b = ch as u8;
@@ -8675,15 +8887,24 @@ impl AsciiCompiler {
                             continue;
                         }
                     }
-                    self.cap_firsts = if i > 0 {
-                        caps_after[i - 1].clone()
+                    if track_caps {
+                        self.cap_firsts = if i > 0 {
+                            caps_after[i - 1].clone()
+                        } else {
+                            saved_caps.clone()
+                        };
+                    }
+                    let fspec_i = if i < fspecs.len() {
+                        &fspecs[i]
                     } else {
-                        saved_caps.clone()
+                        &dummy_spec
                     };
-                    self.emit_node(&xs[i], flags, follows[i], &fspecs[i]);
+                    self.emit_node(&xs[i], flags, follows[i], fspec_i);
                     i += 1;
                 }
-                self.cap_firsts = saved_caps;
+                if track_caps {
+                    self.cap_firsts = saved_caps;
+                }
             }
             Node::Alt(xs) => {
                 if xs.is_empty() {
@@ -9023,10 +9244,10 @@ impl AsciiCompiler {
                             let second_cid = if !bspec.can_empty_anywhere
                                 && !bspec.allow_eof
                                 && bspec.single.is_empty()
-                                && !bspec.clauses.is_empty()
+                                && bspec.num_clauses > 0
                             {
                                 let mut s1 = AsciiSet::EMPTY;
-                                for cl in &bspec.clauses {
+                                for cl in bspec.clauses_slice() {
                                     s1 = s1.union(cl.s1);
                                 }
                                 if !s1.is_empty() && !s1.is_all() {
@@ -9508,8 +9729,8 @@ impl AsciiCompiler {
                                 max: max_u32,
                             });
                         } else if !follow_spec.can_empty_anywhere
-                            && !follow_spec.clauses.is_empty()
-                            && follow_spec.clauses.len() <= 6
+                            && follow_spec.num_clauses > 0
+                            && follow_spec.num_clauses <= 6
                             && self.lazy_guards.len() < u16::MAX as usize
                         {
                             let guard_idx = self.lazy_guards.len() as u16;
@@ -9517,7 +9738,7 @@ impl AsciiCompiler {
                                 set,
                                 follow_spec.single,
                                 follow_spec.allow_eof,
-                                &follow_spec.clauses,
+                                follow_spec.clauses_slice(),
                             ));
                             self.code.push(AsciiInst::RepeatClassLazyExt {
                                 cid,
@@ -11639,6 +11860,307 @@ fn build_unique_named_groups(group_names: &[Option<String>]) -> Box<[(Box<str>, 
         .into_boxed_slice()
 }
 
+struct UnicodeCompiled {
+    code: Vec<RxInst>,
+    classes: Vec<CharClassData>,
+    vclasses: Vec<VCharSet>,
+    multi_backrefs: Vec<Vec<usize>>,
+    num_loops: usize,
+    uni_can_memo: bool,
+    fast_path: FastPath,
+}
+
+fn compile_unicode_from_ast(
+    ast: &Node,
+    flags: RegExpFlags,
+    num_captures: usize,
+) -> Result<UnicodeCompiled, String> {
+    let init_flags = (flags.ignore_case, flags.multiline, flags.dot_all);
+    let mut uni_comp = RxCompiler {
+        code: Vec::new(),
+        classes: Vec::new(),
+        vclasses: Vec::new(),
+        multi_backrefs: Vec::new(),
+        num_loops: 0,
+        has_backrefs: false,
+        has_lookaround: false,
+        has_modifiers: false,
+        loop0_simple_unbounded: false,
+    };
+    uni_comp.emit_node(ast, init_flags, false);
+    if uni_comp.code.len() > MAX_REGEXP_CODE || uni_comp.num_loops > MAX_REGEXP_LOOPS {
+        return Err("Regular expression too complex".into());
+    }
+    uni_comp.code.push(RxInst::Match);
+    let uni_can_memo = num_captures == 0
+        && !uni_comp.has_backrefs
+        && !uni_comp.has_lookaround
+        && !uni_comp.has_modifiers
+        && (uni_comp.num_loops == 0
+            || (uni_comp.num_loops == 1 && uni_comp.loop0_simple_unbounded));
+    let fast_path = if num_captures == 0 && !flags.multiline {
+        if let Node::Seq(xs) = ast {
+            if xs.len() == 3
+                && matches!(xs[0], Node::AnchorStart)
+                && matches!(xs[2], Node::AnchorEnd)
+            {
+                if let Node::Repeat {
+                    min: 1,
+                    max: None,
+                    body,
+                    ..
+                } = &xs[1]
+                {
+                    match body.as_ref() {
+                        Node::BuiltinClass(item) => FastPath::AnchoredPlusBuiltin(*item),
+                        Node::CharClass(_) if uni_comp.classes.len() == 1 => {
+                            FastPath::AnchoredPlusClass(0)
+                        }
+                        Node::VClass(_)
+                            if uni_comp.vclasses.len() == 1
+                                && !uni_comp.vclasses[0].has_strings() =>
+                        {
+                            FastPath::AnchoredPlusVClass(0)
+                        }
+                        _ => FastPath::None,
+                    }
+                } else {
+                    FastPath::None
+                }
+            } else {
+                FastPath::None
+            }
+        } else {
+            FastPath::None
+        }
+    } else {
+        FastPath::None
+    };
+    Ok(UnicodeCompiled {
+        code: uni_comp.code,
+        classes: uni_comp.classes,
+        vclasses: uni_comp.vclasses,
+        multi_backrefs: uni_comp.multi_backrefs,
+        num_loops: uni_comp.num_loops,
+        uni_can_memo,
+        fast_path,
+    })
+}
+
+/// Ultra-fast inline ASCII execution kernel for simple single-instruction peephole shapes
+/// (`SingleByte`, `SingleClass`, `AnchoredSingleClass`, `ShortLiteral`, `AnchoredShortLiteral`),
+/// bypassing `ReSharp`, `JIT`, and stack buffers in 4–15 instructions!
+#[derive(Clone, Copy)]
+enum DirectAsciiFast {
+    None,
+    SingleByte(u8),
+    SingleClass(AsciiSet),
+    AnchoredSingleClass { set: AsciiSet, full_cap1: bool },
+    ShortLiteral { bytes: [u8; 8], len: u8 },
+    AnchoredShortLiteral { bytes: [u8; 8], len: u8 },
+}
+
+impl DirectAsciiFast {
+    fn from_ascii_comp(comp: &AsciiCompiler, multiline: bool, num_captures: usize) -> Self {
+        if comp.force_unicode_engine {
+            return Self::None;
+        }
+        let inst_to_set = |inst: AsciiInst| -> Option<AsciiSet> {
+            match inst {
+                AsciiInst::Byte(b) => Some(AsciiSet::from_char(b as u32, false, false)),
+                AsciiInst::ByteIcase(b) => Some(AsciiSet::from_char(b as u32, true, false)),
+                AsciiInst::Class(cid) => Some(comp.classes[cid as usize]),
+                AsciiInst::DotNoNl => Some(AsciiSet::from_dot(false)),
+                AsciiInst::AnyByte => Some(AsciiSet::ALL),
+                AsciiInst::Digit => Some(AsciiSet::digits()),
+                AsciiInst::Space => Some(AsciiSet::space()),
+                AsciiInst::Word => Some(AsciiSet::word()),
+                _ => None,
+            }
+        };
+        let code = &comp.code;
+        match code.as_slice() {
+            [AsciiInst::Byte(b), AsciiInst::Match] if num_captures == 0 => {
+                Self::SingleByte(*b)
+            }
+            [inst, AsciiInst::Match] if num_captures == 0 => {
+                if let AsciiInst::Literal { off, len } = *inst {
+                    let n = len as usize;
+                    if (2..=8).contains(&n) {
+                        let mut bytes = [0u8; 8];
+                        bytes[..n].copy_from_slice(&comp.literals[off as usize..off as usize + n]);
+                        return Self::ShortLiteral { bytes, len: n as u8 };
+                    }
+                    return Self::None;
+                }
+                if let Some(set) = inst_to_set(*inst) {
+                    if !set.is_empty() {
+                        return Self::SingleClass(set);
+                    }
+                }
+                Self::None
+            }
+            [AsciiInst::AnchorStart, inst, AsciiInst::Match]
+                if !multiline && num_captures == 0 =>
+            {
+                if let AsciiInst::Literal { off, len } = *inst {
+                    let n = len as usize;
+                    if (2..=8).contains(&n) {
+                        let mut bytes = [0u8; 8];
+                        bytes[..n].copy_from_slice(&comp.literals[off as usize..off as usize + n]);
+                        return Self::AnchoredShortLiteral { bytes, len: n as u8 };
+                    }
+                    return Self::None;
+                }
+                if let Some(set) = inst_to_set(*inst) {
+                    if !set.is_empty() {
+                        return Self::AnchoredSingleClass {
+                            set,
+                            full_cap1: false,
+                        };
+                    }
+                }
+                Self::None
+            }
+            [AsciiInst::AnchorStart, AsciiInst::SaveStart(0), inst, AsciiInst::SaveEnd(0), AsciiInst::Match]
+                if !multiline && num_captures == 1 =>
+            {
+                if let Some(set) = inst_to_set(*inst) {
+                    if !set.is_empty() {
+                        return Self::AnchoredSingleClass {
+                            set,
+                            full_cap1: true,
+                        };
+                    }
+                }
+                Self::None
+            }
+            _ => Self::None,
+        }
+    }
+
+    /// Returns `Some(res)` when handled directly in O(1)/inline loop, or `None` to delegate
+    /// long unanchored class scans (`>= 24B`) to AVX2/SSSE3 `ReSharp` / `find_first_in_set`.
+    #[inline(always)]
+    fn try_match_bounds(
+        &self,
+        hay: &[u8],
+        start: usize,
+        sticky: bool,
+    ) -> Option<Option<(usize, usize)>> {
+        let len = hay.len();
+        match *self {
+            Self::None => None,
+            Self::SingleByte(b) => {
+                if sticky {
+                    return Some(
+                        (start < len && unsafe { *hay.get_unchecked(start) } == b)
+                            .then_some((start, start + 1)),
+                    );
+                }
+                let rem = len - start;
+                if rem < 16 {
+                    let mut i = start;
+                    while i < len {
+                        if unsafe { *hay.get_unchecked(i) } == b {
+                            return Some(Some((i, i + 1)));
+                        }
+                        i += 1;
+                    }
+                    return Some(None);
+                }
+                Some(find_byte_swar(&hay[start..], b).map(|rel| {
+                    let p = start + rel;
+                    (p, p + 1)
+                }))
+            }
+            Self::SingleClass(set) => {
+                if sticky {
+                    return Some(
+                        (start < len && set.contains(unsafe { *hay.get_unchecked(start) }))
+                            .then_some((start, start + 1)),
+                    );
+                }
+                let rem = len - start;
+                if rem >= 24 {
+                    return None;
+                }
+                let mut i = start;
+                while i < len {
+                    if set.contains(unsafe { *hay.get_unchecked(i) }) {
+                        return Some(Some((i, i + 1)));
+                    }
+                    i += 1;
+                }
+                Some(None)
+            }
+            Self::AnchoredSingleClass { set, .. } => {
+                if start != 0 || len == 0 {
+                    return Some(None);
+                }
+                Some(set.contains(unsafe { *hay.get_unchecked(0) }).then_some((0, 1)))
+            }
+            Self::ShortLiteral { bytes, len: llen } => {
+                let n = llen as usize;
+                if sticky {
+                    if start + n > len {
+                        return Some(None);
+                    }
+                    let ok = if n == 2 {
+                        unsafe {
+                            *hay.get_unchecked(start) == bytes[0]
+                                && *hay.get_unchecked(start + 1) == bytes[1]
+                        }
+                    } else {
+                        unsafe { hay.get_unchecked(start..start + n) == &bytes[..n] }
+                    };
+                    return Some(ok.then_some((start, start + n)));
+                }
+                if start + n > len {
+                    return Some(None);
+                }
+                let b0 = bytes[0];
+                let b1 = bytes[1];
+                let limit = len - n + 1;
+                if limit - start < 24 {
+                    let mut i = start;
+                    while i < limit {
+                        if unsafe {
+                            *hay.get_unchecked(i) == b0 && *hay.get_unchecked(i + 1) == b1
+                        } && (n == 2 || unsafe { hay.get_unchecked(i + 2..i + n) == &bytes[2..n] })
+                        {
+                            return Some(Some((i, i + n)));
+                        }
+                        i += 1;
+                    }
+                    return Some(None);
+                }
+                let mut i = start;
+                while i < limit {
+                    let Some(rel) = find_byte_swar(&hay[i..limit], b0) else {
+                        return Some(None);
+                    };
+                    let hit = i + rel;
+                    if unsafe { *hay.get_unchecked(hit + 1) == b1 }
+                        && (n == 2 || unsafe { hay.get_unchecked(hit + 2..hit + n) == &bytes[2..n] })
+                    {
+                        return Some(Some((hit, hit + n)));
+                    }
+                    i = hit + 1;
+                }
+                Some(None)
+            }
+            Self::AnchoredShortLiteral { bytes, len: llen } => {
+                let n = llen as usize;
+                if start != 0 || len < n {
+                    return Some(None);
+                }
+                Some((unsafe { hay.get_unchecked(..n) } == &bytes[..n]).then_some((0, n)))
+            }
+        }
+    }
+}
+
 pub struct CompiledRegexInner {
     pub compiled_id: u64,
     pub flags: RegExpFlags,
@@ -11674,22 +12196,22 @@ pub struct CompiledRegexInner {
     pub(crate) ascii_deterministic: bool,
     ascii_can_memo: bool,
     prefilter: Prefilter,
+    direct_fast: DirectAsciiFast,
     start_guard_first: AsciiSet,
+    start_guard_second: AsciiSet,
     start_guard_allow_eof: bool,
     has_start_guard: bool,
-    // Full Unicode engine
-    code: Vec<RxInst>,
-    classes: Vec<CharClassData>,
-    vclasses: Vec<VCharSet>,
-    multi_backrefs: Vec<Vec<usize>>,
-    num_loops: usize,
-    uni_can_memo: bool,
-    fast_path: FastPath,
+    has_second_guard: bool,
+    // Full Unicode engine (lazily compiled on first non-ASCII haystack unless `force_unicode_engine`)
+    unicode_compiled: OnceCell<Box<UnicodeCompiled>>,
     anchored_start_unicode: bool,
     /// Optional v0.6 `RE#` symbolic-derivative / lazy-DFA + SIMD linear engine.
     resharp: Option<crate::regexp_resharp::ReSharpEngine>,
     /// Lazy native x86-64 RegExp JIT (`kodra-x64`) compiled once hot (`JIT_COMPILE_THRESHOLD`).
     jit_hits: Cell<u8>,
+    /// Consecutive matching callback-`.replace()` streak for adaptive `str_replace_fast_jit` gating
+    /// (packs in existing padding next to `jit_hits` — 0 extra struct bytes!).
+    pub(crate) cb_replace_match_streak: Cell<u8>,
     jit_compiled: OnceCell<Option<Arc<crate::regexp_jit::CompiledJitRegex>>>,
     /// Optional `(pattern, semantic_flags_bits)` key for process-wide RegExp JIT deduplication.
     pub(crate) source_key: Option<(Box<str>, u8)>,
@@ -11911,6 +12433,25 @@ impl CompiledRegex {
         Ok(res)
     }
 
+    /// Look up an already-compiled regex in the thread-local cache without compiling on miss.
+    #[inline]
+    pub fn lookup_cached(pattern: &str, flags_str: &str) -> Option<Self> {
+        REGEX_CACHE.with(|cell| cell.borrow_mut().lookup_clone(pattern, flags_str))
+    }
+
+    /// Validate ECMA-262 RegExp syntax and flags WITHOUT compiling ASCII/Unicode/RE# engines!
+    /// Returns canonical sorted flags on success (for lazy `new RegExp(pat, flags)` construction).
+    pub fn validate_syntax_only(pattern: &str, flags_str: &str) -> Result<Box<str>, String> {
+        if pattern.len() > MAX_REGEXP_PATTERN_CHARS * 4
+            || pattern.chars().count() > MAX_REGEXP_PATTERN_CHARS
+        {
+            return Err("Regular expression pattern too large".into());
+        }
+        let flags = RegExpFlags::parse(flags_str)?;
+        let (_ast, _num_captures, _group_names) = RxParser::new(pattern, flags).parse()?;
+        Ok(flags.canonical().into_boxed_str())
+    }
+
     /// Compile (or fetch from thread-local cache) a regular expression.
     pub fn compile(pattern: &str, flags_str: &str) -> Result<Self, String> {
         if let Some(c) = REGEX_CACHE.with(|cell| cell.borrow_mut().lookup_clone(pattern, flags_str)) {
@@ -11942,8 +12483,15 @@ impl CompiledRegex {
         let requires_non_ascii =
             node_requires_non_ascii(&ast, flags.ignore_case, is_unicode, flags.unicode_sets);
         let single_bmp_class = extract_single_bmp_class(&ast, flags.ignore_case);
+        let (ast_needs_follow_spec, ast_has_backrefs) = ast_analyze_compile_needs(&ast);
         // 1. Compile ASCII fast bytecode + peephole superinstruction fusion
-        let mut ascii_comp = AsciiCompiler::new(is_unicode, flags.unicode_sets, num_captures);
+        let mut ascii_comp = AsciiCompiler::new(
+            is_unicode,
+            flags.unicode_sets,
+            num_captures,
+            ast_needs_follow_spec,
+            ast_has_backrefs,
+        );
         ascii_comp.emit_node(
             &ast,
             init_flags,
@@ -11956,10 +12504,50 @@ impl CompiledRegex {
         ascii_comp.code.push(AsciiInst::Match);
         ascii_comp.optimize_peephole(anchored_start_unicode);
         let prefilter = ascii_comp.build_prefilter(&ast, init_flags, num_captures);
+        let direct_fast = DirectAsciiFast::from_ascii_comp(&ascii_comp, flags.multiline, num_captures);
         let start_guard = compute_start_guard(&ast, init_flags, is_unicode, flags.unicode_sets);
         let has_start_guard = start_guard.is_useful();
         let start_guard_first = start_guard.first_bytes;
         let start_guard_allow_eof = start_guard.can_empty_at_eof;
+        // Sound 2-byte prefix guard for anchored/sticky patterns (rejects e.g. `"hello"`/`"with"`
+        // against `/^(?:https?:\/\/|www\.|mailto:|xmpp:)/` at byte 1 before ever calling DFA/JIT!).
+        let (has_second_guard, start_guard_second) = if has_start_guard
+            && !start_guard_allow_eof
+            && !ascii_comp.force_unicode_engine
+            && (flags.sticky
+                || matches!(
+                    prefilter,
+                    Prefilter::AnchoredStart | Prefilter::AnchoredStartMl
+                ))
+        {
+                let spec = follow_spec_seq(
+                    &ast,
+                    &FollowSpec::end_of_match(),
+                    init_flags,
+                    is_unicode,
+                    flags.unicode_sets,
+                    &[],
+                );
+                if !spec.can_empty_anywhere
+                    && !spec.allow_eof
+                    && spec.single.is_empty()
+                    && spec.num_clauses > 0
+                {
+                    let mut s1 = AsciiSet::EMPTY;
+                    for cl in spec.clauses_slice() {
+                        s1 = s1.union(cl.s1);
+                    }
+                    if !s1.is_empty() && !s1.is_all() {
+                        (true, s1)
+                    } else {
+                        (false, AsciiSet::ALL)
+                    }
+                } else {
+                    (false, AsciiSet::ALL)
+                }
+            } else {
+                (false, AsciiSet::ALL)
+            };
         let ascii_deterministic = !ascii_comp.has_backtracking;
         let ascii_can_memo = !ascii_comp.has_backrefs
             && !ascii_comp.has_lookbehind
@@ -11967,68 +12555,14 @@ impl CompiledRegex {
                 || (ascii_comp.num_loops == 1 && ascii_comp.loop0_simple_unbounded));
         let force_unicode_engine = ascii_comp.force_unicode_engine;
 
-        // 2. Compile full Unicode bytecode (for non-ASCII input strings & lookbehind/v-strings)
-        let mut uni_comp = RxCompiler {
-            code: Vec::new(),
-            classes: Vec::new(),
-            vclasses: Vec::new(),
-            multi_backrefs: Vec::new(),
-            num_loops: 0,
-            has_backrefs: false,
-            has_lookaround: false,
-            has_modifiers: false,
-            loop0_simple_unbounded: false,
-        };
-        uni_comp.emit_node(&ast, init_flags, false);
-        if uni_comp.code.len() > MAX_REGEXP_CODE || uni_comp.num_loops > MAX_REGEXP_LOOPS {
-            return Err("Regular expression too complex".into());
+        // 2. Full Unicode bytecode: compile eagerly ONLY if needed on ASCII (`force_unicode_engine`)
+        // or if pattern exceeds cacheable length (where `source_key` isn't stored). Otherwise build
+        // lazily via `OnceCell` on first non-ASCII input!
+        let unicode_compiled = OnceCell::new();
+        if force_unicode_engine || pattern.len() > MAX_CACHEABLE_PATTERN_BYTES {
+            let uc = compile_unicode_from_ast(&ast, flags, num_captures)?;
+            let _ = unicode_compiled.set(Box::new(uc));
         }
-        uni_comp.code.push(RxInst::Match);
-        let uni_can_memo = num_captures == 0
-            && !uni_comp.has_backrefs
-            && !uni_comp.has_lookaround
-            && !uni_comp.has_modifiers
-            && (uni_comp.num_loops == 0
-                || (uni_comp.num_loops == 1 && uni_comp.loop0_simple_unbounded));
-
-        let fast_path = if num_captures == 0 && !flags.multiline {
-            if let Node::Seq(ref xs) = ast {
-                if xs.len() == 3
-                    && matches!(xs[0], Node::AnchorStart)
-                    && matches!(xs[2], Node::AnchorEnd)
-                {
-                    if let Node::Repeat {
-                        min: 1,
-                        max: None,
-                        ref body,
-                        ..
-                    } = xs[1]
-                    {
-                        match body.as_ref() {
-                            Node::BuiltinClass(item) => FastPath::AnchoredPlusBuiltin(*item),
-                            Node::CharClass(_) if uni_comp.classes.len() == 1 => {
-                                FastPath::AnchoredPlusClass(0)
-                            }
-                            Node::VClass(_)
-                                if uni_comp.vclasses.len() == 1
-                                    && !uni_comp.vclasses[0].has_strings() =>
-                            {
-                                FastPath::AnchoredPlusVClass(0)
-                            }
-                            _ => FastPath::None,
-                        }
-                    } else {
-                        FastPath::None
-                    }
-                } else {
-                    FastPath::None
-                }
-            } else {
-                FastPath::None
-            }
-        } else {
-            FastPath::None
-        };
 
         let ascii_anchored_entry_pc = if matches!(prefilter, Prefilter::AnchoredStart)
             && matches!(ascii_comp.code.first(), Some(AsciiInst::AnchorStart))
@@ -12109,19 +12643,17 @@ impl CompiledRegex {
             ascii_deterministic,
             ascii_can_memo,
             prefilter,
+            direct_fast,
             start_guard_first,
+            start_guard_second,
             start_guard_allow_eof,
             has_start_guard,
-            code: uni_comp.code,
-            classes: uni_comp.classes,
-            vclasses: uni_comp.vclasses,
-            multi_backrefs: uni_comp.multi_backrefs,
-            num_loops: uni_comp.num_loops,
-            uni_can_memo,
-            fast_path,
+            has_second_guard,
+            unicode_compiled,
             anchored_start_unicode,
             resharp,
             jit_hits: Cell::new(0),
+            cb_replace_match_streak: Cell::new(0),
             jit_compiled: OnceCell::new(),
             source_key,
         })))
@@ -12129,6 +12661,41 @@ impl CompiledRegex {
 }
 
 impl CompiledRegexInner {
+    #[inline(always)]
+    fn get_or_compile_unicode(&self) -> &UnicodeCompiled {
+        if let Some(uc) = self.unicode_compiled.get() {
+            return uc;
+        }
+        self.compile_unicode_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_unicode_cold(&self) -> &UnicodeCompiled {
+        let pat = self
+            .source_key
+            .as_ref()
+            .expect("large regex must precompile UnicodeCompiled")
+            .0
+            .as_ref();
+        let uc = match RxParser::new(pat, self.flags)
+            .parse()
+            .and_then(|(ast, nc, _)| compile_unicode_from_ast(&ast, self.flags, nc))
+        {
+            Ok(uc) => uc,
+            Err(_) => UnicodeCompiled {
+                code: vec![RxInst::Char(u32::MAX)],
+                classes: Vec::new(),
+                vclasses: Vec::new(),
+                multi_backrefs: Vec::new(),
+                num_loops: 0,
+                uni_can_memo: false,
+                fast_path: FastPath::None,
+            },
+        };
+        let _ = self.unicode_compiled.set(Box::new(uc));
+        self.unicode_compiled.get().unwrap()
+    }
     #[inline(always)]
     pub fn has_named_groups(&self) -> bool {
         self.has_named
@@ -12179,7 +12746,8 @@ impl CompiledRegexInner {
         // Fast path for whole-string anchored class patterns (`^\S+$`, `^\p{Assigned}+$`, etc.)
         // with ZERO `InputText` allocation!
         if uni {
-            match self.fast_path {
+            let uc = self.get_or_compile_unicode();
+            match uc.fast_path {
                 FastPath::AnchoredPlusBuiltin(item) => {
                     if start_u16 != 0 || src.is_empty() {
                         return None;
@@ -12199,7 +12767,7 @@ impl CompiledRegexInner {
                         return None;
                     }
                     let ic = self.flags.ignore_case;
-                    let cls = &self.classes[cid];
+                    let cls = &uc.classes[cid];
                     let mut u16_len = 0usize;
                     for ch in src.chars() {
                         if !cls.matches(ch as u32, ic, uni, v_mode) {
@@ -12213,7 +12781,7 @@ impl CompiledRegexInner {
                     if start_u16 != 0 || src.is_empty() {
                         return None;
                     }
-                    let vcls = &self.vclasses[vid];
+                    let vcls = &uc.vclasses[vid];
                     let mut u16_len = 0usize;
                     for ch in src.chars() {
                         if !vcls.matches_cp(ch as u32) {
@@ -12244,14 +12812,24 @@ impl CompiledRegexInner {
     // ASCII Fast Execution Path (Zero Heap Allocation!)
     // ========================================================================
 
-    /// O(1) anchored/sticky first-byte & EOF rejection before entering RE# or NFA/det engines.
+    /// O(1) anchored/sticky 1- and 2-byte & EOF rejection before entering RE# or NFA/det engines.
     #[inline(always)]
     fn start_guard_rejects(&self, bytes: &[u8], pos: usize) -> bool {
         if !self.has_start_guard {
             return false;
         }
-        if pos < bytes.len() {
-            !self.start_guard_first.contains(bytes[pos])
+        let len = bytes.len();
+        if pos < len {
+            if !self.start_guard_first.contains(unsafe { *bytes.get_unchecked(pos) }) {
+                return true;
+            }
+            if self.has_second_guard {
+                return pos + 1 >= len
+                    || !self
+                        .start_guard_second
+                        .contains(unsafe { *bytes.get_unchecked(pos + 1) });
+            }
+            false
         } else {
             !self.start_guard_allow_eof
         }
@@ -12352,6 +12930,7 @@ impl CompiledRegexInner {
     ) -> Result<bool, usize> {
         let len = bytes.len();
         let budget = crate::regexp_jit::DEFAULT_JIT_STEP_BUDGET;
+        let caps_ptr = caps_out.as_mut_ptr();
         if sticky {
             let rc = jit.exec_at(bytes, start_pos, caps_out, budget, true);
             return if rc > 0 {
@@ -12362,35 +12941,143 @@ impl CompiledRegexInner {
                 Err(start_pos)
             };
         }
-        match self.prefilter {
-            Prefilter::AnchoredStart => {
-                if start_pos != 0 {
-                    return Ok(false);
-                }
-                let rc = jit.exec_at(bytes, 0, caps_out, budget, true);
-                if rc > 0 {
-                    Ok(true)
-                } else if rc == 0 {
-                    Ok(false)
-                } else {
-                    Err(0)
-                }
+        if matches!(self.prefilter, Prefilter::AnchoredStart) {
+            if start_pos != 0 {
+                return Ok(false);
             }
-            Prefilter::AnchoredStartMl => {
-                let mut pos = if start_pos == 0
-                    || bytes[start_pos - 1] == b'\n'
-                    || bytes[start_pos - 1] == b'\r'
-                {
-                    start_pos
-                } else {
-                    let Some(next) = next_ml_line_start(bytes, start_pos) else {
-                        return Ok(false);
+            let rc = jit.exec_at(bytes, 0, caps_out, budget, true);
+            return if rc > 0 {
+                Ok(true)
+            } else if rc == 0 {
+                Ok(false)
+            } else {
+                Err(0)
+            };
+        }
+        if matches!(
+            self.prefilter,
+            Prefilter::WholeLiteralThenDigits { .. }
+                | Prefilter::WholeLiteralThenCapDigits { .. }
+        ) {
+            return Err(start_pos);
+        }
+        // Acquire `JIT_BT_SLOT` ONCE outside the candidate loop!
+        let Some(res) = jit.with_bt_slot(|bt_ptr| {
+            let exec_cand = |pos: usize| -> i32 {
+                unsafe { jit.exec_at_with_bt_ptr(bytes, pos, caps_ptr, bt_ptr, budget, true) }
+            };
+            match self.prefilter {
+                Prefilter::AnchoredStart => unreachable!(),
+                Prefilter::AnchoredStartMl => {
+                    let mut pos = if start_pos == 0
+                        || bytes[start_pos - 1] == b'\n'
+                        || bytes[start_pos - 1] == b'\r'
+                    {
+                        start_pos
+                    } else {
+                        let Some(next) = next_ml_line_start(bytes, start_pos) else {
+                            return Ok(false);
+                        };
+                        next
                     };
-                    next
-                };
-                loop {
-                    if !self.start_guard_rejects(bytes, pos) {
-                        let rc = jit.exec_at(bytes, pos, caps_out, budget, true);
+                    loop {
+                        if !self.start_guard_rejects(bytes, pos) {
+                            let rc = exec_cand(pos);
+                            if rc > 0 {
+                                return Ok(true);
+                            }
+                            if rc < 0 {
+                                return Err(pos);
+                            }
+                        }
+                        if pos >= len {
+                            break;
+                        }
+                        let Some(next) = next_ml_line_start(bytes, pos) else {
+                            break;
+                        };
+                        pos = next;
+                    }
+                    Ok(false)
+                }
+                Prefilter::WholeLiteralThenDigits { .. }
+                | Prefilter::WholeLiteralThenCapDigits { .. } => unreachable!(),
+                Prefilter::LiteralPrefix {
+                    off,
+                    len: llen,
+                    rare_idx,
+                    rare_byte,
+                    rare_exact,
+                    rare2_idx,
+                    rare2_byte,
+                    rare2_exact,
+                    ic,
+                    ..
+                } => {
+                    let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
+                    let mut search = start_pos;
+                    while let Some(hit) = find_literal_rare(
+                        bytes,
+                        search,
+                        needle,
+                        rare_idx as usize,
+                        rare_byte,
+                        rare_exact,
+                        rare2_idx as usize,
+                        rare2_byte,
+                        rare2_exact,
+                        ic,
+                    ) {
+                        let rc = exec_cand(hit);
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(hit);
+                        }
+                        search = hit + 1;
+                    }
+                    Ok(false)
+                }
+                Prefilter::SingleByte(b) => {
+                    let mut search = start_pos;
+                    while search < len {
+                        let Some(rel) = find_byte_swar(&bytes[search..], b) else {
+                            return Ok(false);
+                        };
+                        let hit = search + rel;
+                        let rc = exec_cand(hit);
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(hit);
+                        }
+                        search = hit + 1;
+                    }
+                    Ok(false)
+                }
+                Prefilter::FirstBytes(set, kind) => {
+                    let mut pos = start_pos;
+                    while pos < len {
+                        let Some(rel) = find_first_in_set(&bytes[pos..], set, kind) else {
+                            return Ok(false);
+                        };
+                        let hit = pos + rel;
+                        let rc = exec_cand(hit);
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(hit);
+                        }
+                        pos = hit + 1;
+                    }
+                    Ok(false)
+                }
+                Prefilter::None => {
+                    for pos in start_pos..=len {
+                        let rc = exec_cand(pos);
                         if rc > 0 {
                             return Ok(true);
                         }
@@ -12398,109 +13085,18 @@ impl CompiledRegexInner {
                             return Err(pos);
                         }
                     }
-                    if pos >= len {
-                        break;
-                    }
-                    let Some(next) = next_ml_line_start(bytes, pos) else {
-                        break;
-                    };
-                    pos = next;
+                    Ok(false)
                 }
-                Ok(false)
             }
-            Prefilter::WholeLiteralThenDigits { .. }
-            | Prefilter::WholeLiteralThenCapDigits { .. } => Err(start_pos),
-            Prefilter::LiteralPrefix {
-                off,
-                len: llen,
-                rare_idx,
-                rare_byte,
-                rare_exact,
-                rare2_idx,
-                rare2_byte,
-                rare2_exact,
-                ic,
-                ..
-            } => {
-                let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
-                let mut search = start_pos;
-                while let Some(hit) = find_literal_rare(
-                    bytes,
-                    search,
-                    needle,
-                    rare_idx as usize,
-                    rare_byte,
-                    rare_exact,
-                    rare2_idx as usize,
-                    rare2_byte,
-                    rare2_exact,
-                    ic,
-                ) {
-                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
-                    if rc > 0 {
-                        return Ok(true);
-                    }
-                    if rc < 0 {
-                        return Err(hit);
-                    }
-                    search = hit + 1;
-                }
-                Ok(false)
-            }
-            Prefilter::SingleByte(b) => {
-                let mut search = start_pos;
-                while search < len {
-                    let Some(rel) = find_byte_swar(&bytes[search..], b) else {
-                        return Ok(false);
-                    };
-                    let hit = search + rel;
-                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
-                    if rc > 0 {
-                        return Ok(true);
-                    }
-                    if rc < 0 {
-                        return Err(hit);
-                    }
-                    search = hit + 1;
-                }
-                Ok(false)
-            }
-            Prefilter::FirstBytes(set, kind) => {
-                let mut pos = start_pos;
-                while pos < len {
-                    let Some(rel) = find_first_in_set(&bytes[pos..], set, kind) else {
-                        return Ok(false);
-                    };
-                    let hit = pos + rel;
-                    let rc = jit.exec_at(bytes, hit, caps_out, budget, true);
-                    if rc > 0 {
-                        return Ok(true);
-                    }
-                    if rc < 0 {
-                        return Err(hit);
-                    }
-                    pos = hit + 1;
-                }
-                Ok(false)
-            }
-            Prefilter::None => {
-                for pos in start_pos..=len {
-                    let rc = jit.exec_at(bytes, pos, caps_out, budget, true);
-                    if rc > 0 {
-                        return Ok(true);
-                    }
-                    if rc < 0 {
-                        return Err(pos);
-                    }
-                }
-                Ok(false)
-            }
-        }
+        }) else {
+            return Err(start_pos);
+        };
+        res
     }
 
     /// Execute the native JIT across prefilter candidates with LAZY stack span initialization:
-    /// runs the prefilter FIRST and initializes ONLY `(1 + num_captures) * 2` entries of
-    /// `caps_buf` on the first candidate hit (0 bytes touched on prefilter miss!).
+    /// runs the prefilter FIRST and acquires `JIT_BT_SLOT` at most ONCE across all candidates
+    /// (0 bytes touched & 0 TLS on prefilter miss!).
     #[inline]
     fn find_ascii_jit_spans_lazy(
         &self,
@@ -12519,11 +13115,8 @@ impl CompiledRegexInner {
         } else {
             !jit.all_caps_written && slots > 2
         };
-        let mut exec_cand = |pos: usize| -> i32 {
-            jit.exec_at_uninit(bytes, pos, caps_buf, budget, need_fill)
-        };
         if sticky {
-            let rc = exec_cand(start_pos);
+            let rc = jit.exec_at_uninit(bytes, start_pos, caps_buf, budget, need_fill);
             return if rc > 0 {
                 Ok(true)
             } else if rc == 0 {
@@ -12532,20 +13125,32 @@ impl CompiledRegexInner {
                 Err(start_pos)
             };
         }
-        match self.prefilter {
-            Prefilter::AnchoredStart => {
-                if start_pos != 0 {
-                    return Ok(false);
-                }
-                let rc = exec_cand(0);
-                if rc > 0 {
-                    Ok(true)
-                } else if rc == 0 {
-                    Ok(false)
-                } else {
-                    Err(0)
-                }
+        if matches!(self.prefilter, Prefilter::AnchoredStart) {
+            if start_pos != 0 {
+                return Ok(false);
             }
+            let rc = jit.exec_at_uninit(bytes, 0, caps_buf, budget, need_fill);
+            return if rc > 0 {
+                Ok(true)
+            } else if rc == 0 {
+                Ok(false)
+            } else {
+                Err(0)
+            };
+        }
+        if matches!(
+            self.prefilter,
+            Prefilter::WholeLiteralThenDigits { .. }
+                | Prefilter::WholeLiteralThenCapDigits { .. }
+        ) {
+            return Err(start_pos);
+        }
+        // Check first candidate BEFORE acquiring `JIT_BT_SLOT` so prefilter misses touch ZERO TLS!
+        let caps_ptr = caps_buf.as_mut_ptr() as *mut i32;
+        match self.prefilter {
+            Prefilter::AnchoredStart => unreachable!(),
+            Prefilter::WholeLiteralThenDigits { .. }
+            | Prefilter::WholeLiteralThenCapDigits { .. } => unreachable!(),
             Prefilter::AnchoredStartMl => {
                 let mut pos = if start_pos == 0
                     || bytes[start_pos - 1] == b'\n'
@@ -12558,9 +13163,21 @@ impl CompiledRegexInner {
                     };
                     next
                 };
-                loop {
+                // Advance to first non-rejected line before locking `JIT_BT_SLOT`
+                while self.start_guard_rejects(bytes, pos) {
+                    if pos >= len {
+                        return Ok(false);
+                    }
+                    let Some(next) = next_ml_line_start(bytes, pos) else {
+                        return Ok(false);
+                    };
+                    pos = next;
+                }
+                let Some(res) = jit.with_bt_slot(|bt_ptr| loop {
                     if !self.start_guard_rejects(bytes, pos) {
-                        let rc = exec_cand(pos);
+                        let rc = unsafe {
+                            jit.exec_at_with_bt_ptr(bytes, pos, caps_ptr, bt_ptr, budget, need_fill)
+                        };
                         if rc > 0 {
                             return Ok(true);
                         }
@@ -12569,17 +13186,17 @@ impl CompiledRegexInner {
                         }
                     }
                     if pos >= len {
-                        break;
+                        return Ok(false);
                     }
                     let Some(next) = next_ml_line_start(bytes, pos) else {
-                        break;
+                        return Ok(false);
                     };
                     pos = next;
-                }
-                Ok(false)
+                }) else {
+                    return Err(pos);
+                };
+                res
             }
-            Prefilter::WholeLiteralThenDigits { .. }
-            | Prefilter::WholeLiteralThenCapDigits { .. } => Err(start_pos),
             Prefilter::LiteralPrefix {
                 off,
                 len: llen,
@@ -12593,10 +13210,9 @@ impl CompiledRegexInner {
                 ..
             } => {
                 let needle = &self.ascii_literals[off as usize..off as usize + llen as usize];
-                let mut search = start_pos;
-                while let Some(hit) = find_literal_rare(
+                let Some(mut hit) = find_literal_rare(
                     bytes,
-                    search,
+                    start_pos,
                     needle,
                     rare_idx as usize,
                     rare_byte,
@@ -12605,65 +13221,119 @@ impl CompiledRegexInner {
                     rare2_byte,
                     rare2_exact,
                     ic,
-                ) {
-                    let rc = exec_cand(hit);
+                ) else {
+                    return Ok(false);
+                };
+                let Some(res) = jit.with_bt_slot(|bt_ptr| loop {
+                    let rc = unsafe {
+                        jit.exec_at_with_bt_ptr(bytes, hit, caps_ptr, bt_ptr, budget, need_fill)
+                    };
                     if rc > 0 {
                         return Ok(true);
                     }
                     if rc < 0 {
                         return Err(hit);
                     }
-                    search = hit + 1;
-                }
-                Ok(false)
+                    let Some(next) = find_literal_rare(
+                        bytes,
+                        hit + 1,
+                        needle,
+                        rare_idx as usize,
+                        rare_byte,
+                        rare_exact,
+                        rare2_idx as usize,
+                        rare2_byte,
+                        rare2_exact,
+                        ic,
+                    ) else {
+                        return Ok(false);
+                    };
+                    hit = next;
+                }) else {
+                    return Err(hit);
+                };
+                res
             }
             Prefilter::SingleByte(b) => {
-                let mut search = start_pos;
-                while search < len {
+                if start_pos >= len {
+                    return Ok(false);
+                }
+                let Some(rel0) = find_byte_swar(&bytes[start_pos..], b) else {
+                    return Ok(false);
+                };
+                let mut hit = start_pos + rel0;
+                let Some(res) = jit.with_bt_slot(|bt_ptr| loop {
+                    let rc = unsafe {
+                        jit.exec_at_with_bt_ptr(bytes, hit, caps_ptr, bt_ptr, budget, need_fill)
+                    };
+                    if rc > 0 {
+                        return Ok(true);
+                    }
+                    if rc < 0 {
+                        return Err(hit);
+                    }
+                    let search = hit + 1;
+                    if search >= len {
+                        return Ok(false);
+                    }
                     let Some(rel) = find_byte_swar(&bytes[search..], b) else {
                         return Ok(false);
                     };
-                    let hit = search + rel;
-                    let rc = exec_cand(hit);
+                    hit = search + rel;
+                }) else {
+                    return Err(hit);
+                };
+                res
+            }
+            Prefilter::FirstBytes(set, kind) => {
+                if start_pos >= len {
+                    return Ok(false);
+                }
+                let Some(rel0) = find_first_in_set(&bytes[start_pos..], set, kind) else {
+                    return Ok(false);
+                };
+                let mut hit = start_pos + rel0;
+                let Some(res) = jit.with_bt_slot(|bt_ptr| loop {
+                    let rc = unsafe {
+                        jit.exec_at_with_bt_ptr(bytes, hit, caps_ptr, bt_ptr, budget, need_fill)
+                    };
                     if rc > 0 {
                         return Ok(true);
                     }
                     if rc < 0 {
                         return Err(hit);
                     }
-                    search = hit + 1;
-                }
-                Ok(false)
-            }
-            Prefilter::FirstBytes(set, kind) => {
-                let mut pos = start_pos;
-                while pos < len {
+                    let pos = hit + 1;
+                    if pos >= len {
+                        return Ok(false);
+                    }
                     let Some(rel) = find_first_in_set(&bytes[pos..], set, kind) else {
                         return Ok(false);
                     };
-                    let hit = pos + rel;
-                    let rc = exec_cand(hit);
-                    if rc > 0 {
-                        return Ok(true);
-                    }
-                    if rc < 0 {
-                        return Err(hit);
-                    }
-                    pos = hit + 1;
-                }
-                Ok(false)
+                    hit = pos + rel;
+                }) else {
+                    return Err(hit);
+                };
+                res
             }
             Prefilter::None => {
-                for pos in start_pos..=len {
-                    let rc = exec_cand(pos);
-                    if rc > 0 {
-                        return Ok(true);
+                let Some(res) = jit.with_bt_slot(|bt_ptr| {
+                    for pos in start_pos..=len {
+                        let rc = unsafe {
+                            jit.exec_at_with_bt_ptr(bytes, pos, caps_ptr, bt_ptr, budget, need_fill)
+                        };
+                        if rc > 0 {
+                            return Ok(true);
+                        }
+                        if rc < 0 {
+                            return Err(pos);
+                        }
                     }
-                    if rc < 0 {
-                        return Err(pos);
-                    }
-                }
-                Ok(false)
+                    Ok(false)
+                }) else {
+                    return Err(start_pos);
+                };
+                res
             }
         }
     }
@@ -12738,6 +13408,22 @@ impl CompiledRegexInner {
         }
         let sticky = self.flags.sticky;
         let slots = (1 + self.num_captures) * 2;
+
+        if enforced_limit == 0 && len <= i32::MAX as usize {
+            if let Some(direct) = self.direct_fast.try_match_bounds(hay, start, sticky) {
+                let (ms, me) = direct?;
+                unsafe {
+                    let p = caps_buf.as_mut_ptr() as *mut i32;
+                    p.write(ms as i32);
+                    p.add(1).write(me as i32);
+                    if matches!(self.direct_fast, DirectAsciiFast::AnchoredSingleClass { full_cap1: true, .. }) {
+                        p.add(2).write(ms as i32);
+                        p.add(3).write(me as i32);
+                    }
+                }
+                return Some(slots);
+            }
+        }
 
         if !self.force_unicode_engine && enforced_limit == 0 && len <= i32::MAX as usize {
             if matches!(self.prefilter, Prefilter::AnchoredStart) {
@@ -12902,6 +13588,19 @@ impl CompiledRegexInner {
         }
         let sticky = self.flags.sticky;
         let slots = (1 + self.num_captures) * 2;
+
+        if enforced_limit == 0 && caps_out.len() >= slots && len <= i32::MAX as usize {
+            if let Some(direct) = self.direct_fast.try_match_bounds(hay, start, sticky) {
+                let (ms, me) = direct?;
+                caps_out[0] = ms as i32;
+                caps_out[1] = me as i32;
+                if matches!(self.direct_fast, DirectAsciiFast::AnchoredSingleClass { full_cap1: true, .. }) {
+                    caps_out[2] = ms as i32;
+                    caps_out[3] = me as i32;
+                }
+                return Some(slots);
+            }
+        }
 
         if !self.force_unicode_engine
             && enforced_limit == 0
@@ -13167,6 +13866,11 @@ impl CompiledRegexInner {
     ) -> Option<(usize, usize)> {
         if self.requires_non_ascii || start_pos > bytes.len() {
             return None;
+        }
+        if enforced_limit == 0 {
+            if let Some(direct) = self.direct_fast.try_match_bounds(bytes, start_pos, sticky) {
+                return direct;
+            }
         }
         if let Some(ref trie) = self.ascii_trie {
             return trie.matches(bytes, start_pos).then_some((0, bytes.len()));
@@ -18837,7 +19541,8 @@ impl CompiledRegexInner {
             });
         }
 
-        match self.fast_path {
+        let uc = self.get_or_compile_unicode();
+        match uc.fast_path {
             FastPath::AnchoredPlusBuiltin(item) => {
                 if start_pos != 0 || input.chars.is_empty() {
                     return None;
@@ -18861,7 +19566,7 @@ impl CompiledRegexInner {
                     return None;
                 }
                 let ic = self.flags.ignore_case;
-                let cls = &self.classes[cid];
+                let cls = &uc.classes[cid];
                 if input
                     .chars
                     .iter()
@@ -18879,7 +19584,7 @@ impl CompiledRegexInner {
                 if start_pos != 0 || input.chars.is_empty() {
                     return None;
                 }
-                let vcls = &self.vclasses[vid];
+                let vcls = &uc.vclasses[vid];
                 if input.chars.iter().all(|&c| vcls.matches_cp(c as u32)) {
                     return Some(RxMatch {
                         start: 0,
@@ -19010,6 +19715,7 @@ impl CompiledRegexInner {
             dot_all: bool,
         }
 
+        let uc = self.get_or_compile_unicode();
         let len = units.len();
         let uni = self.is_unicode_mode();
         let v_mode = self.flags.unicode_sets;
@@ -19025,15 +19731,15 @@ impl CompiledRegexInner {
                 count: 0,
                 start_pos: usize::MAX,
             };
-            self.num_loops
+            uc.num_loops
         ];
         let mut stack: Vec<Frame> = Vec::new();
         let mut v_lens: Vec<usize> = Vec::new();
 
         // Lazy failed-state memoization when safe (e.g. `/^\p{RGI_Emoji}+$/v` on long non-matches)
         let stride = len + 1;
-        let mult = if self.num_loops == 1 { 2usize } else { 1usize };
-        let memo_bits = self.code.len().saturating_mul(mult).saturating_mul(stride);
+        let mult = if uc.num_loops == 1 { 2usize } else { 1usize };
+        let memo_bits = uc.code.len().saturating_mul(mult).saturating_mul(stride);
         let mut failed_memo: Vec<u64> = Vec::new();
         let mut memo_active = false;
 
@@ -19047,7 +19753,7 @@ impl CompiledRegexInner {
                 return None;
             }
 
-            let failed = match &self.code[pc] {
+            let failed = match &uc.code[pc] {
                 RxInst::Char(c) => {
                     if pos < len && chars_eq_u32(units[pos], *c, ic, uni) {
                         pos += 1;
@@ -19085,7 +19791,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::Class(cid) => {
-                    if pos < len && self.classes[*cid].matches(units[pos], ic, uni, v_mode) {
+                    if pos < len && uc.classes[*cid].matches(units[pos], ic, uni, v_mode) {
                         pos += 1;
                         pc += 1;
                         false
@@ -19094,7 +19800,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::ClassBack(cid) => {
-                    if pos > 0 && self.classes[*cid].matches(units[pos - 1], ic, uni, v_mode) {
+                    if pos > 0 && uc.classes[*cid].matches(units[pos - 1], ic, uni, v_mode) {
                         pos -= 1;
                         pc += 1;
                         false
@@ -19103,7 +19809,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::VClass(vid) => {
-                    let vcls = &self.vclasses[*vid];
+                    let vcls = &uc.vclasses[*vid];
                     if !vcls.has_strings() {
                         if pos < len && vcls.matches_cp(units[pos]) {
                             pos += 1;
@@ -19137,7 +19843,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::VClassBack(vid) => {
-                    let vcls = &self.vclasses[*vid];
+                    let vcls = &uc.vclasses[*vid];
                     if !vcls.has_strings() {
                         if pos > 0 && vcls.matches_cp(units[pos - 1]) {
                             pos -= 1;
@@ -19269,7 +19975,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::MultiBackref(mid) => {
-                    let found = self.multi_backrefs[*mid]
+                    let found = uc.multi_backrefs[*mid]
                         .iter()
                         .find_map(|&g1| caps[g1 - 1]);
                     if let Some((cs, ce)) = found {
@@ -19298,7 +20004,7 @@ impl CompiledRegexInner {
                     }
                 }
                 RxInst::MultiBackrefBack(mid) => {
-                    let found = self.multi_backrefs[*mid]
+                    let found = uc.multi_backrefs[*mid]
                         .iter()
                         .find_map(|&g1| caps[g1 - 1]);
                     if let Some((cs, ce)) = found {
@@ -19522,7 +20228,7 @@ impl CompiledRegexInner {
             };
 
             if failed {
-                if !memo_active && self.uni_can_memo && *backtracks >= 64 && memo_bits <= 4_000_000
+                if !memo_active && uc.uni_can_memo && *backtracks >= 64 && memo_bits <= 4_000_000
                 {
                     failed_memo.resize((memo_bits + 63) >> 6, 0);
                     memo_active = true;
@@ -19535,7 +20241,7 @@ impl CompiledRegexInner {
                         return None;
                     }
                     if memo_active {
-                        let loop_bit = if self.num_loops == 1 && frame.loops[0].count > 0 {
+                        let loop_bit = if uc.num_loops == 1 && frame.loops[0].count > 0 {
                             1usize
                         } else {
                             0usize
@@ -19570,6 +20276,175 @@ impl CompiledRegexInner {
 // ============================================================================
 // Replacement Expansion (Zero-Alloc Fast Paths + Full `$` Substitution)
 // ============================================================================
+
+/// Zero-`AsciiMatch` ASCII substitution expansion from stack `spans` (`[s0, e0, s1, e1, ...]`,
+/// `-1` = unmatched) into any byte-pushing sink (supports stack `[u8; 512]` AND `String`!).
+#[inline]
+pub fn emit_expanded_ascii_spans(
+    repl: &str,
+    src: &str,
+    spans: &[i32],
+    num_caps: usize,
+    mut emit: impl FnMut(&[u8]),
+) {
+    let rb = repl.as_bytes();
+    let m_start = spans[0] as usize;
+    let m_end = spans[1] as usize;
+    let sb = src.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < rb.len() {
+        if rb[i] == b'$' && i + 1 < rb.len() {
+            let next_b = rb[i + 1];
+            match next_b {
+                b'$' => {
+                    if i > seg_start {
+                        emit(&rb[seg_start..i]);
+                    }
+                    emit(b"$");
+                    i += 2;
+                    seg_start = i;
+                    continue;
+                }
+                b'&' => {
+                    if i > seg_start {
+                        emit(&rb[seg_start..i]);
+                    }
+                    emit(&sb[m_start..m_end]);
+                    i += 2;
+                    seg_start = i;
+                    continue;
+                }
+                b'`' => {
+                    if i > seg_start {
+                        emit(&rb[seg_start..i]);
+                    }
+                    emit(&sb[..m_start]);
+                    i += 2;
+                    seg_start = i;
+                    continue;
+                }
+                b'\'' => {
+                    if i > seg_start {
+                        emit(&rb[seg_start..i]);
+                    }
+                    emit(&sb[m_end..]);
+                    i += 2;
+                    seg_start = i;
+                    continue;
+                }
+                b'0'..=b'9' if num_caps > 0 => {
+                    let d1 = (next_b - b'0') as usize;
+                    if i + 2 < rb.len() && rb[i + 2].is_ascii_digit() {
+                        let d2 = (rb[i + 2] - b'0') as usize;
+                        let nn = d1 * 10 + d2;
+                        if nn >= 1 && nn <= num_caps {
+                            if i > seg_start {
+                                emit(&rb[seg_start..i]);
+                            }
+                            let cs = spans[2 + (nn - 1) * 2];
+                            if cs >= 0 {
+                                let ce = spans[3 + (nn - 1) * 2] as usize;
+                                emit(&sb[cs as usize..ce]);
+                            }
+                            i += 3;
+                            seg_start = i;
+                            continue;
+                        }
+                    }
+                    if d1 >= 1 && d1 <= num_caps {
+                        if i > seg_start {
+                            emit(&rb[seg_start..i]);
+                        }
+                        let cs = spans[2 + (d1 - 1) * 2];
+                        if cs >= 0 {
+                            let ce = spans[3 + (d1 - 1) * 2] as usize;
+                            emit(&sb[cs as usize..ce]);
+                        }
+                        i += 2;
+                        seg_start = i;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if seg_start < rb.len() {
+        emit(&rb[seg_start..]);
+    }
+}
+
+/// Fast upper-bound byte length estimate for `emit_expanded_ascii_spans` (0 allocations).
+#[inline]
+pub fn estimate_expanded_ascii_spans_len(
+    repl: &str,
+    src_len: usize,
+    spans: &[i32],
+    num_caps: usize,
+) -> usize {
+    let rb = repl.as_bytes();
+    let m_start = spans[0] as usize;
+    let m_end = spans[1] as usize;
+    let mut est = 0usize;
+    let mut i = 0usize;
+    while i < rb.len() {
+        if rb[i] == b'$' && i + 1 < rb.len() {
+            match rb[i + 1] {
+                b'$' => {
+                    est = est.saturating_add(1);
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    est = est.saturating_add(m_end - m_start);
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    est = est.saturating_add(m_start);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    est = est.saturating_add(src_len - m_end);
+                    i += 2;
+                    continue;
+                }
+                b'0'..=b'9' if num_caps > 0 => {
+                    let d1 = (rb[i + 1] - b'0') as usize;
+                    if i + 2 < rb.len() && rb[i + 2].is_ascii_digit() {
+                        let d2 = (rb[i + 2] - b'0') as usize;
+                        let nn = d1 * 10 + d2;
+                        if nn >= 1 && nn <= num_caps {
+                            let cs = spans[2 + (nn - 1) * 2];
+                            if cs >= 0 {
+                                let ce = spans[3 + (nn - 1) * 2] as usize;
+                                est = est.saturating_add(ce - cs as usize);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if d1 >= 1 && d1 <= num_caps {
+                        let cs = spans[2 + (d1 - 1) * 2];
+                        if cs >= 0 {
+                            let ce = spans[3 + (d1 - 1) * 2] as usize;
+                            est = est.saturating_add(ce - cs as usize);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        est = est.saturating_add(1);
+        i += 1;
+    }
+    est
+}
 
 /// Fast ASCII substitution expansion directly into an existing output `String` (zero intermediate
 /// `String` or `InputText` allocations!).

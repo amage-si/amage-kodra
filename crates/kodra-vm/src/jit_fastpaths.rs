@@ -1202,6 +1202,41 @@ fn under_heap_pressure(vm: &Vm) -> bool {
 }
 
 #[inline(always)]
+fn alloc_str_slice_ascii_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> u64 {
+    let tlen = end - start;
+    if tlen == 1 {
+        let b = unsafe {
+            *vm.heap
+                .strings
+                .get_unchecked(src_sid as usize)
+                .as_bytes()
+                .get_unchecked(start)
+        };
+        let csid = unsafe { *vm.heap.ascii_char_sids.get_unchecked(b as usize) };
+        return Value::from_str_id(csid).bits();
+    }
+    if tlen <= STR_INTERN_MAX_LEN
+        && vm.heap.max_string_bytes == 0
+        && !under_heap_pressure(vm)
+    {
+        let prev_strings_len = vm.heap.strings.len();
+        let prev_alloc = vm.heap.alloc_since_gc;
+        let (out_sid, hit) =
+            crate::builtins::alloc_short_ascii_slice_l1_fast(&mut vm.heap, src_sid, start, end);
+        if !hit {
+            if vm.heap.strings.len() != prev_strings_len {
+                vm.strings_ptr = vm.heap.strings.as_ptr();
+            }
+            if vm.heap.alloc_since_gc != prev_alloc {
+                vm.poll_jit_gc_request();
+            }
+        }
+        return Value::from_str_id(out_sid).bits();
+    }
+    alloc_str_slice_fast(vm, src_sid, start, end)
+}
+
+#[inline(always)]
 fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> u64 {
     let tlen = end - start;
     if tlen == 0 {
@@ -1224,7 +1259,12 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
     let prev_alloc = vm.heap.alloc_since_gc;
     let out_sid = if tlen <= STR_INTERN_MAX_LEN {
         if unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.is_ascii_fast() {
-            vm.heap.alloc_short_ascii_slice_interned(src_sid, start, end)
+            let (id, hit) =
+                crate::builtins::alloc_short_ascii_slice_l1_fast(&mut vm.heap, src_sid, start, end);
+            if hit {
+                return Value::from_str_id(id).bits();
+            }
+            id
         } else {
             let mut buf = [0u8; STR_INTERN_MAX_LEN];
             let src = unsafe { vm.heap.strings.get_unchecked(src_sid as usize) }.as_bytes();
@@ -1337,7 +1377,7 @@ pub extern "C" fn jit_str_substring_fast(
         if start == 0 && end == len {
             return str_bits;
         }
-        return alloc_str_slice_fast(vm_ref, sid, start, end);
+        return alloc_str_slice_ascii_fast(vm_ref, sid, start, end);
     }
     let u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
     let a = s_raw.max(0).min(u16_len as i32) as usize;
@@ -2595,7 +2635,6 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     if !vm_ref.heap.has_regexp_compiled(ex) && vm_ref.heap.populate_regexp_compiled(ex).is_err() {
         return Value::EMPTY.bits();
     }
-    let is_ascii = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.is_ascii_fast();
     let (update_li, matched) = {
         let c = unsafe {
             vm_ref
@@ -2605,11 +2644,15 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
                 .as_ref()
                 .unwrap_unchecked()
         };
-        let s = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) }.as_str();
-        let stored_li = unsafe { vm_ref.heap.regexps.get_unchecked(ex) }.last_index;
+        let js = unsafe { vm_ref.heap.strings.get_unchecked(str_sid as usize) };
+        let s = js.as_str();
         let update_li = c.flags.global || c.flags.sticky;
-        let li = if update_li { stored_li } else { 0 };
-        let matched = if is_ascii {
+        let li = if update_li {
+            unsafe { vm_ref.heap.regexps.get_unchecked(ex) }.last_index
+        } else {
+            0
+        };
+        let matched = if js.is_ascii_fast() {
             if li <= s.len() {
                 c.find_ascii_bounds_unchecked(s.as_bytes(), li, c.flags.sticky)
             } else {
@@ -3501,7 +3544,7 @@ pub extern "C" fn jit_str_slice2_fast(
         if start == 0 && end == len {
             return str_bits;
         }
-        return alloc_str_slice_fast(vm_ref, sid, start, end);
+        return alloc_str_slice_ascii_fast(vm_ref, sid, start, end);
     }
     let u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
     let ilen = u16_len as isize;

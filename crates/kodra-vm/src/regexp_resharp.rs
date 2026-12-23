@@ -524,52 +524,54 @@ fn simd_nibble_find(
     // punctuation) or all sit in `>= 64` (letters): rejects 8..15B letter strings in 2–4 insns!
     #[cfg(target_endian = "little")]
     if len >= 8 {
+        #[inline(always)]
+        unsafe fn check_low_word(ptr: *const u8, off: usize, s0: u64) -> Option<usize> {
+            let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+            let mut mask = (!w) & 0x4040_4040_4040_4040u64;
+            while mask != 0 {
+                let lane = (mask.trailing_zeros() >> 3) as usize;
+                let b = unsafe { *ptr.add(off + lane) };
+                if b < 64 && ((s0 >> b) & 1) != 0 {
+                    return Some(off + lane);
+                }
+                mask &= mask - 1;
+            }
+            None
+        }
+        #[inline(always)]
+        unsafe fn check_hi_word(ptr: *const u8, off: usize, s1: u64) -> Option<usize> {
+            let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
+            let mut mask = w & 0x4040_4040_4040_4040u64;
+            while mask != 0 {
+                let lane = (mask.trailing_zeros() >> 3) as usize;
+                let b = unsafe { *ptr.add(off + lane) };
+                if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
+                    return Some(off + lane);
+                }
+                mask &= mask - 1;
+            }
+            None
+        }
         let s0 = set.0[0];
         let s1 = set.0[1];
         let ptr = haystack.as_ptr();
         if s1 == 0 {
-            let check_low = |off: usize| -> Option<usize> {
-                let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
-                let mut mask = (!w) & 0x4040_4040_4040_4040u64;
-                while mask != 0 {
-                    let lane = (mask.trailing_zeros() >> 3) as usize;
-                    let b = unsafe { *ptr.add(off + lane) };
-                    if b < 64 && ((s0 >> b) & 1) != 0 {
-                        return Some(off + lane);
-                    }
-                    mask &= mask - 1;
-                }
-                None
-            };
-            if let Some(pos) = check_low(0) {
+            if let Some(pos) = unsafe { check_low_word(ptr, 0, s0) } {
                 return Some(pos);
             }
             if len > 8 {
-                if let Some(pos) = check_low(len - 8) {
+                if let Some(pos) = unsafe { check_low_word(ptr, len - 8, s0) } {
                     return Some(pos);
                 }
             }
             return None;
         }
         if s0 == 0 {
-            let check_hi = |off: usize| -> Option<usize> {
-                let w = unsafe { (ptr.add(off) as *const u64).read_unaligned() };
-                let mut mask = w & 0x4040_4040_4040_4040u64;
-                while mask != 0 {
-                    let lane = (mask.trailing_zeros() >> 3) as usize;
-                    let b = unsafe { *ptr.add(off + lane) };
-                    if b >= 64 && b < 128 && ((s1 >> (b & 63)) & 1) != 0 {
-                        return Some(off + lane);
-                    }
-                    mask &= mask - 1;
-                }
-                None
-            };
-            if let Some(pos) = check_hi(0) {
+            if let Some(pos) = unsafe { check_hi_word(ptr, 0, s1) } {
                 return Some(pos);
             }
             if len > 8 {
-                if let Some(pos) = check_hi(len - 8) {
+                if let Some(pos) = unsafe { check_hi_word(ptr, len - 8, s1) } {
                     return Some(pos);
                 }
             }
