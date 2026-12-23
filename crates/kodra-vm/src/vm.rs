@@ -208,6 +208,7 @@ pub const JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL: u8 = 1 << 4;
 /// Number of slots in the VM-wide direct-mapped megamorphic `GetProp` cache (`4096 × 16 B = 64 KiB`).
 pub const PROP_STUB_CACHE_LEN: usize = 4096;
 pub const PROP_STUB_CACHE_MASK: usize = PROP_STUB_CACHE_LEN - 1;
+pub const PROP_STUB_MASK_WORDS: usize = PROP_STUB_CACHE_LEN / 64;
 pub const PROP_STUB_HASH_MULT: u32 = 0x9E37_79B9;
 /// Sentinel `PropStubEntry::proto_oid` marking a verified negative-lookup ("property absent -> `undefined`").
 pub const PROP_STUB_MISSING: u32 = u32::MAX - 1;
@@ -1008,13 +1009,11 @@ pub struct Vm {
     /// Per-VM lifetime RegExp JIT compilation byte budget (prevents one tenant from exhausting the
     /// 32 MiB process-global `REGEXP_JIT_MEM` pool while allowing identical patterns to hit cache).
     pub(crate) regexp_jit_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    // p2-vm-core generic perf caches (strictly at VERY END of Vm; offsets 0..=72 NEVER move!).
-    /// 64-bit bloom filter + exact set of `Atom`s observed in any prototype-chain or negative
-    /// property lookup/IC. Lets `note_proto_own_data_overwrite` skip `bump_proto_epoch()` when
-    /// mutating an existing own non-object data slot on a `FLAG_IS_PROTO` object (e.g.
-    /// `Error.stackTraceLimit = 0` when `class Sub extends Error` set `FLAG_IS_PROTO` on `Error`).
-    pub(crate) watched_proto_bloom: u64,
-    pub(crate) watched_proto_atoms: FxHashSet<Atom>,
+    // p2-vm-core / r2-vm-core generic perf caches (strictly at VERY END of Vm; offsets 0..=72 NEVER move!).
+    /// Flat direct-indexed bitset of `Atom`s observed in any prototype-chain or negative lookup/IC.
+    /// Lets `note_proto_own_data_overwrite` skip `bump_proto_epoch()` in 2 instructions when
+    /// mutating an existing own non-object data slot on a `FLAG_IS_PROTO` object.
+    pub(crate) watched_proto_bits: Vec<u64>,
     /// O(1) user-Symbol property key atom cache (`sym_id -> Atom`, `Atom(u32::MAX)` = uncached).
     pub(crate) sym_key_atoms: Vec<Atom>,
     /// Per-`(chunk_idx, const_idx)` cache of compiled `Constant::RegExp` engines (cheap `Rc::clone`
@@ -1023,6 +1022,29 @@ pub struct Vm {
     /// Globally unique monotonic ID per `Vm` instance so TLS caches never suffer stack-address ABA
     /// collisions when sequential `Vm`s are created at the same stack address.
     pub vm_instance_id: u64,
+    /// `proto_epoch` snapshot at which `Array`/`String`/`Map`/`Set` prototype `[Symbol.iterator]`
+    /// were verified unmodified (O(1) fast path in `proto_iter_overridden`).
+    pub(crate) builtin_iters_clean_epoch: u64,
+    /// `proto_epoch` snapshot at which built-in prototype `[Symbol.toStringTag]` slots were verified clean.
+    pub(crate) to_string_tag_clean_epoch: u64,
+    /// Cached internal atom for `Symbol.toStringTag` (`"\x01sym:{id}"`).
+    pub(crate) sym_to_string_tag_atom: Option<Atom>,
+    /// GC-rooted NaN-boxed `TAG_STR` singletons for `Object.prototype.toString` fast path:
+    /// `[0]=Undefined, [1]=Null, [2]=Boolean, [3]=Number, [4]=String, [5]=Symbol, [6]=BigInt,
+    ///  [7]=Object, [8]=Array, [9]=Function, [10]=Date, [11]=RegExp, [12]=Error, [13]=Map, [14]=Set`.
+    pub(crate) to_string_tag_bits: [u64; 15],
+    /// 256-entry direct-mapped cache of `shape_id + 1` proven to have NO own `[Symbol.toStringTag]`.
+    pub(crate) shape_no_to_string_tag: Box<[u32; 256]>,
+    pub orig_obj_to_string_oid: u32,
+    pub orig_object_is_oid: u32,
+    pub orig_date_get_time_oid: u32,
+    pub orig_date_to_iso_string_oid: u32,
+    pub orig_math_min_oid: u32,
+    pub orig_math_max_oid: u32,
+    /// 512-byte bitmask tracking which slots in `prop_stub_cache` hold `proto_oid != INVALID_OBJ`,
+    /// eliminating 64 KiB full-table scans on every `proto_epoch` bump during startup / class setup!
+    pub(crate) prop_stub_proto_mask: Box<[u64; PROP_STUB_MASK_WORDS]>,
+    pub(crate) prop_stub_has_proto: bool,
 }
 
 static NEXT_VM_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1642,11 +1664,23 @@ impl Vm {
             regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
             )),
-            watched_proto_bloom: 0,
-            watched_proto_atoms: FxHashSet::default(),
+            watched_proto_bits: Vec::new(),
             sym_key_atoms: Vec::new(),
             const_regexp_cache: Vec::new(),
             vm_instance_id: NEXT_VM_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            builtin_iters_clean_epoch: 0,
+            to_string_tag_clean_epoch: 0,
+            sym_to_string_tag_atom: None,
+            to_string_tag_bits: [0; 15],
+            shape_no_to_string_tag: Box::new([0u32; 256]),
+            orig_obj_to_string_oid: INVALID_OBJ,
+            orig_object_is_oid: INVALID_OBJ,
+            orig_date_get_time_oid: INVALID_OBJ,
+            orig_date_to_iso_string_oid: INVALID_OBJ,
+            orig_math_min_oid: INVALID_OBJ,
+            orig_math_max_oid: INVALID_OBJ,
+            prop_stub_proto_mask: Box::new([0u64; PROP_STUB_MASK_WORDS]),
+            prop_stub_has_proto: false,
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -1667,6 +1701,28 @@ impl Vm {
         .enumerate()
         {
             vm.typeof_str_bits[slot] = Value::from_str_id(vm.heap.alloc_str(name)).bits();
+        }
+        for (slot, tag_str) in [
+            "[object Undefined]",
+            "[object Null]",
+            "[object Boolean]",
+            "[object Number]",
+            "[object String]",
+            "[object Symbol]",
+            "[object BigInt]",
+            "[object Object]",
+            "[object Array]",
+            "[object Function]",
+            "[object Date]",
+            "[object RegExp]",
+            "[object Error]",
+            "[object Map]",
+            "[object Set]",
+        ]
+        .iter()
+        .enumerate()
+        {
+            vm.to_string_tag_bits[slot] = Value::from_str_id(vm.heap.alloc_str(tag_str)).bits();
         }
         builtins::install_builtins(&mut vm);
         if vm.heap.regexp_proto != INVALID_OBJ {
@@ -1982,6 +2038,19 @@ impl Vm {
             vm.orig_date_get_utc_minutes_oid = lookup_oid(&vm, dp, "getUTCMinutes");
             vm.orig_date_get_utc_seconds_oid = lookup_oid(&vm, dp, "getUTCSeconds");
             vm.orig_date_get_utc_ms_oid = lookup_oid(&vm, dp, "getUTCMilliseconds");
+            vm.orig_date_get_time_oid = lookup_oid(&vm, dp, "getTime");
+            vm.orig_date_to_iso_string_oid = lookup_oid(&vm, dp, "toISOString");
+            vm.orig_obj_to_string_oid = lookup_oid(&vm, vm.heap.object_proto, "toString");
+            if let Some(obj_ctor) = vm.get_global(atoms::OBJECT).and_then(Value::as_obj_id) {
+                vm.orig_object_is_oid = lookup_oid(&vm, obj_ctor, "is");
+            }
+            if let Some(math_obj) = vm.get_global(atoms::MATH).and_then(Value::as_obj_id) {
+                vm.orig_math_min_oid = lookup_oid(&vm, math_obj, "min");
+                vm.orig_math_max_oid = lookup_oid(&vm, math_obj, "max");
+            }
+            if let Some(sym_id) = vm.well_known_symbol_id("toStringTag") {
+                vm.sym_to_string_tag_atom = Some(vm.symbol_key_atom(sym_id));
+            }
         }
         vm.rebuild_fast_native_tags();
         vm.hydrate_builtin_protos();
@@ -2544,7 +2613,7 @@ impl Vm {
     }
 
     fn rebuild_fast_native_tags(&mut self) {
-        let entries: [(u32, u8); 46] = [
+        let entries: [(u32, u8); 52] = [
             (self.orig_str_replace_oid, 1),
             (self.orig_array_slice_oid, 2),
             (self.orig_object_assign_oid, 3),
@@ -2591,6 +2660,12 @@ impl Vm {
             (self.orig_math_abs_oid, 44),
             (self.orig_math_sqrt_oid, 45),
             (self.orig_math_imul_oid, 46),
+            (self.orig_obj_to_string_oid, 47),
+            (self.orig_object_is_oid, 48),
+            (self.orig_date_get_time_oid, 49),
+            (self.orig_date_to_iso_string_oid, 50),
+            (self.orig_math_min_oid, 51),
+            (self.orig_math_max_oid, 52),
         ];
         let max_oid = entries
             .iter()
@@ -3169,14 +3244,31 @@ impl Vm {
 
     #[inline(always)]
     pub fn watch_proto_atom(&mut self, atom: Atom) {
-        self.watched_proto_bloom |= 1u64 << (atom.0 & 63);
-        self.watched_proto_atoms.insert(atom);
+        let idx = (atom.0 as usize) >> 6;
+        let mask = 1u64 << (atom.0 & 63);
+        if idx < self.watched_proto_bits.len() {
+            unsafe {
+                *self.watched_proto_bits.get_unchecked_mut(idx) |= mask;
+            }
+        } else {
+            self.watch_proto_atom_grow(idx, mask);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn watch_proto_atom_grow(&mut self, idx: usize, mask: u64) {
+        let new_len = (idx + 1).next_power_of_two().max(64);
+        self.watched_proto_bits.resize(new_len, 0);
+        self.watched_proto_bits[idx] |= mask;
     }
 
     #[inline(always)]
     pub(crate) fn is_watched_proto_atom(&self, atom: Atom) -> bool {
-        (self.watched_proto_bloom & (1u64 << (atom.0 & 63))) != 0
-            && self.watched_proto_atoms.contains(&atom)
+        let idx = (atom.0 as usize) >> 6;
+        idx < self.watched_proto_bits.len()
+            && (unsafe { *self.watched_proto_bits.get_unchecked(idx) } & (1u64 << (atom.0 & 63)))
+                != 0
     }
 
     fn seed_watched_proto_atoms(&mut self) {
@@ -3285,7 +3377,7 @@ impl Vm {
     }
 
     /// Re-verify whether `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next`
-    /// remain unmodified and sync `array_iter_clean_epoch = proto_epoch` when clean.
+    /// remain unmodified and sync `array_iter_clean_epoch` + `builtin_iters_clean_epoch` when clean.
     pub fn refresh_array_iter_clean_epoch(&mut self) -> bool {
         let clean = self.check_array_iter_unmodified();
         if clean {
@@ -3293,6 +3385,32 @@ impl Vm {
         } else {
             self.array_iter_clean_epoch = 0;
         }
+        let all_builtin_iters_clean = clean
+            && !self.proto_iter_overridden_slow(
+                self.heap.string_proto,
+                self.orig_string_iter,
+                self.sym_iter_atom,
+            )
+            && !self.proto_iter_overridden_slow(
+                self.heap.map_proto,
+                self.orig_map_iter,
+                self.sym_iter_atom,
+            )
+            && !self.proto_iter_overridden_slow(
+                self.heap.set_proto,
+                self.orig_set_iter,
+                self.sym_iter_atom,
+            )
+            && !self.proto_iter_overridden_slow(
+                self.heap.iterator_proto,
+                self.orig_iter_proto_iter,
+                self.sym_iter_atom,
+            );
+        self.builtin_iters_clean_epoch = if all_builtin_iters_clean {
+            self.proto_epoch
+        } else {
+            0
+        };
         clean
     }
 
@@ -3447,24 +3565,69 @@ impl Vm {
         None
     }
 
+    #[inline(always)]
+    fn mark_prop_stub_proto_slot(&mut self, slot: usize) {
+        self.prop_stub_proto_mask[slot >> 6] |= 1u64 << (slot & 63);
+        self.prop_stub_has_proto = true;
+    }
+
+    /// Clear ONLY prototype/negative entries (`proto_oid != INVALID_OBJ`) from `prop_stub_cache`
+    /// in O(populated_proto_slots) using the 512-byte `prop_stub_proto_mask` (zero 64 KiB wipe!).
+    #[inline]
+    pub(crate) fn clear_prop_stub_proto_entries(&mut self) {
+        if !self.prop_stub_has_proto {
+            return;
+        }
+        for w in 0..PROP_STUB_MASK_WORDS {
+            let mut bits = self.prop_stub_proto_mask[w];
+            if bits == 0 {
+                continue;
+            }
+            self.prop_stub_proto_mask[w] = 0;
+            let base = w << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                let slot = base | b;
+                if self.prop_stub_cache[slot].proto_oid != INVALID_OBJ {
+                    self.prop_stub_cache[slot] = PropStubEntry::EMPTY;
+                }
+                bits &= bits - 1;
+            }
+        }
+        self.prop_stub_has_proto = false;
+    }
+
     /// 2-way LRU insert into `PropStubCache`: overwrite matching Way 0 or Way 1; on miss,
     /// demote Way 0 -> Way 1 and install the new entry into Way 0.
     #[inline(always)]
     fn insert_prop_stub(&mut self, entry: PropStubEntry) {
         let idx = prop_stub_index(entry.shape_id, entry.atom_id);
+        let is_proto = entry.proto_oid != INVALID_OBJ;
         let w0 = unsafe { *self.prop_stub_cache.get_unchecked(idx) };
         if w0.shape_id == entry.shape_id && w0.atom_id == entry.atom_id {
             unsafe { *self.prop_stub_cache.get_unchecked_mut(idx) = entry };
+            if is_proto {
+                self.mark_prop_stub_proto_slot(idx);
+            }
             return;
         }
         let w1 = unsafe { *self.prop_stub_cache.get_unchecked(idx | 1) };
         if w1.shape_id == entry.shape_id && w1.atom_id == entry.atom_id {
             unsafe { *self.prop_stub_cache.get_unchecked_mut(idx | 1) = entry };
+            if is_proto {
+                self.mark_prop_stub_proto_slot(idx | 1);
+            }
             return;
         }
         unsafe {
             *self.prop_stub_cache.get_unchecked_mut(idx | 1) = w0;
             *self.prop_stub_cache.get_unchecked_mut(idx) = entry;
+        }
+        if is_proto {
+            self.mark_prop_stub_proto_slot(idx);
+        }
+        if w0.proto_oid != INVALID_OBJ {
+            self.mark_prop_stub_proto_slot(idx | 1);
         }
     }
 
@@ -3510,11 +3673,7 @@ impl Vm {
             return;
         }
         if self.prop_stub_epoch != self.proto_epoch {
-            for e in self.prop_stub_cache.iter_mut() {
-                if e.proto_oid != INVALID_OBJ {
-                    *e = PropStubEntry::EMPTY;
-                }
-            }
+            self.clear_prop_stub_proto_entries();
             self.prop_stub_epoch = self.proto_epoch;
         }
         self.watch_proto_atom(atom);
@@ -3720,11 +3879,7 @@ impl Vm {
                 self.prop_stub_has_post_ckpt_proto = true;
             }
             if self.prop_stub_epoch != self.proto_epoch {
-                for e in self.prop_stub_cache.iter_mut() {
-                    if e.proto_oid != INVALID_OBJ {
-                        *e = PropStubEntry::EMPTY;
-                    }
-                }
+                self.clear_prop_stub_proto_entries();
                 self.prop_stub_epoch = self.proto_epoch;
             }
         }
@@ -5762,13 +5917,12 @@ impl Vm {
                     return Ok(self.heap.get_slot(owner, slot));
                 }
             }
-            // Single-pass prototype chain walk: skips `accessors` completely when bloom misses,
-            // invokes Proxy / ModuleNamespace prototypes per ECMA-262 §10.1.8.1, and checks
-            // `has_own_accessor` + `shape.lookup` in ONE walk!
+            // Single-pass prototype chain walk: skips `accessors` completely when 2048-bit bloom misses,
+            // invokes Proxy / ModuleNamespace prototypes per ECMA-262 §10.1.8.1, and checks per-shape
+            // `may_have_own_accessor(atom)` + `shape.lookup` in ONE walk!
             let check_all_acc = self.heap.accessors.len() != self.heap.accessors_tracked_len;
             let maybe_accessor = !self.heap.accessors.is_empty()
-                && (check_all_acc
-                    || (self.heap.accessor_atoms_bloom & (1u64 << (atom.0 & 63))) != 0);
+                && (check_all_acc || self.heap.may_have_accessor_atom(atom));
             let found_prop: Option<(Value, u32, u16)> = {
                 let mut cur = oid;
                 let mut depth = 0usize;
@@ -5794,7 +5948,7 @@ impl Vm {
                         }
                     }
                     let shape = self.heap.shapes.get(co.shape);
-                    if maybe_accessor && (check_all_acc || shape.has_own_accessor) {
+                    if maybe_accessor && (check_all_acc || shape.may_have_own_accessor(atom)) {
                         if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
                             hit_acc = Some(acc.clone());
                             break;
@@ -6298,8 +6452,9 @@ impl Vm {
             return Ok(());
         }
         let obj_flags = self.heap.objects[oid as usize].flags;
-        let is_restricted = (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) != 0
-            || oid == self.global_obj;
+        let is_restricted = (obj_flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_ARGUMENTS)) != 0
+            || oid == self.global_obj
+            || ((obj_flags & FLAG_HAS_OWN_META) != 0 && obj_kind != ObjKind::Plain);
         let obj_shape = self.heap.objects[oid as usize].shape;
         let atom = {
             let ic = &self.program.chunks[chunk_idx].prop_ics[ic_idx];
@@ -6517,8 +6672,13 @@ impl Vm {
             self.note_proto_mutation(oid);
         }
         let kind = if old_shape == new_shape { 1u8 } else { 2u8 };
-        // Defense-in-depth: never populate a SetProp overwrite IC for a non-writable shape slot.
-        if kind == 1 && !self.heap.shapes.get(old_shape).is_writable(slot) {
+        // Defense-in-depth: never populate a SetProp IC for a non-writable slot, own accessor, or
+        // unmaterialized ESM TDZ env slot so `FLAG_HAS_OWN_META` plain objects can safely hit IC.
+        let old_sh = self.heap.shapes.get(old_shape);
+        if old_sh.may_have_own_accessor(atom) {
+            return Ok(());
+        }
+        if kind == 1 && (!old_sh.is_writable(slot) || !self.can_cache_own_data_slot(old_shape)) {
             return Ok(());
         }
         if kind == 2 && !self.watch_proto_chain(old_shape) {
@@ -6820,7 +6980,7 @@ impl Vm {
         while cur != INVALID_OBJ && depth < 64 {
             let shape_id = self.heap.objects[cur as usize].shape;
             let shape = self.heap.shapes.get(shape_id);
-            if check_all || shape.has_own_accessor {
+            if check_all || shape.may_have_own_accessor(atom) {
                 if let Some(acc) = self.heap.accessors.get(&(cur, atom)) {
                     return Some(acc.clone());
                 }
@@ -10648,9 +10808,11 @@ impl Vm {
                     // Inline monomorphic IC hit (zero function call, zero 96B PropIc copy!)
                     if let Some(oid) = obj.as_obj_id() {
                         let o = &self.heap.objects[oid as usize];
+                        let ok_flags = (o.flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_ARGUMENTS)) == 0
+                            && ((o.flags & FLAG_HAS_OWN_META) == 0 || (o.kind == ObjKind::Plain && oid != self.global_obj));
                         if o.kind != ObjKind::Proxy
                             && o.kind != ObjKind::ModuleNamespace
-                            && (o.flags & (FLAG_NON_EXTENSIBLE | FLAG_FROZEN | FLAG_HAS_OWN_META)) == 0
+                            && ok_flags
                         {
                             let ic = &self.program.chunks[chunk_idx].prop_ics[ic_idx];
                             if ic.state == 1 && ic.shape_id == o.shape {
@@ -11580,6 +11742,9 @@ impl Vm {
             return Err(self.throw_type_error("Cannot use 'in' operator on non-object"));
         };
         let atom = builtins::val_to_prop_key_atom(self, key_val)?;
+        let check_all_acc = self.heap.accessors.len() != self.heap.accessors_tracked_len;
+        let maybe_acc = !self.heap.accessors.is_empty()
+            && (check_all_acc || self.heap.may_have_accessor_atom(atom));
         let mut cur = oid;
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
@@ -11615,12 +11780,15 @@ impl Vm {
             {
                 return Ok(true);
             }
-            if self.heap.get_own_prop(cur, atom).is_some()
-                || self.heap.accessors.contains_key(&(cur, atom))
+            let sh = self.heap.shapes.get(co.shape);
+            if sh.lookup(atom).is_some()
+                || (maybe_acc
+                    && (check_all_acc || sh.may_have_own_accessor(atom))
+                    && self.heap.accessors.contains_key(&(cur, atom)))
             {
                 return Ok(true);
             }
-            cur = self.heap.get_proto(cur);
+            cur = sh.proto;
             depth += 1;
         }
         Ok(false)
@@ -12123,57 +12291,44 @@ impl Vm {
     pub(crate) fn exec_for_in_keys(&mut self, obj: Value) -> Result<Value, Value> {
         if let Some(oid) = obj.as_obj_id() {
             let o = self.heap.objects[oid as usize];
-            if o.kind == ObjKind::Plain
-                && (o.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0
-                && o.shape != 0
-            {
+            if o.kind == ObjKind::Plain && (o.flags & FLAG_ARGUMENTS) == 0 && o.shape != 0 {
                 let sh = self.heap.shapes.get(o.shape);
                 let proto = sh.proto;
                 let has_non_enum = sh.has_non_enumerable();
-                let proto_clean = proto == INVALID_OBJ
-                    || (proto == self.heap.object_proto
-                        && self.heap.objects[proto as usize].shape
-                            == self.clean_object_proto_shape);
+                let no_own_acc = !sh.has_own_accessor;
+                let proto_clean = no_own_acc
+                    && (proto == INVALID_OBJ
+                        || (proto == self.heap.object_proto
+                            && self.heap.objects[proto as usize].shape
+                                == self.clean_object_proto_shape));
                 if proto_clean {
                     if !has_non_enum && self.ensure_shape_own_keys_cache(o.shape) {
-                        let n = self.heap.shape_own_keys_cache[&o.shape].1.len();
+                        let sids = &self.heap.shape_own_keys_cache[&o.shape].1;
+                        let n = sids.len();
                         if n <= 64 {
                             let mut stack = [Value::UNDEFINED; 64];
-                            {
-                                let sids = &self.heap.shape_own_keys_cache[&o.shape].1;
-                                for (i, &sid) in sids.iter().enumerate() {
-                                    stack[i] = Value::from_str_id(sid);
-                                }
+                            for (i, &sid) in sids.iter().enumerate() {
+                                stack[i] = Value::from_str_id(sid);
                             }
                             return Ok(Value::from_obj_id(
                                 self.heap.alloc_array_from_slice(&stack[..n]),
                             ));
                         }
-                        let vals: Vec<Value> = self.heap.shape_own_keys_cache[&o.shape]
-                            .1
-                            .iter()
-                            .map(|&sid| Value::from_str_id(sid))
-                            .collect();
+                        let vals: Vec<Value> = sids.iter().map(|&sid| Value::from_str_id(sid)).collect();
                         return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
                     } else if has_non_enum && self.ensure_shape_enum_keys_cache(o.shape) {
-                        let n = self.heap.shape_enum_keys_cache[&o.shape].sids.len();
+                        let sids = &self.heap.shape_enum_keys_cache[&o.shape].sids;
+                        let n = sids.len();
                         if n <= 64 {
                             let mut stack = [Value::UNDEFINED; 64];
-                            {
-                                let sids = &self.heap.shape_enum_keys_cache[&o.shape].sids;
-                                for (i, &sid) in sids.iter().enumerate() {
-                                    stack[i] = Value::from_str_id(sid);
-                                }
+                            for (i, &sid) in sids.iter().enumerate() {
+                                stack[i] = Value::from_str_id(sid);
                             }
                             return Ok(Value::from_obj_id(
                                 self.heap.alloc_array_from_slice(&stack[..n]),
                             ));
                         }
-                        let vals: Vec<Value> = self.heap.shape_enum_keys_cache[&o.shape]
-                            .sids
-                            .iter()
-                            .map(|&sid| Value::from_str_id(sid))
-                            .collect();
+                        let vals: Vec<Value> = sids.iter().map(|&sid| Value::from_str_id(sid)).collect();
                         return Ok(Value::from_obj_id(self.heap.alloc_array_from_slice(&vals)));
                     }
                 }
@@ -17244,8 +17399,28 @@ impl Vm {
         Ok(false)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn proto_iter_overridden(
+        &self,
+        proto: u32,
+        orig_iter: Option<Value>,
+        sym_atom: Option<Atom>,
+    ) -> bool {
+        if self.builtin_iters_clean_epoch == self.proto_epoch
+            && sym_atom == self.sym_iter_atom
+            && (proto == self.heap.array_proto
+                || proto == self.heap.map_proto
+                || proto == self.heap.set_proto
+                || proto == self.heap.string_proto
+                || proto == self.heap.iterator_proto)
+        {
+            return false;
+        }
+        self.proto_iter_overridden_slow(proto, orig_iter, sym_atom)
+    }
+
+    #[inline]
+    fn proto_iter_overridden_slow(
         &self,
         proto: u32,
         orig_iter: Option<Value>,
@@ -17265,6 +17440,143 @@ impl Vm {
             Some(expected) => cur != Some(expected),
             None => cur.is_some(),
         }
+    }
+
+    #[inline(always)]
+    fn is_to_string_tag_clean(&mut self) -> bool {
+        if self.to_string_tag_clean_epoch == self.proto_epoch {
+            return true;
+        }
+        self.refresh_to_string_tag_clean_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_to_string_tag_clean_cold(&mut self) -> bool {
+        let Some(tag_atom) = self.sym_to_string_tag_atom else {
+            return false;
+        };
+        let op = self.heap.object_proto;
+        if op == INVALID_OBJ
+            || self.heap.get_proto(op) != INVALID_OBJ
+            || self.heap.get_own_prop(op, tag_atom).is_some()
+            || self.heap.accessors.contains_key(&(op, tag_atom))
+        {
+            return false;
+        }
+        for proto in [
+            self.heap.array_proto,
+            self.heap.function_proto,
+            self.heap.date_proto,
+            self.heap.regexp_proto,
+            self.heap.error_proto,
+            self.heap.string_proto,
+            self.heap.number_proto,
+            self.heap.boolean_proto,
+        ] {
+            if proto == INVALID_OBJ
+                || self.heap.get_proto(proto) != op
+                || self.heap.get_own_prop(proto, tag_atom).is_some()
+                || self.heap.accessors.contains_key(&(proto, tag_atom))
+            {
+                return false;
+            }
+        }
+        for (proto, expected) in [
+            (self.heap.map_proto, "Map"),
+            (self.heap.set_proto, "Set"),
+            (self.heap.symbol_proto, "Symbol"),
+            (self.heap.bigint_proto, "BigInt"),
+        ] {
+            if proto == INVALID_OBJ
+                || self.heap.get_proto(proto) != op
+                || self.heap.accessors.contains_key(&(proto, tag_atom))
+            {
+                return false;
+            }
+            let ok = self
+                .heap
+                .get_own_prop(proto, tag_atom)
+                .and_then(Value::as_str_id)
+                .is_some_and(|sid| self.heap.str_ref(sid) == expected);
+            if !ok {
+                return false;
+            }
+        }
+        self.to_string_tag_clean_epoch = self.proto_epoch;
+        true
+    }
+
+    /// Ultra-fast TC39 §20.1.3.6 `Object.prototype.toString` returning a pinned `TAG_STR` bits
+    /// value, or `Value::EMPTY.bits()` to delegate custom `Symbol.toStringTag`/Proxy/subclasses.
+    #[inline]
+    pub(crate) fn object_to_string_fast_bits(&mut self, v: Value) -> u64 {
+        if v == Value::UNDEFINED {
+            return self.to_string_tag_bits[0];
+        }
+        if v == Value::NULL {
+            return self.to_string_tag_bits[1];
+        }
+        if !self.is_to_string_tag_clean() {
+            return Value::EMPTY.bits();
+        }
+        if let Some(oid) = v.as_obj_id() {
+            let obj = unsafe { *self.heap.objects.get_unchecked(oid as usize) };
+            if (obj.flags & FLAG_ARGUMENTS) != 0 {
+                return Value::EMPTY.bits();
+            }
+            let sh = self.heap.shapes.get(obj.shape);
+            let tag_idx = match obj.kind {
+                ObjKind::Plain
+                    if sh.proto == self.heap.object_proto || sh.proto == INVALID_OBJ =>
+                {
+                    7usize
+                }
+                ObjKind::Array if sh.proto == self.heap.array_proto => 8,
+                ObjKind::Closure | ObjKind::NativeFn | ObjKind::BoundFn
+                    if sh.proto == self.heap.function_proto =>
+                {
+                    9
+                }
+                ObjKind::Date if sh.proto == self.heap.date_proto => 10,
+                ObjKind::RegExp if sh.proto == self.heap.regexp_proto => 11,
+                ObjKind::Error if sh.proto == self.heap.error_proto => 12,
+                ObjKind::Map if sh.proto == self.heap.map_proto => 13,
+                ObjKind::Set if sh.proto == self.heap.set_proto => 14,
+                _ => return Value::EMPTY.bits(),
+            };
+            let Some(tag_atom) = self.sym_to_string_tag_atom else {
+                return Value::EMPTY.bits();
+            };
+            if sh.may_have_own_accessor(tag_atom) {
+                return Value::EMPTY.bits();
+            }
+            let cache_slot = (obj.shape as usize) & 255;
+            let key = obj.shape.wrapping_add(1);
+            if self.shape_no_to_string_tag[cache_slot] != key {
+                if sh.lookup(tag_atom).is_some() {
+                    return Value::EMPTY.bits();
+                }
+                self.shape_no_to_string_tag[cache_slot] = key;
+            }
+            return self.to_string_tag_bits[tag_idx];
+        }
+        if v.is_bool() {
+            return self.to_string_tag_bits[2];
+        }
+        if v.is_number() {
+            return self.to_string_tag_bits[3];
+        }
+        if v.is_str() {
+            return self.to_string_tag_bits[4];
+        }
+        if v.is_sym() {
+            return self.to_string_tag_bits[5];
+        }
+        if v.is_bigint() {
+            return self.to_string_tag_bits[6];
+        }
+        Value::EMPTY.bits()
     }
 
     /// Fast O(1) check that a sync `ObjKind::Generator` uses unmodified `%GeneratorPrototype%.next`
@@ -20061,22 +20373,140 @@ pub mod jit_helpers {
                                 return r;
                             }
                         }
+                        47 => {
+                            let r = vm.object_to_string_fast_bits(this_v);
+                            if r != Value::EMPTY.bits() {
+                                return r;
+                            }
+                        }
+                        48 if argc == 2 => {
+                            let a = args[0];
+                            let b = args[1];
+                            let same = if a.bits() == b.bits() {
+                                true
+                            } else if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+                                if fa.is_nan() && fb.is_nan() {
+                                    true
+                                } else if fa == 0.0 && fb == 0.0 {
+                                    fa.is_sign_positive() == fb.is_sign_positive()
+                                } else {
+                                    fa == fb
+                                }
+                            } else if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+                                vm.heap.str_ref(sa) == vm.heap.str_ref(sb)
+                            } else if let (Some(ba), Some(bb)) =
+                                (a.as_bigint_id(), b.as_bigint_id())
+                            {
+                                vm.heap.bigints[ba as usize] == vm.heap.bigints[bb as usize]
+                            } else {
+                                false
+                            };
+                            return Value::from_bool(same).bits();
+                        }
+                        49 => {
+                            if let Some(d_oid) = this_v.as_obj_id() {
+                                let d_obj = unsafe { *vm.heap.objects.get_unchecked(d_oid as usize) };
+                                if d_obj.kind == ObjKind::Date {
+                                    let ms = unsafe {
+                                        *vm.heap.dates.get_unchecked(d_obj.extra as usize)
+                                    };
+                                    return Value::from_number(ms).bits();
+                                }
+                            }
+                        }
+                        50 => {
+                            if let Some(d_oid) = this_v.as_obj_id() {
+                                let d_obj = unsafe { *vm.heap.objects.get_unchecked(d_oid as usize) };
+                                if d_obj.kind == ObjKind::Date {
+                                    let ms = unsafe {
+                                        *vm.heap.dates.get_unchecked(d_obj.extra as usize)
+                                    };
+                                    let mut buf = [0u8; 32];
+                                    if let Some(iso) =
+                                        crate::builtins::format_iso_date_into(ms, &mut buf)
+                                    {
+                                        let sid = vm.heap.alloc_str(iso);
+                                        if vm.strings_ptr != vm.heap.strings.as_ptr() {
+                                            vm.strings_ptr = vm.heap.strings.as_ptr();
+                                        }
+                                        vm.poll_jit_gc_request();
+                                        return Value::from_str_id(sid).bits();
+                                    }
+                                }
+                            }
+                        }
+                        51 if argc == 2 => {
+                            let a = args[0];
+                            let b = args[1];
+                            if a.is_int() && b.is_int() {
+                                let ai = a.as_int_unchecked();
+                                let bi = b.as_int_unchecked();
+                                return Value::from_int(ai.min(bi)).bits();
+                            }
+                            if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+                                let out = if fa.is_nan() || fb.is_nan() {
+                                    f64::NAN
+                                } else if fa == 0.0 && fb == 0.0 {
+                                    if fa.is_sign_negative() || fb.is_sign_negative() {
+                                        -0.0
+                                    } else {
+                                        0.0
+                                    }
+                                } else if fa < fb {
+                                    fa
+                                } else {
+                                    fb
+                                };
+                                return Value::from_number(out).bits();
+                            }
+                        }
+                        52 if argc == 2 => {
+                            let a = args[0];
+                            let b = args[1];
+                            if a.is_int() && b.is_int() {
+                                let ai = a.as_int_unchecked();
+                                let bi = b.as_int_unchecked();
+                                return Value::from_int(ai.max(bi)).bits();
+                            }
+                            if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+                                let out = if fa.is_nan() || fb.is_nan() {
+                                    f64::NAN
+                                } else if fa == 0.0 && fb == 0.0 {
+                                    if fa.is_sign_positive() || fb.is_sign_positive() {
+                                        0.0
+                                    } else {
+                                        -0.0
+                                    }
+                                } else if fa > fb {
+                                    fa
+                                } else {
+                                    fb
+                                };
+                                return Value::from_number(out).bits();
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
-            // Fast `Object.prototype.hasOwnProperty.call(obj, key)` zero-frame intercept!
-            if oid == vm.orig_fn_call_oid
-                && argc == 2
-                && this_v.as_obj_id() == Some(vm.orig_obj_has_own_prop_oid)
-            {
-                let r = crate::jit_fastpaths::jit_object_has_own_fast(
-                    vm,
-                    args[0].bits(),
-                    args[1].bits(),
-                );
-                if r != Value::EMPTY.bits() {
-                    return r;
+            // Fast `Object.prototype.hasOwnProperty.call(obj, key)` & `Object.prototype.toString.call(v)` zero-frame intercepts!
+            if oid == vm.orig_fn_call_oid {
+                let target_fn_oid = this_v.as_obj_id();
+                if argc == 2 && target_fn_oid == Some(vm.orig_obj_has_own_prop_oid) {
+                    let r = crate::jit_fastpaths::jit_object_has_own_fast(
+                        vm,
+                        args[0].bits(),
+                        args[1].bits(),
+                    );
+                    if r != Value::EMPTY.bits() {
+                        return r;
+                    }
+                } else if argc <= 1 && target_fn_oid == Some(vm.orig_obj_to_string_oid) {
+                    let recv = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let r = vm.object_to_string_fast_bits(recv);
+                    if r != Value::EMPTY.bits() {
+                        return r;
+                    }
                 }
             }
         }
@@ -21113,7 +21543,7 @@ struct HeapImage {
     free_bound_fns: Vec<u32>,
     free_native_fns: Vec<u32>,
 
-    str_l1: [[u64; 2]; 256],
+    str_l1: Box<[[u64; 2]; 1024]>,
     ascii_char_sids: [u32; 128],
     clean_spread_shapes: FxHashSet<ShapeId>,
     shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
@@ -21246,8 +21676,15 @@ pub struct BaseRuntimeImage {
     module_state: crate::modules::ModuleStateSnapshot,
     internal_store_atoms: [Atom; INTERNAL_STORE_COUNT],
     cached_atoms: CachedCommonAtoms,
-    watched_proto_bloom: u64,
-    watched_proto_atoms: FxHashSet<Atom>,
+    watched_proto_bits: Vec<u64>,
+    to_string_tag_bits: [u64; 15],
+    sym_to_string_tag_atom: Option<Atom>,
+    orig_obj_to_string_oid: u32,
+    orig_object_is_oid: u32,
+    orig_date_get_time_oid: u32,
+    orig_date_to_iso_string_oid: u32,
+    orig_math_min_oid: u32,
+    orig_math_max_oid: u32,
 }
 
 const _: fn() = || {
@@ -21271,7 +21708,7 @@ pub struct RequestCheckpoint {
     overflow_slots: Vec<Vec<Value>>,
     strings: Vec<crate::heap::JsStr>,
     str_intern: FxHashMap<crate::heap::JsStr, u32>,
-    str_l1: [[u64; 2]; 256],
+    str_l1: Box<[[u64; 2]; 1024]>,
     arrays: Vec<Vec<Value>>,
     array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
     closures: Vec<crate::heap::ClosureData>,
@@ -21641,7 +22078,7 @@ impl Vm {
             free_module_namespaces: self.heap.free_module_namespaces.clone(),
             free_bound_fns: self.heap.free_bound_fns.clone(),
             free_native_fns: self.heap.free_native_fns.clone(),
-            str_l1: self.heap.str_l1,
+            str_l1: self.heap.str_l1.clone(),
             ascii_char_sids: self.heap.ascii_char_sids,
             clean_spread_shapes: self.heap.clean_spread_shapes.clone(),
             shape_keys_cache: self.heap.shape_keys_cache.clone(),
@@ -21769,8 +22206,15 @@ impl Vm {
             module_state: self.module_state.snapshot(),
             internal_store_atoms: self.internal_store_atoms,
             cached_atoms: self.cached_atoms,
-            watched_proto_bloom: self.watched_proto_bloom,
-            watched_proto_atoms: self.watched_proto_atoms.clone(),
+            watched_proto_bits: self.watched_proto_bits.clone(),
+            to_string_tag_bits: self.to_string_tag_bits,
+            sym_to_string_tag_atom: self.sym_to_string_tag_atom,
+            orig_obj_to_string_oid: self.orig_obj_to_string_oid,
+            orig_object_is_oid: self.orig_object_is_oid,
+            orig_date_get_time_oid: self.orig_date_get_time_oid,
+            orig_date_to_iso_string_oid: self.orig_date_to_iso_string_oid,
+            orig_math_min_oid: self.orig_math_min_oid,
+            orig_math_max_oid: self.orig_math_max_oid,
         }
     }
 
@@ -21952,7 +22396,7 @@ impl Vm {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
-            str_l1: hi.str_l1,
+            str_l1: hi.str_l1.clone(),
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
@@ -22266,11 +22710,23 @@ impl Vm {
             regexp_jit_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 crate::regexp_jit::DEFAULT_UNRESTRICTED_REGEXP_JIT_BUDGET,
             )),
-            watched_proto_bloom: img.watched_proto_bloom,
-            watched_proto_atoms: img.watched_proto_atoms.clone(),
+            watched_proto_bits: img.watched_proto_bits.clone(),
             sym_key_atoms: Vec::new(),
             const_regexp_cache: Vec::new(),
             vm_instance_id: NEXT_VM_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            builtin_iters_clean_epoch: 0,
+            to_string_tag_clean_epoch: 0,
+            sym_to_string_tag_atom: img.sym_to_string_tag_atom,
+            to_string_tag_bits: img.to_string_tag_bits,
+            shape_no_to_string_tag: Box::new([0u32; 256]),
+            orig_obj_to_string_oid: img.orig_obj_to_string_oid,
+            orig_object_is_oid: img.orig_object_is_oid,
+            orig_date_get_time_oid: img.orig_date_get_time_oid,
+            orig_date_to_iso_string_oid: img.orig_date_to_iso_string_oid,
+            orig_math_min_oid: img.orig_math_min_oid,
+            orig_math_max_oid: img.orig_math_max_oid,
+            prop_stub_proto_mask: Box::new([0u64; PROP_STUB_MASK_WORDS]),
+            prop_stub_has_proto: false,
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -22379,7 +22835,7 @@ impl Vm {
             overflow_slots: self.heap.overflow_slots.clone(),
             strings: self.heap.strings.clone(),
             str_intern: ckpt_str_intern,
-            str_l1: self.heap.str_l1,
+            str_l1: self.heap.str_l1.clone(),
             arrays: self.heap.arrays.clone(),
             array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
             closures: self.heap.closures.clone(),
@@ -22647,7 +23103,8 @@ impl Vm {
             self.heap.has_str_slices = false;
             self.heap.str_intern.clone_from(&ckpt.str_intern);
         }
-        self.heap.str_l1 = ckpt.str_l1;
+        self.heap.str_l1.copy_from_slice(&*ckpt.str_l1);
+        self.shape_no_to_string_tag.fill(0);
 
         // Immutable-after-creation arenas: truncate + restore any pre-ckpt free slots
         // (eliminates thousands of Vec/Box<str> clones on `closures`, `regexps`, `bound_fns`, `symbols`!)
@@ -22967,11 +23424,7 @@ impl Vm {
         // `prop_stub_cache` (64 KiB): keep own-property stubs AND pre-checkpoint prototype stubs
         // 100% HOT when no post-checkpoint prototype was cached and `proto_epoch` did not change!
         if self.prop_stub_has_post_ckpt_proto || proto_changed {
-            for e in self.prop_stub_cache.iter_mut() {
-                if e.proto_oid != INVALID_OBJ {
-                    *e = PropStubEntry::EMPTY;
-                }
-            }
+            self.clear_prop_stub_proto_entries();
         }
         self.prop_stub_epoch = self.proto_epoch;
         // `reflect_slot_cache` (32 KiB) validates `e.2 == heap.total_gc_runs as u32`, so bumping

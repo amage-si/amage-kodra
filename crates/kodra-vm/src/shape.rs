@@ -696,17 +696,19 @@ impl ShapeTable {
                 return Some((fnext, parent.prop_order.len() as u16));
             }
         }
-        // Fast path 2: property already exists in `from` (do not build a throwaway HashMap on transient parent!)
-        if let Some(slot) = parent.lookup_no_alloc(key) {
-            return Some((from, slot));
-        }
-        // Fast path 3: cached outgoing transition in spill map (only allocated if > 4 children)
+        // Fast path 2: cached outgoing transition in spill map (only allocated if > 4 children).
+        // Outgoing transitions ONLY map keys absent from `parent.prop_order`, so checking this
+        // BEFORE `lookup_no_alloc(key)` skips scanning `prop_order` on every polymorphic cache hit!
         if fast_len == 4 {
             if let Some(ref map) = parent.transitions {
                 if let Some(&next) = map.get(&key) {
                     return Some((next, parent.prop_order.len() as u16));
                 }
             }
+        }
+        // Fast path 3: property already exists in `from` (do not build a throwaway HashMap on transient parent!)
+        if let Some(slot) = parent.lookup_no_alloc(key) {
+            return Some((from, slot));
         }
         // Hard u16 slot overflow guard: never wrap `slot` to 0 or exceed `MAX_SHAPE_SLOTS`!
         let parent_len = parent.prop_order.len();

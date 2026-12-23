@@ -3493,8 +3493,19 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Unary { op, arg } => match op {
                 UnaryOp::Void => {
-                    let t = self.cur_mut().alloc_reg();
-                    self.compile_expr_into(arg, t)?;
+                    let is_pure_lit = matches!(
+                        arg.kind,
+                        ExprKind::Int(_)
+                            | ExprKind::Float(_)
+                            | ExprKind::Str(_)
+                            | ExprKind::Bool(_)
+                            | ExprKind::Null
+                            | ExprKind::BigInt(_)
+                    );
+                    if !is_pure_lit {
+                        let t = self.cur_mut().alloc_reg();
+                        self.compile_expr_into(arg, t)?;
+                    }
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, dst, 0, 0));
                 }
                 UnaryOp::Typeof => {
@@ -3643,10 +3654,56 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::new(Op::ToNumber, dst, src, 0));
                 }
                 UnaryOp::Not => {
+                    match &arg.kind {
+                        ExprKind::Int(n) => {
+                            self.cur_mut().emit(Instr::with_flags(
+                                Op::LoadBool,
+                                u8::from(*n == 0),
+                                dst,
+                                0,
+                                0,
+                            ));
+                            self.cur_mut().free_temps_to(saved);
+                            return Ok(());
+                        }
+                        ExprKind::Bool(b) => {
+                            self.cur_mut().emit(Instr::with_flags(
+                                Op::LoadBool,
+                                u8::from(!*b),
+                                dst,
+                                0,
+                                0,
+                            ));
+                            self.cur_mut().free_temps_to(saved);
+                            return Ok(());
+                        }
+                        ExprKind::Null => {
+                            self.cur_mut().emit(Instr::with_flags(Op::LoadBool, 1, dst, 0, 0));
+                            self.cur_mut().free_temps_to(saved);
+                            return Ok(());
+                        }
+                        ExprKind::Str(s) => {
+                            self.cur_mut().emit(Instr::with_flags(
+                                Op::LoadBool,
+                                u8::from(s.is_empty()),
+                                dst,
+                                0,
+                                0,
+                            ));
+                            self.cur_mut().free_temps_to(saved);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                     let src = self.compile_expr_ref(arg)?;
                     self.cur_mut().emit(Instr::new(Op::Not, dst, src, 0));
                 }
                 UnaryOp::BitNot => {
+                    if let ExprKind::Int(n) = arg.kind {
+                        self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, dst, !n));
+                        self.cur_mut().free_temps_to(saved);
+                        return Ok(());
+                    }
                     let src = self.compile_expr_ref(arg)?;
                     self.cur_mut().emit(Instr::new(Op::BitNot, dst, src, 0));
                 }
@@ -3655,6 +3712,85 @@ impl<'a> Compiler<'a> {
                 self.compile_update(*op, *prefix, arg, dst)?;
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                // Generic compile-time constant folding for pure literal binary trees
+                // (e.g. bitflags `(1 << 4) | (1 << 5)`, numeric literals, and static string concats).
+                fn eval_const_int(expr: &Expr, depth: u8) -> Option<i32> {
+                    if depth == 0 {
+                        return None;
+                    }
+                    match &expr.kind {
+                        ExprKind::Int(n) => Some(*n),
+                        ExprKind::Unary {
+                            op: UnaryOp::BitNot,
+                            arg,
+                        } => eval_const_int(arg, depth - 1).map(|n| !n),
+                        ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            arg,
+                        } => {
+                            let n = eval_const_int(arg, depth - 1)?;
+                            if n != 0 {
+                                n.checked_neg()
+                            } else {
+                                None // preserve `-0.0`
+                            }
+                        }
+                        ExprKind::Binary { op, lhs, rhs } => {
+                            let a = eval_const_int(lhs, depth - 1)?;
+                            let b = eval_const_int(rhs, depth - 1)?;
+                            match op {
+                                BinaryOp::BitOr => Some(a | b),
+                                BinaryOp::BitAnd => Some(a & b),
+                                BinaryOp::BitXor => Some(a ^ b),
+                                BinaryOp::Shl => Some(a.wrapping_shl((b as u32) & 31)),
+                                BinaryOp::Shr => Some(a.wrapping_shr((b as u32) & 31)),
+                                BinaryOp::Add => a.checked_add(b),
+                                BinaryOp::Sub => a.checked_sub(b),
+                                BinaryOp::Mul if a != 0 && b != 0 => a.checked_mul(b),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                fn eval_const_str(expr: &Expr, out: &mut String, depth: u8) -> bool {
+                    if depth == 0 {
+                        return false;
+                    }
+                    match &expr.kind {
+                        ExprKind::Str(s) => {
+                            if out.len().saturating_add(s.len()) > 1024 {
+                                return false;
+                            }
+                            out.push_str(s);
+                            true
+                        }
+                        ExprKind::Binary {
+                            op: BinaryOp::Add,
+                            lhs,
+                            rhs,
+                        } => eval_const_str(lhs, out, depth - 1) && eval_const_str(rhs, out, depth - 1),
+                        _ => false,
+                    }
+                }
+                if let Some(val) = eval_const_int(expr, 16) {
+                    self.cur_mut().emit(Instr::imm_i32(Op::LoadInt, dst, val));
+                    self.cur_mut().free_temps_to(saved);
+                    return Ok(());
+                }
+                if *op == BinaryOp::Add {
+                    let mut folded_str = String::new();
+                    if eval_const_str(lhs, &mut folded_str, 16)
+                        && eval_const_str(rhs, &mut folded_str, 16)
+                    {
+                        let ci = self
+                            .cur_mut()
+                            .add_const(Constant::Str(folded_str.into_boxed_str()));
+                        self.cur_mut().emit(Instr::imm_u32(Op::LoadConst, dst, ci));
+                        self.cur_mut().free_temps_to(saved);
+                        return Ok(());
+                    }
+                }
                 // Fast peephole: `x + small_int` -> `AddIntImm` (only for `+`, so `"10" - 3` never string-concats!)
                 if *op == BinaryOp::Add {
                     if let ExprKind::Int(imm) = rhs.kind {

@@ -143,9 +143,10 @@ impl BitSet {
         let words = self.words.as_mut_ptr();
         for &id in free_list {
             let idx = id as usize;
-            debug_assert!(idx < len);
-            unsafe {
-                *words.add(idx >> 6) |= 1u64 << (idx & 63);
+            if idx < len {
+                unsafe {
+                    *words.add(idx >> 6) |= 1u64 << (idx & 63);
+                }
             }
         }
         for &(s, e) in free_spans {
@@ -153,12 +154,52 @@ impl BitSet {
         }
         for &id in extra_ids {
             let idx = id as usize;
-            debug_assert!(idx < len);
-            unsafe {
-                *words.add(idx >> 6) |= 1u64 << (idx & 63);
+            if idx < len {
+                unsafe {
+                    *words.add(idx >> 6) |= 1u64 << (idx & 63);
+                }
             }
         }
         true
+    }
+
+    /// Return `highest_set_bit + 1` (or `0` if empty) in O(dead_tail_words).
+    #[inline]
+    fn highest_set_bit_plus_one(&self) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let words = self.len.div_ceil(64);
+        for w in (0..words).rev() {
+            let mut word = unsafe { *self.words.get_unchecked(w) };
+            let base = w << 6;
+            let valid = (self.len - base).min(64);
+            if valid < 64 {
+                word &= (1u64 << valid) - 1;
+            }
+            if word != 0 {
+                return base + (64 - word.leading_zeros() as usize);
+            }
+        }
+        0
+    }
+
+    /// Shrink bitset logical length to `new_len` and zero any trailing bits `>= new_len`.
+    #[inline]
+    fn truncate_to(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let old_words = self.len.div_ceil(64);
+        let new_words = new_len.div_ceil(64);
+        if new_words < old_words {
+            self.words[new_words..old_words].fill(0);
+        }
+        let rem = new_len & 63;
+        if rem != 0 && new_words > 0 {
+            self.words[new_words - 1] &= (1u64 << rem) - 1;
+        }
+        self.len = new_len;
     }
 
     #[inline(always)]
@@ -2227,8 +2268,13 @@ impl Vm {
         {
             ms.mark_value(v);
         }
-        // v0.6.1 / v0.7 pinned `typeof` string singletons & built-in fast-path function OIDs
+        // v0.6.1 / v0.7 pinned `typeof` & `Object.prototype.toString` string singletons
         for &bits in &self.typeof_str_bits {
+            if bits != 0 {
+                ms.mark_value(Value::from_bits(bits));
+            }
+        }
+        for &bits in &self.to_string_tag_bits {
             if bits != 0 {
                 ms.mark_value(Value::from_bits(bits));
             }
@@ -2651,6 +2697,7 @@ impl Vm {
                     }
                 }
                 if first_dead < len {
+                    let has_index = !m.index.is_empty();
                     let mut write_idx = first_dead;
                     if first_dead * 2 >= len {
                         // Prefix-preserving tail compaction: `0..first_dead` indices don't move,
@@ -2664,9 +2711,11 @@ impl Vm {
                                 let kh = if oid_i == 0 { 0u64 } else { k.bits() };
                                 if ms.marked_objects.get((oid_i as u32) as usize) {
                                     m.entries[write_idx] = (k, v);
-                                    m.index.insert(kh, write_idx);
+                                    if has_index {
+                                        m.index.insert(kh, write_idx);
+                                    }
                                     write_idx += 1;
-                                } else {
+                                } else if has_index {
                                     m.index.remove(&kh);
                                 }
                             }
@@ -2685,11 +2734,13 @@ impl Vm {
                             }
                         }
                         m.entries.truncate(write_idx);
-                        m.index.clear();
-                        for (new_idx, &(k, _)) in m.entries.iter().enumerate() {
-                            let oid_i = k.as_int_unchecked();
-                            let kh = if oid_i == 0 { 0u64 } else { k.bits() };
-                            m.index.insert(kh, new_idx);
+                        if has_index {
+                            m.index.clear();
+                            for (new_idx, &(k, _)) in m.entries.iter().enumerate() {
+                                let oid_i = k.as_int_unchecked();
+                                let kh = if oid_i == 0 { 0u64 } else { k.bits() };
+                                m.index.insert(kh, new_idx);
+                            }
                         }
                     }
                     m.live_count = m.entries.len();
@@ -2697,7 +2748,9 @@ impl Vm {
                         && m.entries.len().saturating_mul(4) < m.entries.capacity()
                     {
                         m.entries.shrink_to(256);
-                        m.index.shrink_to(256);
+                        if has_index {
+                            m.index.shrink_to(256);
+                        }
                     }
                 }
             }
@@ -2863,7 +2916,8 @@ impl Vm {
         // Helper: coalesce contiguous runs of `>= FREE_SPAN_MIN_LEN` (16) free object IDs directly
         // into `free_spans` (descending order -> `pop()` returns lowest `oid` span first for sequential
         // L2 cache locality!) and emit isolated `< 16` runs into `free_list` (strictly descending).
-        // Whole `free_w == valid_mask` 64-object words merge in O(1) without touching `free_list`!
+        // Walks FORWARD `0..words` with hardware stream prefetching & software prefetch for newly-dead
+        // `FLAG_GC_FREE` stamps, then reverses `free_spans`/`free_list` in O(runs) (< 1 µs)!
         #[inline]
         fn rebuild_free_list_with_spans(
             free_list: &mut Vec<u32>,
@@ -2883,7 +2937,7 @@ impl Vm {
             let mut run_end = 0usize;
 
             #[inline(always)]
-            fn flush_run(
+            fn flush_run_fwd(
                 free_list: &mut Vec<u32>,
                 free_spans: &mut Vec<(u32, u32)>,
                 rs: usize,
@@ -2896,13 +2950,31 @@ impl Vm {
                 if len >= FREE_SPAN_MIN_LEN {
                     free_spans.push((rs as u32, re as u32));
                 } else {
-                    for idx in (rs..re).rev() {
+                    for idx in rs..re {
                         free_list.push(idx as u32);
                     }
                 }
             }
 
-            for w in (0..words).rev() {
+            #[cfg(target_arch = "x86_64")]
+            let use_nt_stream = sweep_target
+                .is_some_and(|(obj_bytes, _)| n >= 327_680 && (obj_bytes as usize & 15) == 0);
+            #[cfg(target_arch = "x86_64")]
+            let mut did_nt_stream = false;
+            #[cfg(target_arch = "x86_64")]
+            let (nt_lo, nt_hi) = unsafe {
+                // Clean 64-byte free JsObject header (bytes 0..16) + [Value::UNDEFINED; 2] (bytes 16..64):
+                // shape=0, kind=Plain(0), flags=FLAG_GC_FREE, slot_len=0, extra=NO_EXTRA, overflow=NO_OVERFLOW.
+                let w0 = (FLAG_GC_FREE as i64) << 40;
+                let w1 = ((NO_EXTRA as u64) | ((NO_OVERFLOW as u64) << 32)) as i64;
+                let undef = Value::UNDEFINED.bits() as i64;
+                (
+                    std::arch::x86_64::_mm_set_epi64x(w1, w0),
+                    std::arch::x86_64::_mm_set1_epi64x(undef),
+                )
+            };
+
+            for w in 0..words {
                 let marked_w = unsafe { *m_ptr.add(w) };
                 let base = w << 6;
                 let valid_bits = (n - base).min(64);
@@ -2914,7 +2986,7 @@ impl Vm {
                 let free_w = !marked_w & valid_mask;
                 if free_w == 0 {
                     if run_end > run_start {
-                        flush_run(free_list, free_spans, run_start, run_end);
+                        flush_run_fwd(free_list, free_spans, run_start, run_end);
                         run_start = 0;
                         run_end = 0;
                     }
@@ -2927,29 +2999,68 @@ impl Vm {
                     };
                     let mut newly_dead_w = free_w & !prev_free_w;
                     if newly_dead_w == u64::MAX {
-                        for k in 0..64usize {
-                            unsafe {
-                                *obj_bytes.add((base + k) * 64 + 5) = FLAG_GC_FREE;
+                        #[cfg(target_arch = "x86_64")]
+                        if use_nt_stream && base >= 262_144 {
+                            // Slots `0..262_144` (first 16 MiB, popped first after GC) stay cached
+                            // in L3; above 16 MiB, full 64B cache-line non-temporal streaming stores
+                            // (`MOVNTDQ`) eliminate RFO DRAM reads (2x lower DRAM traffic!) AND avoid
+                            // evicting live objects, JIT code, and the hot 0..262k reuse zone!
+                            let mut dst = unsafe {
+                                obj_bytes.add(base * 64) as *mut std::arch::x86_64::__m128i
+                            };
+                            for _ in 0..64usize {
+                                unsafe {
+                                    std::arch::x86_64::_mm_stream_si128(dst, nt_lo);
+                                    std::arch::x86_64::_mm_stream_si128(dst.add(1), nt_hi);
+                                    std::arch::x86_64::_mm_stream_si128(dst.add(2), nt_hi);
+                                    std::arch::x86_64::_mm_stream_si128(dst.add(3), nt_hi);
+                                    dst = dst.add(4);
+                                }
+                            }
+                            did_nt_stream = true;
+                        } else {
+                            let p = unsafe { obj_bytes.add(base * 64 + 5) };
+                            for k in 0..64usize {
+                                if (k & 7) == 0 && base + k + 16 < n {
+                                    unsafe {
+                                        std::arch::x86_64::_mm_prefetch(
+                                            p.add((k + 16) * 64) as *const i8,
+                                            std::arch::x86_64::_MM_HINT_T0,
+                                        );
+                                    }
+                                }
+                                unsafe {
+                                    *p.add(k * 64) = FLAG_GC_FREE;
+                                }
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let p = unsafe { obj_bytes.add(base * 64 + 5) };
+                            for k in 0..64usize {
+                                unsafe {
+                                    *p.add(k * 64) = FLAG_GC_FREE;
+                                }
                             }
                         }
                     } else {
                         while newly_dead_w != 0 {
-                            let bit = 63 - (newly_dead_w.leading_zeros() as usize);
+                            let bit = newly_dead_w.trailing_zeros() as usize;
                             let idx = base | bit;
                             unsafe {
                                 *obj_bytes.add(idx * 64 + 5) = FLAG_GC_FREE;
                             }
-                            newly_dead_w ^= 1u64 << bit;
+                            newly_dead_w &= newly_dead_w - 1;
                         }
                     }
                 }
                 if free_w == valid_mask {
                     let seg_end = base + valid_bits;
-                    if run_end > run_start && run_start == seg_end {
-                        run_start = base;
+                    if run_end > run_start && run_end == base {
+                        run_end = seg_end;
                     } else {
                         if run_end > run_start {
-                            flush_run(free_list, free_spans, run_start, run_end);
+                            flush_run_fwd(free_list, free_spans, run_start, run_end);
                         }
                         run_start = base;
                         run_end = seg_end;
@@ -2958,17 +3069,16 @@ impl Vm {
                 }
                 let mut rem = free_w;
                 while rem != 0 {
-                    let hi_bit = 63 - (rem.leading_zeros() as usize);
-                    let aligned = rem << (63 - hi_bit);
-                    let ones_len = (!aligned).leading_zeros() as usize;
-                    let lo_bit = hi_bit + 1 - ones_len;
+                    let lo_bit = rem.trailing_zeros() as usize;
+                    let shifted = rem >> lo_bit;
+                    let ones_len = (!shifted).trailing_zeros() as usize;
                     let seg_start = base + lo_bit;
-                    let seg_end = base + hi_bit + 1;
-                    if run_end > run_start && run_start == seg_end {
-                        run_start = seg_start;
+                    let seg_end = seg_start + ones_len;
+                    if run_end > run_start && run_end == seg_start {
+                        run_end = seg_end;
                     } else {
                         if run_end > run_start {
-                            flush_run(free_list, free_spans, run_start, run_end);
+                            flush_run_fwd(free_list, free_spans, run_start, run_end);
                         }
                         run_start = seg_start;
                         run_end = seg_end;
@@ -2982,8 +3092,16 @@ impl Vm {
                 }
             }
             if run_end > run_start {
-                flush_run(free_list, free_spans, run_start, run_end);
+                flush_run_fwd(free_list, free_spans, run_start, run_end);
             }
+            #[cfg(target_arch = "x86_64")]
+            if did_nt_stream {
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+            }
+            free_spans.reverse();
+            free_list.reverse();
         }
 
         // Helper: rebuild a `free_list` in strictly descending order directly from `!marked`
@@ -3118,6 +3236,8 @@ impl Vm {
                 }
             });
         }
+        let orig_obj_n = obj_n;
+        let mut obj_n = obj_n;
         if obj_n > 0 {
             let rem_free_len = self.heap.free_objects.len();
             let old_free_spans_objs: usize =
@@ -3127,7 +3247,31 @@ impl Vm {
             let old_free_total = rem_free_len + old_free_spans_objs + jit_ret_n;
             freed_objects = total_free_after.saturating_sub(old_free_total);
 
-            if freed_objects == 0 {
+            // Zero-write dead-tail truncation: when `>= 4096` contiguous dead objects sit at the
+            // tail of `heap.objects` (with no freed prototypes and respecting any active
+            // `RequestCheckpoint` watermark), `objects.truncate(trunc_len)` reclaims the entire
+            // dead tail in 1 instruction with ZERO `FLAG_GC_FREE` DRAM writes!
+            let mut truncated_tail = false;
+            if freed_objects > 0 && !freed_proto {
+                let live_tail = ms.marked_objects.highest_set_bit_plus_one();
+                let ckpt_wm = self
+                    .checkpoint_obj_wm
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let ckpt_floor = if ckpt_wm == usize::MAX {
+                    0
+                } else {
+                    ckpt_wm.min(obj_n)
+                };
+                let trunc_len = live_tail.max(ckpt_floor);
+                if obj_n.saturating_sub(trunc_len) >= 4096 {
+                    self.heap.objects.truncate(trunc_len);
+                    ms.marked_objects.truncate_to(trunc_len);
+                    obj_n = trunc_len;
+                    truncated_tail = true;
+                }
+            }
+
+            if freed_objects == 0 && !truncated_tail {
                 if jit_ret_n > 0 {
                     rebuild_free_list_with_spans(
                         &mut self.heap.free_objects,
@@ -3138,6 +3282,10 @@ impl Vm {
                     );
                     ms.prev_free_objects_sorted = true;
                 }
+            } else if live_objects == obj_n {
+                self.heap.free_objects.clear();
+                ms.free_spans.clear();
+                ms.prev_free_objects_sorted = true;
             } else {
                 // Fast O(free_spans + words) bitmap population BEFORE clearing `free_objects`/`free_spans`:
                 let has_free = ms.was_free_tmp.populate_from_free_list_and_spans(
@@ -3450,7 +3598,7 @@ impl Vm {
                 .retain(|_, &mut id| ms.marked_strings.get(id as usize));
         }
         if freed_strings > 0 {
-            for bucket in &mut self.heap.str_l1 {
+            for bucket in self.heap.str_l1.iter_mut() {
                 let e0 = bucket[0];
                 if e0 != 0 && !ms.marked_strings.get((e0 as u32) as usize) {
                     bucket[0] = 0;
@@ -3861,15 +4009,34 @@ impl Vm {
             self.utf16_cache
                 .retain_marked(|sid| ms.marked_strings.get(sid as usize));
         }
-        if freed_proto {
-            for e in self.prop_stub_cache.iter_mut() {
-                if e.proto_oid != INVALID_OBJ
-                    && e.proto_oid != crate::vm::PROP_STUB_MISSING
-                    && !ms.marked_objects.get(e.proto_oid as usize)
-                {
-                    *e = crate::vm::PropStubEntry::EMPTY;
+        if freed_proto && self.prop_stub_has_proto {
+            let mut any_left = false;
+            for w in 0..crate::vm::PROP_STUB_MASK_WORDS {
+                let mut bits = self.prop_stub_proto_mask[w];
+                if bits == 0 {
+                    continue;
                 }
+                let base = w << 6;
+                let mut keep = 0u64;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let slot = base | b;
+                    let pid = self.prop_stub_cache[slot].proto_oid;
+                    if pid != INVALID_OBJ {
+                        if pid != crate::vm::PROP_STUB_MISSING
+                            && !ms.marked_objects.get(pid as usize)
+                        {
+                            self.prop_stub_cache[slot] = crate::vm::PropStubEntry::EMPTY;
+                        } else {
+                            keep |= 1u64 << b;
+                            any_left = true;
+                        }
+                    }
+                    bits &= bits - 1;
+                }
+                self.prop_stub_proto_mask[w] = keep;
             }
+            self.prop_stub_has_proto = any_left;
         }
 
         // Update generational streak counters & reset 512-object card table for next cycle.
@@ -3881,7 +4048,7 @@ impl Vm {
             ms.minor_gc_streak = ms.minor_gc_streak.saturating_add(1);
         }
         ms.reset_card_table(obj_n, self.heap.maps.len(), self.heap.sets.len());
-        let clear_cards = obj_n.div_ceil(1usize << CARD_SHIFT).min(8192);
+        let clear_cards = orig_obj_n.div_ceil(1usize << CARD_SHIFT).min(8192);
         if clear_cards > 0 {
             self.dirty_cards_buf[..clear_cards].fill(0);
         }

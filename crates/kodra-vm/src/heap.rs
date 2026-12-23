@@ -1737,6 +1737,10 @@ pub struct BoundFnData {
     pub bound_args: Vec<Value>,
 }
 
+/// Maximum entry count for linear SameValueZero scan in `MapData`/`SetData` before promoting
+/// to the `FxHashMap` `index` (avoids `HashMap` malloc/free/rehash on small Maps/Sets).
+pub const SMALL_COLLECTION_LINEAR_LIMIT: usize = 16;
+
 /// Insertion-ordered JS `Map` backing store (using NaN-boxed `Value` key bits with `SameValueZero`).
 #[derive(Debug, Clone, Default)]
 pub struct MapData {
@@ -1750,6 +1754,222 @@ pub struct SetData {
     pub items: Vec<Value>,
     pub index: FxHashMap<u64, usize>,
     pub live_count: usize,
+}
+
+impl MapData {
+    /// Linear SameValueZero lookup over `entries` (used when `index.is_empty()` on small Maps `<= 16`).
+    #[inline]
+    pub fn find_linear(&self, heap: &Heap, key: Value) -> Option<usize> {
+        for (i, &(k, _)) in self.entries.iter().enumerate() {
+            if k != Value::EMPTY && same_value_zero(heap, k, key) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Lookup entry index supporting BOTH lazy-linear small maps (`index.is_empty()`) and hashed maps.
+    #[inline]
+    pub fn get_entry_index(&self, heap: &Heap, key: Value) -> Option<usize> {
+        if self.live_count == 0 {
+            return None;
+        }
+        if self.index.is_empty() {
+            return self.find_linear(heap, key);
+        }
+        let kh = map_key_hash(heap, key);
+        self.index.get(&kh).copied()
+    }
+
+    /// Lookup value supporting BOTH lazy-linear small maps (`index.is_empty()`) and hashed maps.
+    #[inline]
+    pub fn get_val(&self, heap: &Heap, key: Value) -> Option<Value> {
+        self.get_entry_index(heap, key).map(|idx| self.entries[idx].1)
+    }
+
+    /// Membership check supporting BOTH lazy-linear small maps and hashed maps.
+    #[inline]
+    pub fn has_val(&self, heap: &Heap, key: Value) -> bool {
+        self.get_entry_index(heap, key).is_some()
+    }
+
+    /// Materialize `self.index` from `self.entries` (called when crossing `SMALL_COLLECTION_LINEAR_LIMIT`).
+    #[cold]
+    #[inline(never)]
+    pub fn promote_index(&mut self, heap: &Heap) {
+        if !self.index.is_empty() || self.live_count == 0 {
+            return;
+        }
+        self.index.reserve(self.live_count.max(SMALL_COLLECTION_LINEAR_LIMIT));
+        for (i, &(k, _)) in self.entries.iter().enumerate() {
+            if k != Value::EMPTY {
+                let kh = map_key_hash(heap, k);
+                self.index.insert(kh, i);
+            }
+        }
+    }
+
+    /// Insert or update `(key, val)`. When `lazy_small` is `true` and `entries.len() < SMALL_COLLECTION_LINEAR_LIMIT`
+    /// with `index.is_empty()`, stays 100% hash-map-free; otherwise maintains `self.index`.
+    #[inline]
+    pub fn set_val(&mut self, heap: &Heap, key: Value, val: Value, lazy_small: bool) -> bool {
+        let norm_key = if key.as_f64() == Some(0.0) {
+            Value::from_int(0)
+        } else {
+            key
+        };
+        if self.index.is_empty() && lazy_small {
+            if let Some(idx) = self.find_linear(heap, norm_key) {
+                self.entries[idx].1 = val;
+                return false;
+            }
+            if self.entries.len() < SMALL_COLLECTION_LINEAR_LIMIT {
+                self.entries.push((norm_key, val));
+                self.live_count += 1;
+                return true;
+            }
+            self.promote_index(heap);
+        } else if self.index.is_empty() && self.live_count > 0 {
+            self.promote_index(heap);
+        }
+        let kh = map_key_hash(heap, norm_key);
+        match self.index.entry(kh) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                self.entries[*e.get()].1 = val;
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let idx = self.entries.len();
+                self.entries.push((norm_key, val));
+                e.insert(idx);
+                self.live_count += 1;
+                true
+            }
+        }
+    }
+
+    /// Delete `key` supporting BOTH lazy-linear small maps and hashed maps.
+    #[inline]
+    pub fn delete_val(&mut self, heap: &Heap, key: Value) -> bool {
+        if self.live_count == 0 {
+            return false;
+        }
+        if self.index.is_empty() {
+            if let Some(idx) = self.find_linear(heap, key) {
+                self.entries[idx] = (Value::EMPTY, Value::EMPTY);
+                self.live_count -= 1;
+                return true;
+            }
+            return false;
+        }
+        let kh = map_key_hash(heap, key);
+        if let Some(idx) = self.index.remove(&kh) {
+            self.entries[idx] = (Value::EMPTY, Value::EMPTY);
+            self.live_count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl SetData {
+    /// Linear SameValueZero lookup over `items` (used when `index.is_empty()` on small Sets `<= 16`).
+    #[inline]
+    pub fn find_linear(&self, heap: &Heap, key: Value) -> Option<usize> {
+        for (i, &k) in self.items.iter().enumerate() {
+            if k != Value::EMPTY && same_value_zero(heap, k, key) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Membership check supporting BOTH lazy-linear small sets (`index.is_empty()`) and hashed sets.
+    #[inline]
+    pub fn has_val(&self, heap: &Heap, key: Value) -> bool {
+        if self.live_count == 0 {
+            return false;
+        }
+        if self.index.is_empty() {
+            return self.find_linear(heap, key).is_some();
+        }
+        let kh = map_key_hash(heap, key);
+        self.index.contains_key(&kh)
+    }
+
+    /// Materialize `self.index` from `self.items` (called when crossing `SMALL_COLLECTION_LINEAR_LIMIT`).
+    #[cold]
+    #[inline(never)]
+    pub fn promote_index(&mut self, heap: &Heap) {
+        if !self.index.is_empty() || self.live_count == 0 {
+            return;
+        }
+        self.index.reserve(self.live_count.max(SMALL_COLLECTION_LINEAR_LIMIT));
+        for (i, &k) in self.items.iter().enumerate() {
+            if k != Value::EMPTY {
+                let kh = map_key_hash(heap, k);
+                self.index.insert(kh, i);
+            }
+        }
+    }
+
+    /// Add `val` to the set. Returns `true` iff newly inserted.
+    #[inline]
+    pub fn add_val(&mut self, heap: &Heap, val: Value, lazy_small: bool) -> bool {
+        let norm_val = if val.as_f64() == Some(0.0) {
+            Value::from_int(0)
+        } else {
+            val
+        };
+        if self.index.is_empty() && lazy_small {
+            if self.find_linear(heap, norm_val).is_some() {
+                return false;
+            }
+            if self.items.len() < SMALL_COLLECTION_LINEAR_LIMIT {
+                self.items.push(norm_val);
+                self.live_count += 1;
+                return true;
+            }
+            self.promote_index(heap);
+        } else if self.index.is_empty() && self.live_count > 0 {
+            self.promote_index(heap);
+        }
+        let kh = map_key_hash(heap, norm_val);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.index.entry(kh) {
+            let idx = self.items.len();
+            self.items.push(norm_val);
+            e.insert(idx);
+            self.live_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete `val` supporting BOTH lazy-linear small sets and hashed sets.
+    #[inline]
+    pub fn delete_val(&mut self, heap: &Heap, val: Value) -> bool {
+        if self.live_count == 0 {
+            return false;
+        }
+        if self.index.is_empty() {
+            if let Some(idx) = self.find_linear(heap, val) {
+                self.items[idx] = Value::EMPTY;
+                self.live_count -= 1;
+                return true;
+            }
+            return false;
+        }
+        let kh = map_key_hash(heap, val);
+        if let Some(idx) = self.index.remove(&kh) {
+            self.items[idx] = Value::EMPTY;
+            self.live_count -= 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2376,7 +2596,8 @@ pub struct Heap {
     /// 2-way set-associative tagged L1 intern cache for short strings `1..=32B` (256 sets × 2 ways = 512 entries, 4 KiB).
     /// Each entry packs `((tag32 << 32) | sid)` where `tag32` mixes 24 hash bits + 8-bit length (never 0),
     /// rejecting unique strings in L1 WITHOUT dereferencing `heap.strings` and covering all 32 bytes (incl. ISO-8601 dates!).
-    pub(crate) str_l1: [[u64; 2]; 256],
+    /// 2-way 1024-set L1 short-string interning cache (`(tag32 << 32) | str_id`, 16 KiB boxed).
+    pub(crate) str_l1: Box<[[u64; 2]; 1024]>,
     /// Size-classed recycled heap `String` buffer pool (32..=512B, empty on `Heap::new()` -> 0 startup cost).
     pub(crate) str_buf_pool: [Vec<String>; STR_POOL_BUCKETS],
     /// Bitmask of `str_buf_pool` size classes actually demanded by `alloc_str*` callers.
@@ -2587,7 +2808,7 @@ impl Heap {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
-            str_l1: [[0u64; 2]; 256],
+            str_l1: Box::new([[0u64; 2]; 1024]),
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
@@ -2800,7 +3021,7 @@ impl Heap {
         }
     }
 
-    /// Returns `(set_index_0_255, non_zero_tag32)` hashing ALL bytes of `1..=32B` strings
+    /// Returns `(set_index_0_1023, non_zero_tag32)` hashing ALL bytes of `1..=32B` strings
     /// (covering middle bytes `8..16` and `16..24` so ISO-8601 dates `"2026-MM-DDT10:30:00.000Z"`
     /// and similar fixed-prefix/suffix strings distribute uniformly without collisions).
     #[inline(always)]
@@ -2834,7 +3055,7 @@ impl Heap {
         };
         x = (x ^ (x >> 30)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         x ^= x >> 27;
-        let slot = ((x >> 24) as usize) & 255;
+        let slot = ((x >> 22) as usize) & 1023;
         let tag = (((x >> 32) as u32) & 0xFFFF_FF00) | (len as u32);
         (slot, tag)
     }
@@ -3813,17 +4034,34 @@ impl Heap {
         let init_end = if is_mmap { new_end.min(hw) } else { new_end };
         if old_len < init_end {
             let ptr = self.objects.as_mut_ptr();
-            for idx in old_len..init_end {
-                unsafe {
-                    let slot = ptr.add(idx);
-                    std::ptr::addr_of_mut!((*slot).shape).write(0);
-                    std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
-                    std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
-                    std::ptr::addr_of_mut!((*slot).slot_len).write(0);
-                    std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
-                    std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
-                    std::ptr::addr_of_mut!((*slot).inline_slots)
-                        .write([Value::UNDEFINED; INLINE_SLOTS]);
+            if is_mmap {
+                // On `mmap` arenas, slots in `old_len..hw` are already initialized memory: writing
+                // only the 16-byte `FLAG_GC_FREE` header cuts refill write traffic 4x (inline_slots
+                // are overwritten on bump pop, or scrubbed by `flush_nursery_bump` if unused).
+                for idx in old_len..init_end {
+                    unsafe {
+                        let slot = ptr.add(idx);
+                        std::ptr::addr_of_mut!((*slot).shape).write(0);
+                        std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
+                        std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
+                        std::ptr::addr_of_mut!((*slot).slot_len).write(0);
+                        std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
+                        std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
+                    }
+                }
+            } else {
+                for idx in old_len..init_end {
+                    unsafe {
+                        let slot = ptr.add(idx);
+                        std::ptr::addr_of_mut!((*slot).shape).write(0);
+                        std::ptr::addr_of_mut!((*slot).kind).write(ObjKind::Plain);
+                        std::ptr::addr_of_mut!((*slot).flags).write(FLAG_GC_FREE);
+                        std::ptr::addr_of_mut!((*slot).slot_len).write(0);
+                        std::ptr::addr_of_mut!((*slot).extra).write(NO_EXTRA);
+                        std::ptr::addr_of_mut!((*slot).overflow).write(NO_OVERFLOW);
+                        std::ptr::addr_of_mut!((*slot).inline_slots)
+                            .write([Value::UNDEFINED; INLINE_SLOTS]);
+                    }
                 }
             }
         }
@@ -6479,8 +6717,25 @@ impl Heap {
     }
 }
 
-/// Canonical key for Map/Set (`SameValueZero`: `-0` == `+0`, `NaN` == `NaN`, string equality by content).
+/// ECMA-262 §7.2.11 `SameValueZero(x, y)` for JS `Map`/`Set` keys (handling `-0 === +0`,
+/// `NaN === NaN`, interned/non-interned strings, and BigInt numeric equality).
 #[inline]
+pub fn same_value_zero(heap: &Heap, a: Value, b: Value) -> bool {
+    if a.bits() == b.bits() {
+        return true;
+    }
+    if let (Some(fa), Some(fb)) = (a.as_number(), b.as_number()) {
+        return fa == fb || (fa.is_nan() && fb.is_nan());
+    }
+    if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
+        return heap.str_ref(sa) == heap.str_ref(sb);
+    }
+    if let (Some(ba), Some(bb)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        return heap.bigints[ba as usize] == heap.bigints[bb as usize];
+    }
+    false
+}
+
 pub fn map_key_hash(heap: &Heap, v: Value) -> u64 {
     if v.is_int() {
         return if v.as_int_unchecked() == 0 { 0u64 } else { v.bits() };

@@ -4,7 +4,7 @@
 //! (`BigInt64Array`/`BigUint64Array`/`DataView.getBigInt64`), and `vm.rs` operators.
 
 use crate::builtins;
-use crate::heap::{map_key_hash, ObjKind, FLAG_HAS_OWN_META};
+use crate::heap::{ObjKind, FLAG_HAS_OWN_META};
 use crate::shape::INVALID_OBJ;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -2662,9 +2662,8 @@ fn unbox_primitive_readonly(vm: &Vm, v: Value) -> Option<Value> {
         return None;
     }
     let kv = Value::from_int(oid as i32);
-    let kh = map_key_hash(&vm.heap, kv);
     let m = &vm.heap.maps[map_obj.extra as usize];
-    m.index.get(&kh).map(|&idx| m.entries[idx].1)
+    m.get_val(&vm.heap, kv)
 }
 
 /// ECMA-262 §21.2.3 `thisBigIntValue(value)`: returns the underlying BigInt ID or throws `TypeError`.
