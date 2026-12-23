@@ -1163,7 +1163,70 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     let has_mega_call = vm
         .call_feedback
         .get(chunk_idx)
-        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state >= 2));
+        .is_some_and(|fbs| fbs.iter().any(|fb| fb.state == 255));
+    let has_only_small_poly_calls = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
+        let mut saw_poly = false;
+        for fb in fbs {
+            if fb.state == 0 {
+                continue;
+            }
+            if fb.state == 255 {
+                return false;
+            }
+            let n = (fb.len as usize).min(4);
+            if n == 0 {
+                return false;
+            }
+            if n >= 2 {
+                saw_poly = true;
+            }
+            for e in &fb.entries[..n] {
+                if e.callee_chunk == u32::MAX
+                    || !vm
+                        .program
+                        .chunks
+                        .get(e.callee_chunk as usize)
+                        .is_some_and(|c| !c.code.is_empty() && c.code.len() <= 40)
+                {
+                    return false;
+                }
+            }
+        }
+        saw_poly
+    });
+    let has_small_poly_proto_method_ic = !has_mega_call
+        && vm
+            .call_feedback
+            .get(chunk_idx)
+            .is_none_or(|fbs| fbs.iter().all(|fb| fb.state == 0))
+        && ch.prop_ics.iter().any(|ic| {
+            ic.state == 4
+                && (2..=4).contains(&ic.pic_len)
+                && ic.entries[..ic.pic_len as usize].iter().all(|e| {
+                    if e.proto_obj == kodra_vm::shape::INVALID_OBJ
+                        || (e.proto_obj as usize) >= vm.heap.objects.len()
+                    {
+                        return false;
+                    }
+                    let val = vm.heap.get_slot(e.proto_obj, e.slot);
+                    let Some(oid) = val.as_obj_id() else {
+                        return false;
+                    };
+                    let Some(obj) = vm.heap.objects.get(oid as usize) else {
+                        return false;
+                    };
+                    if obj.kind != kodra_vm::heap::ObjKind::Closure {
+                        return false;
+                    }
+                    let Some(cl) = vm.heap.closure_headers.get(obj.extra as usize) else {
+                        return false;
+                    };
+                    vm.program
+                        .chunks
+                        .get(cl.chunk_idx as usize)
+                        .is_some_and(|c| !c.code.is_empty() && c.code.len() <= 40)
+                })
+        });
     let has_inlinable_small_callee = vm.call_feedback.get(chunk_idx).is_some_and(|fbs| {
         fbs.iter().any(|fb| {
             fb.state == 1
@@ -1310,7 +1373,15 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     // 2. Compact polymorphic compute loops (`06_shapes_polymorphic`, `analyzeAst` in `L3_acorn`):
     //    reject non-recursive high-call library parsers (`R6_yaml`) and megamorphic dispatchers!
     if has_poly_ic && mega_prop_ics <= 1 {
-        if has_loop && (call_count + call_this_count == 0 || is_self_recursive) {
+        if has_loop
+            && (call_count + call_this_count == 0
+                || is_self_recursive
+                || (mega_prop_ics == 0
+                    && call_count == 0
+                    && call_this_count <= 2
+                    && ch.code.len() <= 70
+                    && (has_only_small_poly_calls || has_small_poly_proto_method_ic)))
+        {
             return true;
         }
         if !has_loop && ch.code.len() <= 80 && call_count >= 1 && is_self_recursive {
@@ -1675,6 +1746,51 @@ for (let i = 0; i < 20; i++) megaDispatch(items, fns);
         assert!(
             !auto_policy_picks_turbo(&vm, idx_of("megaDispatch")),
             "megamorphic dispatcher must stay in Tier-2"
+        );
+    }
+
+    #[test]
+    fn r3_polymorphic_method_loop_picks_tier3_on_osr() {
+        let src = r#"
+class PayEv {
+  constructor(a, b) { this.a = a; this.b = b; this.kind = 1; }
+  score(w) { return (this.a - this.b) * w; }
+}
+class RefEv {
+  constructor(a, b) { this.b = b; this.tag = 2; this.a = a; this.kind = 2; }
+  score(w) { return -(this.a + this.b) * w; }
+}
+class UseEv {
+  constructor(a, b) { this.c = 1; this.a = a; this.b = b; this.kind = 3; }
+  score(w) { return this.a * w + this.b; }
+}
+function aggregatePoly(events) {
+  let sum = 0;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    sum += ev.a + ev.score(1.05) + ev.kind;
+  }
+  return sum;
+}
+const evs = [];
+for (let i = 0; i < 60; i++) {
+  const m = i % 3;
+  evs.push(m === 0 ? new PayEv(i, 1) : m === 1 ? new RefEv(i, 2) : new UseEv(i, 3));
+}
+aggregatePoly(evs);
+"#;
+        let mut vm = Vm::new();
+        vm.jit_enabled = false;
+        vm.eval(src).expect("warmup");
+        let idx = vm
+            .program
+            .chunks
+            .iter()
+            .position(|c| c.name.is_some_and(|a| vm.interner.resolve(a) == "aggregatePoly"))
+            .unwrap();
+        assert!(
+            auto_policy_picks_turbo(&vm, idx),
+            "compact 3-shape polymorphic method-dispatch loop must pick Tier-3 even with empty call_feedback"
         );
     }
 

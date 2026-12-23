@@ -183,6 +183,19 @@ pub enum FloatCc {
     Ge,
 }
 
+/// Tag predicate for inline `typeof val === "<tag>"` / `!== "<tag>"` checks (`Op::IsTypeof`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypeofTag {
+    Undefined,
+    Boolean,
+    Number,
+    String,
+    BigInt,
+    Symbol,
+    Object,
+    Function,
+}
+
 /// One scalar or nested-virtual-object reference inside a lazy deopt materialization plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeoptMatVal {
@@ -404,6 +417,8 @@ pub enum Op {
     GenericNeg { val: ValueId },
     GenericNot { val: ValueId },
     GenericTypeof { val: ValueId },
+    /// Inline `typeof val === "<tag>"` (or `!==` when `negate == true`) -> `Repr::Bool`.
+    IsTypeof { val: ValueId, tag: TypeofTag, negate: bool },
     GenericBitAnd { a: ValueId, b: ValueId },
     GenericBitOr { a: ValueId, b: ValueId },
     GenericBitXor { a: ValueId, b: ValueId },
@@ -451,7 +466,16 @@ pub enum Op {
     /// Fast polymorphic/generic property lookup via C-ABI / IC.
     GetPropGeneric { obj: ValueId, atom: Atom, chunk_idx: u32, ic_idx: u16 },
     /// Fast polymorphic/generic property store via C-ABI / IC.
-    SetPropGeneric { obj: ValueId, val: ValueId, atom: Atom, chunk_idx: u32, ic_idx: u16 },
+    /// When `fresh_plain == true`, the receiver is a fresh unescaped `Op::NewObject` and
+    /// `GuardProtoEpoch` proves `Object.prototype` has no setter/non-writable conflict for `atom`!
+    SetPropGeneric {
+        obj: ValueId,
+        val: ValueId,
+        atom: Atom,
+        chunk_idx: u32,
+        ic_idx: u16,
+        fresh_plain: bool,
+    },
     /// Generic element read `obj[key]`.
     GetElemGeneric { obj: ValueId, key: ValueId, deopt: DeoptId },
     /// Generic element write `obj[key] = val`.
@@ -645,6 +669,7 @@ impl Op {
             | Op::ToBool { .. }
             | Op::CmpI32 { .. }
             | Op::StrictEqConstI32 { .. }
+            | Op::IsTypeof { .. }
             | Op::CmpF64 { .. } => Repr::Bool,
 
             Op::GuardObjPtr { .. } => Repr::ObjPtr,
@@ -739,6 +764,7 @@ impl Op {
             | Op::CmpF64 { .. }
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
+            | Op::IsTypeof { .. }
             | Op::GenericStrictEq { .. }
             | Op::GenericStrictNeq { .. }
             | Op::UshrI32ToVal { .. } => SideEffect::Pure,
@@ -808,8 +834,7 @@ impl Op {
     pub const fn clobbers_caller_saved(&self) -> bool {
         matches!(
             self,
-            Op::LoadConstStr { .. }
-                | Op::StoreGlobal { .. }
+            Op::StoreGlobal { .. }
                 | Op::GenericAdd { .. }
                 | Op::GenericSub { .. }
                 | Op::GenericMul { .. }
@@ -826,10 +851,6 @@ impl Op {
                 | Op::GenericIncDec { .. }
                 | Op::GenericEq { .. }
                 | Op::GenericNeq { .. }
-                | Op::GenericLt { .. }
-                | Op::GenericLte { .. }
-                | Op::GenericGt { .. }
-                | Op::GenericGte { .. }
                 | Op::GenericIn { .. }
                 | Op::SetElemGeneric { .. }
                 | Op::NewArray { .. }
@@ -1260,6 +1281,7 @@ impl TurboFunc {
             | Op::GenericNeg { val }
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
+            | Op::IsTypeof { val, .. }
             | Op::GenericBitNot { val }
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
@@ -1567,6 +1589,7 @@ impl TurboFunc {
             | Op::GenericNeg { val }
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
+            | Op::IsTypeof { val, .. }
             | Op::GenericBitNot { val }
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }

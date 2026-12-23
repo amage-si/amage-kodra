@@ -10,8 +10,8 @@
 //!   with `known_shape` propagation into `this.*` and sound `can_deopt_to_caller` gating.
 
 use crate::ir::{
-    BlockId, DeoptId, DeoptState, FloatCc, IntCc, Op, Repr, ShapeCase, TurboFunc, ValueId,
-    ValueRange, ValueType,
+    BlockId, DeoptId, DeoptState, FloatCc, IntCc, Op, Repr, ShapeCase, TurboFunc, TypeofTag,
+    ValueId, ValueRange, ValueType,
 };
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Constant, Instr, Op as BcOp, PicEntry, PropIc};
@@ -1269,6 +1269,8 @@ struct LowerEnv {
     known_dense_arrays: Vec<ValueId>,
     /// Proven primitive JS strings (`TAG_STR`) guarded along this path.
     known_strs: FxHashSet<ValueId>,
+    /// Proven JS numbers (`typeof v === "number"`) along this path.
+    known_numbers: FxHashSet<ValueId>,
     /// Proven primitive JS BigInts (`typeof v === "bigint"`) along this path.
     known_bigints: FxHashSet<ValueId>,
     /// Own inline slots `(obj_oid, byte_off)` proven `typeof obj.prop === "bigint"` along this path.
@@ -1349,6 +1351,10 @@ pub struct SsaBuilder<'a> {
     fresh_plain_objs: FxHashSet<ValueId>,
     /// Values proven `typeof v === "bigint"` on entry to single-predecessor blocks.
     block_known_bigints: FxHashMap<BlockId, Vec<ValueId>>,
+    /// Values proven `typeof v === "number"` on entry to single-predecessor blocks.
+    block_known_numbers: FxHashMap<BlockId, Vec<ValueId>>,
+    /// Values proven `typeof v === "string"` on entry to single-predecessor blocks.
+    block_known_strs: FxHashMap<BlockId, Vec<ValueId>>,
     /// Own inline slots `(obj_oid, byte_off)` proven `typeof obj.prop === "bigint"` on block entry.
     block_known_bigint_props: FxHashMap<BlockId, Vec<(u32, i32)>>,
     /// Heap roots embedded as `ConstTagged` (tracked for watermark eviction & GC safety).
@@ -1458,6 +1464,8 @@ impl<'a> SsaBuilder<'a> {
             last_known_shape: FxHashMap::default(),
             fresh_plain_objs: FxHashSet::default(),
             block_known_bigints: FxHashMap::default(),
+            block_known_numbers: FxHashMap::default(),
+            block_known_strs: FxHashMap::default(),
             block_known_bigint_props: FxHashMap::default(),
             embedded_roots: Vec::new(),
         };
@@ -1493,7 +1501,16 @@ impl<'a> SsaBuilder<'a> {
                 known_ptrs: FxHashMap::default(),
                 known_const_atoms: FxHashMap::default(),
                 known_dense_arrays: Vec::new(),
-                known_strs: FxHashSet::default(),
+                known_strs: b
+                    .block_known_strs
+                    .get(&bb)
+                    .map(|v| v.iter().copied().collect())
+                    .unwrap_or_default(),
+                known_numbers: b
+                    .block_known_numbers
+                    .get(&bb)
+                    .map(|v| v.iter().copied().collect())
+                    .unwrap_or_default(),
                 known_bigints: b
                     .block_known_bigints
                     .get(&bb)
@@ -1703,14 +1720,20 @@ impl<'a> SsaBuilder<'a> {
             .as_obj_id()?;
 
         // Resolve `lhs instanceof rhs` statically for primitives OR known-shape objects!
+        let mut need_lhs_shape_guard: Option<u32> = None;
         let result = if self.is_coercible_prim(lhs) {
             false
         } else {
-            let lhs_sh = env
-                .known_shapes
-                .get(&lhs)
-                .copied()
-                .or_else(|| self.lit_shapes.get(&lhs).copied())?;
+            let lhs_sh = if let Some(&sh) = env.known_shapes.get(&lhs) {
+                sh
+            } else if let Some(&sh) = self.lit_shapes.get(&lhs) {
+                sh
+            } else if let Some(&sh) = self.last_known_shape.get(&lhs) {
+                need_lhs_shape_guard = Some(sh);
+                sh
+            } else {
+                return None;
+            };
             let mut cur = vm.heap.shapes.get(lhs_sh).proto;
             let mut depth = 0usize;
             let mut matched = false;
@@ -1737,6 +1760,19 @@ impl<'a> SsaBuilder<'a> {
 
         let pc_u32 = pc as u32;
         let deopt = self.make_deopt(ch, bc_bb, pc, env);
+        if let Some(lhs_sh) = need_lhs_shape_guard {
+            let lhs_ptr = self.ensure_obj_ptr(cur_bb, lhs, deopt, pc_u32, env);
+            self.func.push_inst(
+                cur_bb,
+                Op::GuardShape {
+                    obj_ptr: lhs_ptr,
+                    shape_id: lhs_sh,
+                    deopt,
+                },
+                pc_u32,
+            );
+            env.known_shapes.insert(lhs, lhs_sh);
+        }
         // Guard exact constructor identity, its shape (no own `[Symbol.hasInstance]` added), and `proto_epoch`!
         self.embedded_roots.push(Value::from_obj_id(ctor_oid));
         self.func.push_inst(
@@ -2674,14 +2710,25 @@ impl<'a> SsaBuilder<'a> {
                             v
                         }
                         Some(Constant::Str(s)) => {
-                            let (_, v) = self.func.push_inst(
-                                cur_bb,
-                                Op::LoadConstStr {
-                                    chunk_idx: chunk_idx as u32,
-                                    const_idx: idx as u32,
-                                },
-                                pc_u32,
-                            );
+                            // Empty string (`sid == 0`) is immortal in `Heap::strings[0]`; all other
+                            // string constants use GC-epoch-cached `Op::LoadConstStr` (`TurboConstStrIc`:
+                            // 5 inline insns, zero C-ABI on hit, zero caller-save clobber, 100% GC-safe!).
+                            let (_, v) = if s.is_empty() {
+                                self.func.push_inst(
+                                    cur_bb,
+                                    Op::ConstTagged(Value::from_str_id(0).bits()),
+                                    pc_u32,
+                                )
+                            } else {
+                                self.func.push_inst(
+                                    cur_bb,
+                                    Op::LoadConstStr {
+                                        chunk_idx: chunk_idx as u32,
+                                        const_idx: idx as u32,
+                                    },
+                                    pc_u32,
+                                )
+                            };
                             self.func.values[v.idx()].ty = ValueType::String;
                             if let Some(atom) = self.vm.interner.lookup(s) {
                                 env.known_const_atoms.insert(v, atom);
@@ -4226,6 +4273,31 @@ impl<'a> SsaBuilder<'a> {
                         }
                     }
                     if !emitted {
+                        let prop_name = self.vm.interner.resolve(ic.atom);
+                        let is_new_obj = self.func.values.get(obj_val.idx()).is_some_and(|vi| {
+                            vi.def_inst != crate::ir::InstId::INVALID
+                                && matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                        });
+                        let fresh_plain_cand = is_new_obj
+                            && prop_name != "__proto__"
+                            && !prop_name.starts_with("__kodra_priv_")
+                            && !prop_name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            && self
+                                .vm
+                                .heap
+                                .get_own_prop(self.vm.heap.object_proto, ic.atom)
+                                .is_none()
+                            && !Self::has_accessor_in_chain(
+                                self.vm,
+                                self.vm.heap.object_proto,
+                                ic.atom,
+                            )
+                            && self.can_speculate()
+                            && !self.pc_deopted(pc);
+                        if fresh_plain_cand {
+                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                            self.ensure_proto_epoch(cur_bb, deopt, pc_u32, env);
+                        }
                         self.func.push_inst(
                             cur_bb,
                             Op::SetPropGeneric {
@@ -4234,11 +4306,16 @@ impl<'a> SsaBuilder<'a> {
                                 atom: ic.atom,
                                 chunk_idx: chunk_idx as u32,
                                 ic_idx,
+                                fresh_plain: fresh_plain_cand,
                             },
                             pc_u32,
                         );
-                        // Generic SetProp may transition any alias's shape or run a setter!
-                        Self::invalidate_env_after_arbitrary_js(env);
+                        if fresh_plain_cand && self.fresh_plain_objs.contains(&obj_val) {
+                            env.known_shapes.remove(&obj_val);
+                        } else {
+                            // Generic SetProp may transition any alias's shape or run a setter!
+                            Self::invalidate_env_after_arbitrary_js(env);
+                        }
                     }
                     self.note_side_effect();
                 }
@@ -4592,9 +4669,19 @@ impl<'a> SsaBuilder<'a> {
                         // inline shape-transition IC (`kind == 3`) AND preserving shapes of unrelated
                         // objects when writing onto an unescaped fresh `{}` (`Op::NewObject`)!
                         let prop_name = self.vm.interner.resolve(atom);
-                        let fresh_safe = self.fresh_plain_objs.contains(&obj)
+                        let is_new_obj = self.func.values.get(obj.idx()).is_some_and(|vi| {
+                            vi.def_inst != crate::ir::InstId::INVALID
+                                && matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                        });
+                        let fresh_plain_cand = is_new_obj
                             && prop_name != "__proto__"
                             && !prop_name.starts_with("__kodra_priv_")
+                            && !prop_name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            && self
+                                .vm
+                                .heap
+                                .get_own_prop(self.vm.heap.object_proto, atom)
+                                .is_none()
                             && !Self::has_accessor_in_chain(
                                 self.vm,
                                 self.vm.heap.object_proto,
@@ -4602,7 +4689,7 @@ impl<'a> SsaBuilder<'a> {
                             )
                             && self.can_speculate()
                             && !self.pc_deopted(pc);
-                        if fresh_safe {
+                        if fresh_plain_cand {
                             let deopt = self.make_deopt(ch, bc_bb, pc, env);
                             self.ensure_proto_epoch(cur_bb, deopt, pc_u32, env);
                         }
@@ -4614,10 +4701,11 @@ impl<'a> SsaBuilder<'a> {
                                 atom,
                                 chunk_idx: chunk_idx as u32,
                                 ic_idx: u16::MAX,
+                                fresh_plain: fresh_plain_cand,
                             },
                             pc_u32,
                         );
-                        if fresh_safe {
+                        if fresh_plain_cand && self.fresh_plain_objs.contains(&obj) {
                             // Fresh `{}` cannot alias any other object and `GuardProtoEpoch` proves
                             // no setter on `Object.prototype` -> only invalidate `obj`'s own shape!
                             env.known_shapes.remove(&obj);
@@ -5891,8 +5979,8 @@ impl<'a> SsaBuilder<'a> {
         self.func.push_inst(bb, Op::ToBool { val }, pc).1
     }
 
-    /// If `cond_b` tests `typeof inner === "bigint"` (or `!==`), record `inner` (and any
-    /// forwarded block param) as a proven primitive BigInt on the unique-predecessor true arm.
+    /// If `cond_b` tests `typeof inner === "<tag>"` (or `!==`), record `inner` (and any
+    /// forwarded block param) as a proven BigInt, Number, or String on the unique-predecessor true arm.
     #[allow(clippy::too_many_arguments)]
     fn record_typeof_bigint_branch(
         &mut self,
@@ -5912,53 +6000,13 @@ impl<'a> SsaBuilder<'a> {
         if cdi == crate::ir::InstId::INVALID {
             return;
         }
-        let eq_val = match self.func.insts[cdi.idx()].op {
-            Op::ToBool { val } => val,
+        let (inner, tag, is_eq) = match self.func.insts[cdi.idx()].op {
+            Op::IsTypeof { val, tag, negate } => (val, tag, !negate),
             _ => return,
         };
-        if !eq_val.is_valid() {
+        if !matches!(tag, TypeofTag::BigInt | TypeofTag::Number | TypeofTag::String) {
             return;
         }
-        let edi = self.func.values[eq_val.idx()].def_inst;
-        if edi == crate::ir::InstId::INVALID {
-            return;
-        }
-        let (a, b, is_eq) = match self.func.insts[edi.idx()].op {
-            Op::GenericStrictEq { a, b, .. } => (a, b, true),
-            Op::GenericStrictNeq { a, b, .. } => (a, b, false),
-            _ => return,
-        };
-        let match_typeof_bigint = |x: ValueId, y: ValueId| -> Option<ValueId> {
-            let xdi = self.func.values.get(x.idx())?.def_inst;
-            let ydi = self.func.values.get(y.idx())?.def_inst;
-            if xdi == crate::ir::InstId::INVALID || ydi == crate::ir::InstId::INVALID {
-                return None;
-            }
-            let Op::GenericTypeof { val: inner } = self.func.insts[xdi.idx()].op else {
-                return None;
-            };
-            let Op::LoadConstStr {
-                chunk_idx,
-                const_idx,
-            } = self.func.insts[ydi.idx()].op
-            else {
-                return None;
-            };
-            let kodra_bytecode::Constant::Str(ref s) = *self
-                .vm
-                .program
-                .chunks
-                .get(chunk_idx as usize)?
-                .consts
-                .get(const_idx as usize)?
-            else {
-                return None;
-            };
-            (s.as_ref() == "bigint").then_some(inner)
-        };
-        let Some(inner) = match_typeof_bigint(a, b).or_else(|| match_typeof_bigint(b, a)) else {
-            return;
-        };
         let (proven_bb, proven_args, proven_pc) = if is_eq {
             (then_bb, then_args, then_pc)
         } else {
@@ -5991,31 +6039,84 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
         }
-        self.block_known_bigints
-            .entry(proven_bb)
-            .or_default()
-            .extend(vals);
-        if inner.is_valid() {
-            let idi = self.func.values[inner.idx()].def_inst;
-            if idi != crate::ir::InstId::INVALID {
-                if let Op::LoadOwnInline { obj_ptr, byte_off } = self.func.insts[idi.idx()].op {
-                    if obj_ptr.is_valid() {
-                        let pdi = self.func.values[obj_ptr.idx()].def_inst;
-                        if pdi != crate::ir::InstId::INVALID {
-                            if let Op::GuardObjPtr { val: obj_v, .. } =
-                                self.func.insts[pdi.idx()].op
-                            {
-                                if let Some(&oid) = self.known_const_objs.get(&obj_v) {
-                                    self.block_known_bigint_props
-                                        .entry(proven_bb)
-                                        .or_default()
-                                        .push((oid, byte_off));
+        match tag {
+            TypeofTag::BigInt => {
+                self.block_known_bigints
+                    .entry(proven_bb)
+                    .or_default()
+                    .extend(vals);
+                if inner.is_valid() {
+                    let idi = self.func.values[inner.idx()].def_inst;
+                    if idi != crate::ir::InstId::INVALID {
+                        if let Op::LoadOwnInline { obj_ptr, byte_off } =
+                            self.func.insts[idi.idx()].op
+                        {
+                            if obj_ptr.is_valid() {
+                                let pdi = self.func.values[obj_ptr.idx()].def_inst;
+                                if pdi != crate::ir::InstId::INVALID {
+                                    if let Op::GuardObjPtr { val: obj_v, .. } =
+                                        self.func.insts[pdi.idx()].op
+                                    {
+                                        if let Some(&oid) = self.known_const_objs.get(&obj_v) {
+                                            self.block_known_bigint_props
+                                                .entry(proven_bb)
+                                                .or_default()
+                                                .push((oid, byte_off));
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            TypeofTag::Number => {
+                self.block_known_numbers
+                    .entry(proven_bb)
+                    .or_default()
+                    .extend(vals);
+            }
+            TypeofTag::String => {
+                self.block_known_strs
+                    .entry(proven_bb)
+                    .or_default()
+                    .extend(vals);
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolve a constant string SSA value (`LoadConstStr` or interned `ConstTagged(sid)`) to `&str`.
+    fn resolve_const_str(&self, v: ValueId) -> Option<&str> {
+        if !v.is_valid() {
+            return None;
+        }
+        let di = self.func.values[v.idx()].def_inst;
+        if di == crate::ir::InstId::INVALID {
+            return None;
+        }
+        match self.func.insts[di.idx()].op {
+            Op::LoadConstStr {
+                chunk_idx,
+                const_idx,
+            } => {
+                let kodra_bytecode::Constant::Str(ref s) = *self
+                    .vm
+                    .program
+                    .chunks
+                    .get(chunk_idx as usize)?
+                    .consts
+                    .get(const_idx as usize)?
+                else {
+                    return None;
+                };
+                Some(s.as_ref())
+            }
+            Op::ConstTagged(bits) => {
+                let sid = Value::from_bits(bits).as_str_id()?;
+                self.vm.heap.strings.get(sid as usize).map(|s| s.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -6031,6 +6132,53 @@ impl<'a> SsaBuilder<'a> {
         env: &mut LowerEnv,
     ) -> ValueId {
         let pc_u32 = pc as u32;
+        // Total zero-deopt fusion: `typeof x === "<tag>"` / `!== "<tag>"` -> 2-4 insn `Op::IsTypeof`!
+        if matches!(
+            op,
+            BcOp::StrictEq
+                | BcOp::StrictNeq
+                | BcOp::StrictEqJumpFalse
+                | BcOp::StrictNeqJumpFalse
+        ) {
+            let match_typeof = |x: ValueId, y: ValueId| -> Option<(ValueId, TypeofTag)> {
+                let xdi = self.func.values.get(x.idx())?.def_inst;
+                if xdi == crate::ir::InstId::INVALID {
+                    return None;
+                }
+                let Op::GenericTypeof { val: inner } = self.func.insts[xdi.idx()].op else {
+                    return None;
+                };
+                let tag = match self.resolve_const_str(y)? {
+                    "undefined" => TypeofTag::Undefined,
+                    "boolean" => TypeofTag::Boolean,
+                    "number" => TypeofTag::Number,
+                    "string" => TypeofTag::String,
+                    "bigint" => TypeofTag::BigInt,
+                    "symbol" => TypeofTag::Symbol,
+                    "object" => TypeofTag::Object,
+                    "function" => TypeofTag::Function,
+                    _ => return None,
+                };
+                Some((inner, tag))
+            };
+            if let Some((inner, tag)) =
+                match_typeof(lhs, rhs).or_else(|| match_typeof(rhs, lhs))
+            {
+                let negate = matches!(op, BcOp::StrictNeq | BcOp::StrictNeqJumpFalse);
+                return self
+                    .func
+                    .push_inst(
+                        bb,
+                        Op::IsTypeof {
+                            val: inner,
+                            tag,
+                            negate,
+                        },
+                        pc_u32,
+                    )
+                    .1;
+            }
+        }
         if self.can_speculate() {
             match op {
                 BcOp::Lt | BcOp::Lte | BcOp::Gt | BcOp::Gte
@@ -6051,7 +6199,11 @@ impl<'a> SsaBuilder<'a> {
                         };
                         return self.func.push_inst(bb, Op::CmpI32 { cc, a: li, b: ri }, pc_u32).1;
                     }
-                    if self.is_known_number(lhs) || self.is_known_number(rhs) {
+                    if self.is_known_number(lhs)
+                        || env.known_numbers.contains(&lhs)
+                        || self.is_known_number(rhs)
+                        || env.known_numbers.contains(&rhs)
+                    {
                         let deopt = self.make_deopt(ch, bc_bb, pc, env);
                         let lf = self.to_f64_val(bb, lhs, deopt, pc_u32);
                         let rf = self.to_f64_val(bb, rhs, deopt, pc_u32);
@@ -7003,7 +7155,16 @@ impl<'a> SsaBuilder<'a> {
                 known_ptrs: blk_ptrs,
                 known_const_atoms: FxHashMap::default(),
                 known_dense_arrays: blk_dense,
-                known_strs: FxHashSet::default(),
+                known_strs: self
+                    .block_known_strs
+                    .get(&bb)
+                    .map(|v| v.iter().copied().collect())
+                    .unwrap_or_default(),
+                known_numbers: self
+                    .block_known_numbers
+                    .get(&bb)
+                    .map(|v| v.iter().copied().collect())
+                    .unwrap_or_default(),
                 known_bigints: self
                     .block_known_bigints
                     .get(&bb)
@@ -7405,6 +7566,8 @@ impl<'a> SsaBuilder<'a> {
                 self.last_known_shape.retain(|v, _| v.idx() < n_vals);
                 self.fresh_plain_objs.retain(|v| v.idx() < n_vals);
                 self.block_known_bigints.retain(|bb, _| bb.idx() < n_blocks);
+                self.block_known_numbers.retain(|bb, _| bb.idx() < n_blocks);
+                self.block_known_strs.retain(|bb, _| bb.idx() < n_blocks);
                 self.block_known_bigint_props
                     .retain(|bb, _| bb.idx() < n_blocks);
                 self.unproven_get_prop.retain(|v, _| v.idx() < n_vals);

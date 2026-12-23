@@ -2233,6 +2233,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GenericNeg { .. }
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
+            | Op::IsTypeof { .. }
             | Op::GenericBitAnd { .. }
             | Op::GenericBitOr { .. }
             | Op::GenericBitXor { .. }

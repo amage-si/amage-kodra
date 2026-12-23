@@ -12,7 +12,7 @@
 //!   `I32ToF64`, `F64ToI32`, `TruncToI32`, `ToBool`, `StrictEqConstI32`, `GenericNot`).
 //! - Constant & identical-target `Op::Branch` -> `Op::Jump` folding.
 
-use crate::ir::{BlockId, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, ValueId, ValueInfo, ValueType};
+use crate::ir::{BlockId, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, TypeofTag, ValueId, ValueInfo, ValueType};
 use crate::verify::{compute_domtree, dominates};
 use kodra_vm::{Value, TAG_INT};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -868,6 +868,84 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                     }
                     _ => FoldAction::None,
                 },
+                Op::IsTypeof { val, tag, negate } => {
+                    let known_tag = match func.values[val.idx()].ty {
+                        ValueType::Undefined => Some(TypeofTag::Undefined),
+                        ValueType::Null => Some(TypeofTag::Object),
+                        ValueType::Bool => Some(TypeofTag::Boolean),
+                        ValueType::Int32 | ValueType::Number => Some(TypeofTag::Number),
+                        ValueType::String => Some(TypeofTag::String),
+                        ValueType::PlainShape(_) | ValueType::DenseArray => Some(TypeofTag::Object),
+                        ValueType::Object | ValueType::Any => match def_op(func, val) {
+                            Some(Op::ConstTagged(bits)) => {
+                                let tv = Value::from_bits(bits);
+                                if tv.is_undefined() {
+                                    Some(TypeofTag::Undefined)
+                                } else if tv.is_null() {
+                                    Some(TypeofTag::Object)
+                                } else if tv.as_bool().is_some() {
+                                    Some(TypeofTag::Boolean)
+                                } else if tv.as_number().is_some() {
+                                    Some(TypeofTag::Number)
+                                } else if tv.is_str() {
+                                    Some(TypeofTag::String)
+                                } else if tv.is_bigint() {
+                                    Some(TypeofTag::BigInt)
+                                } else if tv.is_sym() {
+                                    Some(TypeofTag::Symbol)
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(
+                                Op::BoxI32 { .. }
+                                | Op::BoxF64 { .. }
+                                | Op::UshrI32ToVal { .. }
+                                | Op::StrCharCodeAt { .. },
+                            ) => Some(TypeofTag::Number),
+                            Some(
+                                Op::BoxBool { .. }
+                                | Op::GenericNot { .. }
+                                | Op::GenericEq { .. }
+                                | Op::GenericNeq { .. }
+                                | Op::GenericStrictEq { .. }
+                                | Op::GenericStrictNeq { .. }
+                                | Op::GenericLt { .. }
+                                | Op::GenericLte { .. }
+                                | Op::GenericGt { .. }
+                                | Op::GenericGte { .. }
+                                | Op::GenericIn { .. }
+                                | Op::GenericInstanceof { .. },
+                            ) => Some(TypeofTag::Boolean),
+                            Some(
+                                Op::LoadConstStr { .. }
+                                | Op::ConcatStr { .. }
+                                | Op::GenericTypeof { .. },
+                            ) => Some(TypeofTag::String),
+                            Some(
+                                Op::NewObject
+                                | Op::NewObjectLiteral { .. }
+                                | Op::NewEmptyArray
+                                | Op::NewArray { .. }
+                                | Op::NewRegExp { .. },
+                            ) => Some(TypeofTag::Object),
+                            Some(Op::CreateClosure { .. }) => Some(TypeofTag::Function),
+                            _ => None,
+                        },
+                    };
+                    if let Some(kt) = known_tag {
+                        FoldAction::RewriteOp(Op::ConstBool((kt == tag) ^ negate))
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::LoadLazyArrayLen { val } => {
+                    if const_tagged(func, val) == Some(Value::EMPTY.bits()) {
+                        FoldAction::RewriteOp(Op::ConstI32(0))
+                    } else {
+                        FoldAction::None
+                    }
+                }
 
                 // ---- IEEE-754 Float64 ALU & Math (preserve exact `-0.0` & `NaN` semantics!) ----
                 Op::AddF64 { a, b } => match (const_f64(func, a), const_f64(func, b)) {

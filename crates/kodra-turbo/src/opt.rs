@@ -45,9 +45,18 @@ pub fn optimize(func: &mut TurboFunc) {
         }
         let unboxed = unbox_block_params(func);
         unwrap_deopt_boxes(func);
+        if unboxed {
+            dce(func);
+        }
+        let threaded = thread_const_branch_headers(func);
+        if threaded {
+            simplify_block_params_changed(func);
+            merge_linear_blocks(func);
+            compute_loops(func);
+        }
         gvn_and_guards(func);
         let spec = specialize_generic_ops(func);
-        if !unboxed && !spec && !pea_changed && !folded && !cfg_simplified && !fused_sw {
+        if !unboxed && !threaded && !spec && !pea_changed && !folded && !cfg_simplified && !fused_sw {
             break;
         }
     }
@@ -67,15 +76,33 @@ pub fn optimize(func: &mut TurboFunc) {
         merge_linear_blocks(func);
     }
     if crate::pea::run_lazy_empty_array(func) > 0 {
+        compute_loops(func);
+        remove_non_loop_safepoints(func);
         gvn_and_guards(func);
         crate::fold::fold_constants(func);
         simplify_block_params_changed(func);
         merge_linear_blocks(func);
+        for _ in 0..4 {
+            let unb = unbox_block_params(func);
+            let fld = crate::fold::fold_constants(func);
+            dce(func);
+            let th = thread_const_branch_headers(func);
+            let simp = simplify_block_params_changed(func);
+            if th || unb || fld || simp {
+                merge_linear_blocks(func);
+                compute_loops(func);
+                remove_non_loop_safepoints(func);
+                gvn_and_guards(func);
+            } else {
+                break;
+            }
+        }
         crate::pea::run_pea(func);
         simplify_block_params_changed(func);
         merge_linear_blocks(func);
     }
     compute_loops(func);
+    remove_non_loop_safepoints(func);
     licm(func);
     // Second GVN + Sink exit-only boxes + strip un-specialized GetElemGeneric deopt snapshots + DCE!
     gvn_and_guards(func);
@@ -92,6 +119,457 @@ pub fn optimize(func: &mut TurboFunc) {
     dce(func);
     func.rebuild_preds();
     compute_loops(func);
+    remove_non_loop_safepoints(func);
+    mark_cold_blocks(func);
+}
+
+/// Drop orphaned `Op::GcSafepoint` instructions in blocks outside any loop (`loop_depth == 0`),
+/// e.g. after inlined loop simplification/unrolling (eliminates dead interrupt/GC polls & deopt
+/// live-range extensions on straight-line hot paths!).
+fn remove_non_loop_safepoints(func: &mut TurboFunc) {
+    for bb in &mut func.blocks {
+        if bb.loop_depth == 0 {
+            bb.insts
+                .retain(|&iid| !matches!(func.insts[iid.idx()].op, Op::GcSafepoint { .. }));
+        }
+    }
+}
+
+/// Zero-duplication CFG jump-threading through tiny pure constant-evaluable merge headers
+/// (e.g. `Q` lazy-empty-array length checks `0 < LoadLazyArrayLen(EMPTY)` -> `false` and
+/// unboxed `Bool` diamond branches `Branch(ConstBool(false))`)!
+fn thread_const_branch_headers(func: &mut TurboFunc) -> bool {
+    func.rebuild_preds();
+    let (idom, rpo) = compute_domtree(func);
+    let nb = func.blocks.len();
+    if nb <= 2 {
+        return false;
+    }
+    let mut reachable = vec![false; nb];
+    for &bb in &rpo {
+        reachable[bb.idx()] = true;
+    }
+
+    #[derive(Clone, Copy)]
+    enum AbsVal {
+        I32(i32),
+        Bool(bool),
+        Tagged(u64),
+    }
+
+    let mut changed = false;
+    for &j_bb in &rpo {
+        if j_bb == BlockId::ENTRY {
+            continue;
+        }
+        let b = &func.blocks[j_bb.idx()];
+        if b.preds.len() < 2 || b.params.is_empty() || b.insts.is_empty() || b.insts.len() > 6 {
+            continue;
+        }
+        let Some(&term_iid) = b.insts.last() else {
+            continue;
+        };
+        let Op::Branch {
+            cond,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        } = func.insts[term_iid.idx()].op
+        else {
+            continue;
+        };
+        if then_bb == j_bb || else_bb == j_bb || then_bb == else_bb {
+            continue;
+        }
+        // Only allow pure tiny checks inside `j_bb` (plus `GcSafepoint` on loop headers,
+        // which is skipped ONLY on non-backedge 0-iteration entry bypasses!).
+        let mut has_safepoint = false;
+        let body_ok = b.insts[..b.insts.len() - 1].iter().all(|&iid| match func.insts[iid.idx()].op {
+            Op::ConstI32(_)
+            | Op::ConstBool(_)
+            | Op::ConstTagged(_)
+            | Op::LoadLazyArrayLen { .. }
+            | Op::CmpI32 { .. }
+            | Op::ToBool { .. } => true,
+            Op::GcSafepoint { .. } => {
+                has_safepoint = true;
+                true
+            }
+            _ => false,
+        });
+        if !body_ok {
+            continue;
+        }
+
+        let j_params: Vec<ValueId> = b.params.clone();
+        let j_defs: FxHashSet<ValueId> = b.insts[..b.insts.len() - 1]
+            .iter()
+            .filter_map(|&iid| {
+                let r = func.insts[iid.idx()].result;
+                r.is_valid().then_some(r)
+            })
+            .collect();
+        let then_arg_list: Vec<ValueId> = func.value_list(then_args).to_vec();
+        let else_arg_list: Vec<ValueId> = func.value_list(else_args).to_vec();
+        // Ensure target args never reference instructions defined inside `j_bb`.
+        if then_arg_list.iter().any(|v| j_defs.contains(v))
+            || else_arg_list.iter().any(|v| j_defs.contains(v))
+        {
+            continue;
+        }
+
+        // Precompute which target arm (`then_bb` or `else_bb`) can safely bypass `j_bb`:
+        // bypassing to `target_bb` is SSA-dominance-safe iff NO value defined by `j_bb` (neither
+        // its params nor its inst results) is used in any block outside `{ j_bb } U dom(other_bb)`!
+        let mut can_bypass_to_then = true;
+        let mut can_bypass_to_else = true;
+        let j_all_vals: FxHashSet<ValueId> =
+            j_defs.iter().copied().chain(j_params.iter().copied()).collect();
+        for &rbb in &rpo {
+            if rbb == j_bb {
+                continue;
+            }
+            let dom_by_then = dominates(&idom, then_bb, rbb);
+            let dom_by_else = dominates(&idom, else_bb, rbb);
+            if dom_by_then && dom_by_else {
+                continue;
+            }
+            let mut uses_j_val = false;
+            for &iid in &func.blocks[rbb.idx()].insts {
+                func.for_each_use(iid, true, |v| {
+                    if j_all_vals.contains(&v) {
+                        uses_j_val = true;
+                    }
+                });
+                if uses_j_val {
+                    break;
+                }
+            }
+            if uses_j_val {
+                if !dom_by_else {
+                    can_bypass_to_then = false;
+                }
+                if !dom_by_then {
+                    can_bypass_to_else = false;
+                }
+                if !can_bypass_to_then && !can_bypass_to_else {
+                    break;
+                }
+            }
+        }
+        if !can_bypass_to_then && !can_bypass_to_else {
+            continue;
+        }
+
+        let eval_edge = |func: &TurboFunc, edge_args: &[ValueId]| -> Option<bool> {
+            let mut env: FxHashMap<ValueId, AbsVal> = FxHashMap::default();
+            for (&p, &a) in j_params.iter().zip(edge_args.iter()) {
+                match def_op(func, a) {
+                    Some(Op::ConstI32(c)) => {
+                        env.insert(p, AbsVal::I32(c));
+                    }
+                    Some(Op::ConstBool(bv)) => {
+                        env.insert(p, AbsVal::Bool(bv));
+                    }
+                    Some(Op::ConstTagged(bits)) => {
+                        env.insert(p, AbsVal::Tagged(bits));
+                    }
+                    _ => {}
+                }
+            }
+            let lookup = |env: &FxHashMap<ValueId, AbsVal>, v: ValueId| -> Option<AbsVal> {
+                if let Some(&av) = env.get(&v) {
+                    return Some(av);
+                }
+                match def_op(func, v) {
+                    Some(Op::ConstI32(c)) => Some(AbsVal::I32(c)),
+                    Some(Op::ConstBool(bv)) => Some(AbsVal::Bool(bv)),
+                    Some(Op::ConstTagged(bits)) => Some(AbsVal::Tagged(bits)),
+                    _ => None,
+                }
+            };
+            let insts = &func.blocks[j_bb.idx()].insts;
+            for &iid in &insts[..insts.len() - 1] {
+                let inst = func.insts[iid.idx()];
+                let res = inst.result;
+                match inst.op {
+                    Op::ConstI32(c) => {
+                        env.insert(res, AbsVal::I32(c));
+                    }
+                    Op::ConstBool(bv) => {
+                        env.insert(res, AbsVal::Bool(bv));
+                    }
+                    Op::ConstTagged(bits) => {
+                        env.insert(res, AbsVal::Tagged(bits));
+                    }
+                    Op::LoadLazyArrayLen { val } => {
+                        if matches!(
+                            lookup(&env, val),
+                            Some(AbsVal::Tagged(bits)) if bits == kodra_vm::Value::EMPTY.bits()
+                        ) {
+                            env.insert(res, AbsVal::I32(0));
+                        }
+                    }
+                    Op::CmpI32 { cc, a, b } => {
+                        if let (Some(AbsVal::I32(x)), Some(AbsVal::I32(y))) =
+                            (lookup(&env, a), lookup(&env, b))
+                        {
+                            let r = match cc {
+                                IntCc::Eq => x == y,
+                                IntCc::Ne => x != y,
+                                IntCc::Lt => x < y,
+                                IntCc::Le => x <= y,
+                                IntCc::Gt => x > y,
+                                IntCc::Ge => x >= y,
+                                IntCc::Ult => (x as u32) < (y as u32),
+                                IntCc::Ule => (x as u32) <= (y as u32),
+                                IntCc::Ugt => (x as u32) > (y as u32),
+                                IntCc::Uge => (x as u32) >= (y as u32),
+                            };
+                            env.insert(res, AbsVal::Bool(r));
+                        }
+                    }
+                    Op::ToBool { val } => match lookup(&env, val) {
+                        Some(AbsVal::Bool(bv)) => {
+                            env.insert(res, AbsVal::Bool(bv));
+                        }
+                        Some(AbsVal::Tagged(bits)) => {
+                            if bits == kodra_vm::Value::TRUE.bits() {
+                                env.insert(res, AbsVal::Bool(true));
+                            } else if bits == kodra_vm::Value::FALSE.bits()
+                                || bits == kodra_vm::Value::NULL.bits()
+                                || bits == kodra_vm::Value::UNDEFINED.bits()
+                            {
+                                env.insert(res, AbsVal::Bool(false));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            match lookup(&env, cond) {
+                Some(AbsVal::Bool(bv)) => Some(bv),
+                _ => None,
+            }
+        };
+
+        let remap_args = |edge_args: &[ValueId], target_args: &[ValueId]| -> Vec<ValueId> {
+            target_args
+                .iter()
+                .map(|&v| {
+                    if let Some(pos) = j_params.iter().position(|&p| p == v) {
+                        edge_args[pos]
+                    } else {
+                        v
+                    }
+                })
+                .collect()
+        };
+
+        let preds = func.blocks[j_bb.idx()].preds.clone();
+        for pred in preds {
+            if !reachable[pred.idx()] || pred == j_bb {
+                continue;
+            }
+            // Never bypass a `GcSafepoint` along a loop backedge (`j_bb` dominates `pred`)!
+            if has_safepoint && dominates(&idom, j_bb, pred) {
+                continue;
+            }
+            let Some(&pterm) = func.blocks[pred.idx()].insts.last() else {
+                continue;
+            };
+            match func.insts[pterm.idx()].op {
+                Op::Jump { target, args } if target == j_bb => {
+                    let eargs = func.value_list(args).to_vec();
+                    if let Some(dir) = eval_edge(func, &eargs) {
+                        let (new_t, targs, ok) = if dir {
+                            (then_bb, &then_arg_list, can_bypass_to_then)
+                        } else {
+                            (else_bb, &else_arg_list, can_bypass_to_else)
+                        };
+                        if ok {
+                            let remapped = remap_args(&eargs, targs);
+                            let new_rng = func.push_value_list(&remapped);
+                            func.insts[pterm.idx()].op = Op::Jump {
+                                target: new_t,
+                                args: new_rng,
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+                Op::Branch {
+                    cond: pcond,
+                    then_bb: mut pt,
+                    then_args: mut pta,
+                    else_bb: mut pe,
+                    else_args: mut pea,
+                } => {
+                    let mut edge_mod = false;
+                    if pt == j_bb {
+                        let eargs = func.value_list(pta).to_vec();
+                        if let Some(dir) = eval_edge(func, &eargs) {
+                            let (new_t, targs, ok) = if dir {
+                                (then_bb, &then_arg_list, can_bypass_to_then)
+                            } else {
+                                (else_bb, &else_arg_list, can_bypass_to_else)
+                            };
+                            if ok {
+                                let remapped = remap_args(&eargs, targs);
+                                pt = new_t;
+                                pta = func.push_value_list(&remapped);
+                                edge_mod = true;
+                            }
+                        }
+                    }
+                    if pe == j_bb {
+                        let eargs = func.value_list(pea).to_vec();
+                        if let Some(dir) = eval_edge(func, &eargs) {
+                            let (new_t, targs, ok) = if dir {
+                                (then_bb, &then_arg_list, can_bypass_to_then)
+                            } else {
+                                (else_bb, &else_arg_list, can_bypass_to_else)
+                            };
+                            if ok {
+                                let remapped = remap_args(&eargs, targs);
+                                pe = new_t;
+                                pea = func.push_value_list(&remapped);
+                                edge_mod = true;
+                            }
+                        }
+                    }
+                    if edge_mod {
+                        func.insts[pterm.idx()].op = Op::Branch {
+                            cond: pcond,
+                            then_bb: pt,
+                            then_args: pta,
+                            else_bb: pe,
+                            else_args: pea,
+                        };
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if changed {
+        func.rebuild_preds();
+    }
+    changed
+}
+
+/// Classify cold error/fallback/materialization regions so `regalloc::compute_block_order`
+/// groups the straight-line hot trace contiguously at the front (L1 I-cache & fallthrough
+/// prediction!) and sinks cold error-handling blocks after hot exits.
+fn mark_cold_blocks(func: &mut TurboFunc) {
+    let nb = func.blocks.len();
+    if nb <= 2 {
+        return;
+    }
+    // 1. Seed cold blocks from unmistakable structural cold signals:
+    //    - Already marked `is_cold` (Deopt, ThrowJs, arr.some slow arm)
+    //    - Contains `Op::EnsureArrayMaterialized` (lazy empty-array cold mutating/error path)
+    //    - Heavy/calling arm of a 2-way `Branch` whose sibling is a tiny pure fast-path (<= 3 insts,
+    //      0 calls/allocs/writes) at `loop_depth == 0` (e.g. cold side-effect / guard-bail arms!).
+    let is_light_fast_arm = |func: &TurboFunc, bb: BlockId| -> bool {
+        let b = &func.blocks[bb.idx()];
+        if b.is_cold || b.insts.is_empty() || b.insts.len() > 3 {
+            return false;
+        }
+        b.insts.iter().all(|&iid| {
+            let op = func.insts[iid.idx()].op;
+            op.is_terminator()
+                || matches!(
+                    op.side_effect(),
+                    SideEffect::Pure | SideEffect::ReadHeap
+                )
+        })
+    };
+    let is_heavy_cold_arm = |func: &TurboFunc, bb: BlockId| -> bool {
+        let b = &func.blocks[bb.idx()];
+        if b.loop_depth != 0 || b.preds.len() != 1 {
+            return false;
+        }
+        b.insts.iter().any(|&iid| {
+            matches!(
+                func.insts[iid.idx()].op,
+                Op::CallJs { .. }
+                    | Op::CallDirectChunk { .. }
+                    | Op::CallFastNative { .. }
+                    | Op::ConstructJs { .. }
+                    | Op::SetPropGeneric { .. }
+                    | Op::NewObjectLiteral { .. }
+                    | Op::EnsureArrayMaterialized { .. }
+                    | Op::Deopt { .. }
+                    | Op::ThrowJs { .. }
+            )
+        })
+    };
+    for bi in 1..nb {
+        let has_cold_seed = func.blocks[bi].insts.iter().any(|&iid| {
+            matches!(
+                func.insts[iid.idx()].op,
+                Op::EnsureArrayMaterialized { .. }
+                    | Op::ThrowJs { .. }
+                    | Op::Deopt { .. }
+                    | Op::NewObjectLiteral {
+                        shape_id: u32::MAX,
+                        ..
+                    }
+            )
+        });
+        if has_cold_seed {
+            func.blocks[bi].is_cold = true;
+        }
+    }
+    for bi in 0..nb {
+        let Some(&last_iid) = func.blocks[bi].insts.last() else {
+            continue;
+        };
+        if let Op::Branch {
+            then_bb, else_bb, ..
+        } = func.insts[last_iid.idx()].op
+        {
+            if then_bb != else_bb {
+                if is_light_fast_arm(func, then_bb) && is_heavy_cold_arm(func, else_bb) {
+                    func.blocks[else_bb.idx()].is_cold = true;
+                } else if is_light_fast_arm(func, else_bb) && is_heavy_cold_arm(func, then_bb) {
+                    func.blocks[then_bb.idx()].is_cold = true;
+                }
+            }
+        }
+    }
+
+    // 2. Fixed-point forward & backward propagation (never marks ENTRY or hot loop headers):
+    //    - If ALL predecessors of `bb` are cold -> `bb` is cold.
+    //    - If ALL successors of `bb` are cold (and `bb` has >= 1 successor, `loop_depth == 0`) -> `bb` is cold.
+    for _ in 0..8 {
+        let mut changed = false;
+        for bi in 1..nb {
+            if func.blocks[bi].is_cold {
+                continue;
+            }
+            let preds = &func.blocks[bi].preds;
+            if !preds.is_empty() && preds.iter().all(|&p| func.blocks[p.idx()].is_cold) {
+                func.blocks[bi].is_cold = true;
+                changed = true;
+                continue;
+            }
+            if func.blocks[bi].loop_depth == 0 {
+                let succs = block_succs(func, BlockId(bi as u32));
+                if !succs.is_empty() && succs.iter().all(|&s| func.blocks[s.idx()].is_cold) {
+                    func.blocks[bi].is_cold = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Sink `BoxI32` / `BoxF64` / `BoxBool` instructions out of hot loops when ALL their remaining
@@ -731,6 +1209,8 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         /// Unsigned 32-bit integer (`0..=u32::MAX`, e.g. `>>> 0` hash accumulator).
         Uint32,
         Float64,
+        /// Proven boolean (`BoxBool` / `ConstTagged(TRUE | FALSE)`).
+        Bool,
         NotNumeric,
     }
 
@@ -813,6 +1293,8 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
         match (a, b) {
             (NotNumeric, _) | (_, NotNumeric) => NotNumeric,
             (Unknown, x) | (x, Unknown) => x,
+            (Bool, Bool) => Bool,
+            (Bool, _) | (_, Bool) => NotNumeric,
             (Float64, _) | (_, Float64) => Float64,
             (NonNegInt32, x) | (x, NonNegInt32) => x,
             (Int32, Int32) => Int32,
@@ -852,6 +1334,13 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                             } else {
                                 ParamKind::Float64
                             }
+                        }
+                        Some(Op::BoxBool { .. }) => ParamKind::Bool,
+                        Some(Op::ConstTagged(bits))
+                            if bits == kodra_vm::Value::TRUE.bits()
+                                || bits == kodra_vm::Value::FALSE.bits() =>
+                        {
+                            ParamKind::Bool
                         }
                         _ => ParamKind::NotNumeric,
                     }
@@ -913,16 +1402,19 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
             ParamKind::NonNegInt32 | ParamKind::Int32 => ParamKind::Int32,
             ParamKind::Uint32 => ParamKind::Uint32,
             ParamKind::Float64 => ParamKind::Float64,
+            ParamKind::Bool => ParamKind::Bool,
             _ => continue,
         };
         let new_repr = match eff_kind {
             ParamKind::Int32 | ParamKind::Uint32 => Repr::Int32,
             ParamKind::Float64 => Repr::Float64,
+            ParamKind::Bool => Repr::Bool,
             _ => unreachable!(),
         };
         let new_ty = match eff_kind {
             ParamKind::Int32 => ValueType::Int32,
             ParamKind::Uint32 | ParamKind::Float64 => ValueType::Number,
+            ParamKind::Bool => ValueType::Bool,
             _ => unreachable!(),
         };
         let unboxed_param = ValueId(func.values.len() as u32);
@@ -967,10 +1459,10 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
             func.blocks[bb.idx()].insts.insert(0, zero_iid);
             u32_params.push((bb, pval, unboxed_param, zero_iid, box_iid));
         } else {
-            let box_op = if eff_kind == ParamKind::Int32 {
-                Op::BoxI32 { val: unboxed_param }
-            } else {
-                Op::BoxF64 { val: unboxed_param }
+            let box_op = match eff_kind {
+                ParamKind::Int32 => Op::BoxI32 { val: unboxed_param },
+                ParamKind::Bool => Op::BoxBool { val: unboxed_param },
+                _ => Op::BoxF64 { val: unboxed_param },
             };
             let box_iid = InstId(func.insts.len() as u32);
             func.insts.push(crate::ir::Inst {
@@ -1050,7 +1542,20 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                             inner
                         }
                     }
-                    _ => unreachable!("verified all incoming args are boxed numeric"),
+                    Op::BoxBool { val: inner } => inner,
+                    Op::ConstTagged(bits)
+                        if eff_kind == ParamKind::Bool
+                            && (bits == kodra_vm::Value::TRUE.bits()
+                                || bits == kodra_vm::Value::FALSE.bits()) =>
+                    {
+                        insert_before_terminator(
+                            f,
+                            pred,
+                            Op::ConstBool(bits == kodra_vm::Value::TRUE.bits()),
+                            pc,
+                        )
+                    }
+                    _ => unreachable!("verified all incoming args are boxed numeric/bool"),
                 }
             };
 
@@ -1551,6 +2056,7 @@ enum GvnKey {
     NegF64(ValueId),
     CmpI32(IntCc, ValueId, ValueId),
     StrictEqConstI32(ValueId, i32, bool),
+    IsTypeof(ValueId, crate::ir::TypeofTag, bool),
     CmpF64(FloatCc, ValueId, ValueId),
 }
 
@@ -1562,6 +2068,7 @@ enum HeapKey {
     ProtoInline(u32, i32),
     ProtoOverflow(u32, u32),
     ArrayLen(ValueId),
+    ObjLength(ValueId),
     Upvalue(u16),
     ClosedUpvalue(u32),
     CalleeUpvalue(ValueId, u16),
@@ -1576,6 +2083,8 @@ struct DomFacts {
     known_shapes: FxHashMap<ValueId, u32>,
     known_dense_arrays: FxHashSet<ValueId>,
     known_prims: FxHashSet<ValueId>,
+    known_bool_vals: FxHashMap<ValueId, bool>,
+    known_non_nullish: FxHashSet<ValueId>,
     proto_epoch_checked: Option<u64>,
     exact_bits_checked: FxHashSet<(ValueId, u64)>,
     closure_chunk_checked: FxHashSet<(ValueId, u32)>,
@@ -1596,7 +2105,11 @@ fn is_proven_readonly_fast_native(op: Op, facts: &DomFacts) -> bool {
         let readonly = fn_addr == (fp::jit_set_has_fast as *const () as usize)
             || fn_addr == (fp::jit_map_get_fast as *const () as usize)
             || fn_addr == (fp::jit_map_has_fast as *const () as usize)
-            || fn_addr == (fp::jit_array_is_array_fast as *const () as usize);
+            || fn_addr == (fp::jit_array_is_array_fast as *const () as usize)
+            || fn_addr == (crate::codegen::turbo_num_is_integer_fast as *const () as usize)
+            || fn_addr == (crate::codegen::turbo_num_is_safe_integer_fast as *const () as usize)
+            || fn_addr == (crate::codegen::turbo_num_is_nan_fast as *const () as usize)
+            || fn_addr == (crate::codegen::turbo_num_is_finite_fast as *const () as usize);
         if readonly {
             let expected = kodra_vm::Value::from_obj_id(expected_oid).bits();
             return facts.exact_bits_checked.contains(&(callee, expected));
@@ -1623,7 +2136,11 @@ fn is_proven_dense_array_push(func: &TurboFunc, op: Op, facts: &DomFacts) -> boo
             if facts.exact_bits_checked.contains(&(callee, expected))
                 && matches!(
                     def_op(func, this_val),
-                    Some(Op::NewEmptyArray | Op::NewArray { .. })
+                    Some(
+                        Op::NewEmptyArray
+                            | Op::NewArray { .. }
+                            | Op::EnsureArrayMaterialized { .. }
+                    )
                 )
             {
                 return true;
@@ -1643,6 +2160,7 @@ fn op_may_mutate_existing_shapes(func: &TurboFunc, op: Op) -> bool {
         | Op::NewObjectLiteral { .. }
         | Op::NewEmptyArray
         | Op::NewArray { .. }
+        | Op::EnsureArrayMaterialized { .. }
         | Op::NewRegExp { .. }
         | Op::StoreOwnInline { .. }
         | Op::StoreOwnOverflow { .. }
@@ -1657,11 +2175,20 @@ fn op_may_mutate_existing_shapes(func: &TurboFunc, op: Op) -> bool {
             let readonly = fn_addr == (fp::jit_set_has_fast as *const () as usize)
                 || fn_addr == (fp::jit_map_get_fast as *const () as usize)
                 || fn_addr == (fp::jit_map_has_fast as *const () as usize)
-                || fn_addr == (fp::jit_array_is_array_fast as *const () as usize);
+                || fn_addr == (fp::jit_array_is_array_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_integer_fast as *const () as usize)
+                || fn_addr
+                    == (crate::codegen::turbo_num_is_safe_integer_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_nan_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_finite_fast as *const () as usize);
             let local_push = fn_addr == (fp::jit_array_push1_fast as *const () as usize)
                 && matches!(
                     def_op(func, this_val),
-                    Some(Op::NewEmptyArray | Op::NewArray { .. })
+                    Some(
+                        Op::NewEmptyArray
+                            | Op::NewArray { .. }
+                            | Op::EnsureArrayMaterialized { .. }
+                    )
                 );
             // Note: only shape-safe if preceded by `GuardExactBits` in the function; verified conservatively
             // below via `has_exact_guard` check!
@@ -1691,24 +2218,151 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
         }
     }
 
-    // Identify single-predecessor ShapeSwitch arm blocks so we can seed `known_shapes[obj_ptr] = shape_id`!
+    // Identify single-predecessor ShapeSwitch and Branch arm blocks so we can seed dominated
+    // shape / boolean / non-nullish facts!
     let mut switch_arm_shape: FxHashMap<BlockId, (ValueId, u32)> = FxHashMap::default();
+    let mut branch_arm_cond: FxHashMap<BlockId, (ValueId, bool)> = FxHashMap::default();
     for &bb in &rpo {
         let Some(&last_iid) = func.blocks[bb.idx()].insts.last() else {
             continue;
         };
-        if let Op::ShapeSwitch { obj_ptr, cases, .. } = func.insts[last_iid.idx()].op {
-            for c in func.shape_case_slice(cases) {
-                if func.blocks[c.target.idx()].preds.len() == 1 {
-                    switch_arm_shape.insert(c.target, (obj_ptr, c.shape_id));
+        match func.insts[last_iid.idx()].op {
+            Op::ShapeSwitch { obj_ptr, cases, .. } => {
+                for c in func.shape_case_slice(cases) {
+                    if func.blocks[c.target.idx()].preds.len() == 1 {
+                        switch_arm_shape.insert(c.target, (obj_ptr, c.shape_id));
+                    }
+                }
+            }
+            Op::Branch {
+                cond,
+                then_bb,
+                else_bb,
+                ..
+            } if then_bb != else_bb => {
+                if func.blocks[then_bb.idx()].preds.len() == 1 {
+                    branch_arm_cond.insert(then_bb, (cond, true));
+                }
+                if func.blocks[else_bb.idx()].preds.len() == 1 {
+                    branch_arm_cond.insert(else_bb, (cond, false));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Precompute per-site `SetPropGeneric { fresh_plain: true }` instructions whose receiver is
+    // a fresh `Op::NewObject` with NO preceding escape along any CFG path to that site!
+    let mut safe_fresh_set_insts: FxHashSet<InstId> = FxHashSet::default();
+    let mut unobserved_fresh_plain: FxHashSet<ValueId> = FxHashSet::default();
+    {
+        let mut fresh_cands: FxHashMap<ValueId, (BlockId, usize)> = FxHashMap::default();
+        for &bb in &rpo {
+            for (pos, &iid) in func.blocks[bb.idx()].insts.iter().enumerate() {
+                if matches!(func.insts[iid.idx()].op, Op::NewObject) {
+                    let r = func.insts[iid.idx()].result;
+                    if r.is_valid() {
+                        fresh_cands.insert(r, (bb, pos));
+                    }
+                }
+            }
+        }
+        if !fresh_cands.is_empty() {
+            let mut set_sites: FxHashMap<ValueId, Vec<(BlockId, usize, InstId)>> =
+                FxHashMap::default();
+            let mut escape_sites: FxHashMap<ValueId, Vec<(BlockId, usize)>> = FxHashMap::default();
+            let mut has_obj_ptr: FxHashSet<ValueId> = FxHashSet::default();
+            for &bb in &rpo {
+                for (pos, &iid) in func.blocks[bb.idx()].insts.iter().enumerate() {
+                    let op = func.insts[iid.idx()].op;
+                    if let Op::GuardObjPtr { val, .. } = op {
+                        if fresh_cands.contains_key(&val) {
+                            has_obj_ptr.insert(val);
+                        }
+                    }
+                    if let Op::SetPropGeneric {
+                        obj,
+                        val,
+                        fresh_plain: true,
+                        ..
+                    } = op
+                    {
+                        if fresh_cands.contains_key(&obj) {
+                            set_sites.entry(obj).or_default().push((bb, pos, iid));
+                            if val == obj {
+                                escape_sites.entry(obj).or_default().push((bb, pos));
+                            }
+                            continue;
+                        }
+                    }
+                    func.for_each_use(iid, false, |v| {
+                        if fresh_cands.contains_key(&v) {
+                            escape_sites.entry(v).or_default().push((bb, pos));
+                        }
+                    });
+                }
+            }
+            for (&v_obj, sites) in &set_sites {
+                let (def_bb, _) = fresh_cands[&v_obj];
+                let escapes = escape_sites.get(&v_obj);
+                let esc_bbs: FxHashSet<BlockId> = escapes
+                    .map(|escs| escs.iter().map(|&(eb, _)| eb).collect())
+                    .unwrap_or_default();
+                let mut any_safe = false;
+                for &(sb, spos, siid) in sites {
+                    let mut site_safe = true;
+                    if let Some(escs) = escapes {
+                        if escs.iter().any(|&(eb, epos)| eb == sb && epos <= spos) {
+                            site_safe = false;
+                        } else if sb != def_bb {
+                            let mut work: Vec<BlockId> = func.blocks[sb.idx()].preds.clone();
+                            let mut seen: FxHashSet<BlockId> = work.iter().copied().collect();
+                            while let Some(cur) = work.pop() {
+                                if esc_bbs.contains(&cur) {
+                                    site_safe = false;
+                                    break;
+                                }
+                                if cur == def_bb {
+                                    continue;
+                                }
+                                for &p in &func.blocks[cur.idx()].preds {
+                                    if idom[p.idx()] != BlockId::INVALID && seen.insert(p) {
+                                        work.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if site_safe {
+                        safe_fresh_set_insts.insert(siid);
+                        any_safe = true;
+                    }
+                }
+                if any_safe && !has_obj_ptr.contains(&v_obj) {
+                    unobserved_fresh_plain.insert(v_obj);
+                }
+            }
+        }
+    }
+    // Enforce soundness across ALL downstream passes (`effects::op_effects`, `licm`, `pea`):
+    // clear `fresh_plain` on any `SetPropGeneric` site NOT proven escape-free!
+    for &bb in &rpo {
+        for &iid in &func.blocks[bb.idx()].insts {
+            if let Op::SetPropGeneric {
+                ref mut fresh_plain,
+                ..
+            } = func.insts[iid.idx()].op
+            {
+                if *fresh_plain && !safe_fresh_set_insts.contains(&iid) {
+                    *fresh_plain = false;
                 }
             }
         }
     }
 
-    // Identify merge blocks whose predecessor region since `idom[bb]` may mutate heap state or shapes.
-    // Pure read-only diamonds (and local `NewEmptyArray` push-only cold error branches!) preserve
-    // `known_shapes` straight through the join block!
+    // Identify merge blocks whose predecessor region since `idom[bb]` may mutate specific heap
+    // regions (using the fine-grained `EffectMask` lattice so allocations, read-only natives,
+    // local array pushes, and fresh-plain `{}` builds NEVER wipe unrelated upvalues/shapes/fields!).
     let mut guarded_exact_callees: FxHashSet<(ValueId, u64)> = FxHashSet::default();
     for &bb in &rpo {
         for &iid in &func.blocks[bb.idx()].insts {
@@ -1717,100 +2371,201 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
             }
         }
     }
-    let mut block_has_mutation = vec![false; nb];
-    let mut block_mutates_shapes = vec![false; nb];
-    for &bb in &rpo {
-        for &iid in &func.blocks[bb.idx()].insts {
-            let op = func.insts[iid.idx()].op;
-            if matches!(op.side_effect(), SideEffect::WriteHeap | SideEffect::CallOrControl)
-                && !op.is_terminator()
-                && !matches!(op, Op::GcSafepoint { .. })
-            {
-                block_has_mutation[bb.idx()] = true;
-                let may_mutate_sh = match op {
-                    Op::CallFastNative {
-                        callee,
-                        expected_oid,
-                        ..
-                    } => {
-                        let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
-                        !guarded_exact_callees.contains(&(callee, exp))
-                            || op_may_mutate_existing_shapes(func, op)
-                    }
-                    _ => op_may_mutate_existing_shapes(func, op),
-                };
-                if may_mutate_sh {
-                    block_mutates_shapes[bb.idx()] = true;
+    use crate::effects::EffectMask;
+    let empty_prims: FxHashSet<ValueId> = FxHashSet::default();
+    let is_static_ro_native = |op: Op| -> bool {
+        if let Op::CallFastNative {
+            callee,
+            expected_oid,
+            fn_addr,
+            ..
+        } = op
+        {
+            use kodra_vm::jit_fastpaths as fp;
+            let readonly = fn_addr == (fp::jit_set_has_fast as *const () as usize)
+                || fn_addr == (fp::jit_map_get_fast as *const () as usize)
+                || fn_addr == (fp::jit_map_has_fast as *const () as usize)
+                || fn_addr == (fp::jit_array_is_array_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_integer_fast as *const () as usize)
+                || fn_addr
+                    == (crate::codegen::turbo_num_is_safe_integer_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_nan_fast as *const () as usize)
+                || fn_addr == (crate::codegen::turbo_num_is_finite_fast as *const () as usize);
+            if readonly {
+                let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
+                return guarded_exact_callees.contains(&(callee, exp));
+            }
+        }
+        false
+    };
+    let is_static_dense_push = |op: Op| -> bool {
+        if let Op::CallFastNative {
+            callee,
+            expected_oid,
+            this_val,
+            fn_addr,
+            ..
+        } = op
+        {
+            let push_addr = kodra_vm::jit_fastpaths::jit_array_push1_fast as *const () as usize;
+            if fn_addr == push_addr {
+                let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
+                if guarded_exact_callees.contains(&(callee, exp))
+                    && matches!(
+                        def_op(func, this_val),
+                        Some(
+                            Op::NewEmptyArray
+                                | Op::NewArray { .. }
+                                | Op::EnsureArrayMaterialized { .. }
+                        )
+                    )
+                {
+                    return true;
                 }
             }
         }
+        false
+    };
+    let mut block_write_mask = vec![EffectMask::NONE; nb];
+    for &bb in &rpo {
+        let mut mask = EffectMask::NONE;
+        for &iid in &func.blocks[bb.idx()].insts {
+            let op = func.insts[iid.idx()].op;
+            if op.is_terminator() || matches!(op, Op::GcSafepoint { .. }) {
+                continue;
+            }
+            let w = match op {
+                Op::SetPropGeneric {
+                    obj,
+                    fresh_plain: true,
+                    ..
+                } => {
+                    if safe_fresh_set_insts.contains(&iid) && unobserved_fresh_plain.contains(&obj)
+                    {
+                        EffectMask::NONE
+                    } else if safe_fresh_set_insts.contains(&iid) {
+                        EffectMask(EffectMask::OWN_PROP.0 | EffectMask::SHAPE.0)
+                    } else {
+                        EffectMask::ALL
+                    }
+                }
+                _ => {
+                    let ro = is_static_ro_native(op);
+                    let dp = is_static_dense_push(op);
+                    crate::effects::op_effects(func, op, &empty_prims, ro, dp).writes
+                }
+            };
+            mask = mask.union(w);
+        }
+        block_write_mask[bb.idx()] = mask;
     }
-    let mut merge_needs_invalidation = vec![false; nb];
-    let mut merge_invalidates_shapes = vec![false; nb];
+    let mut merge_write_mask = vec![EffectMask::NONE; nb];
     for &bb in &rpo {
         if func.blocks[bb.idx()].preds.len() <= 1 {
             continue;
         }
-        // Check if loop header (any backedge pred dominated by `bb`) or any pred block between
-        // `idom[bb]` and `bb` has a mutation!
         let dom = idom[bb.idx()];
         let is_loop_hdr = func.blocks[bb.idx()]
             .preds
             .iter()
             .any(|&p| idom[p.idx()] != BlockId::INVALID && dominates(&idom, bb, p));
-        if is_loop_hdr {
-            merge_needs_invalidation[bb.idx()] = true;
-            merge_invalidates_shapes[bb.idx()] = true;
+        let mut work: Vec<BlockId> = func.blocks[bb.idx()]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| p != dom && idom[p.idx()] != BlockId::INVALID)
+            .collect();
+        let mut seen: FxHashSet<BlockId> = work.iter().copied().collect();
+        let mut mask = if is_loop_hdr {
+            block_write_mask[bb.idx()]
         } else {
-            let mut work: Vec<BlockId> = func.blocks[bb.idx()]
-                .preds
-                .iter()
-                .copied()
-                .filter(|&p| p != dom && idom[p.idx()] != BlockId::INVALID)
-                .collect();
-            let mut seen: FxHashSet<BlockId> = work.iter().copied().collect();
-            let mut dirty_heap = false;
-            let mut dirty_shapes = false;
-            while let Some(cur) = work.pop() {
-                if block_has_mutation[cur.idx()] {
-                    dirty_heap = true;
-                }
-                if block_mutates_shapes[cur.idx()] {
-                    dirty_shapes = true;
-                }
-                if dirty_heap && dirty_shapes {
-                    break;
-                }
-                for &p in &func.blocks[cur.idx()].preds {
-                    if p != dom && idom[p.idx()] != BlockId::INVALID && seen.insert(p) {
-                        work.push(p);
-                    }
+            EffectMask::NONE
+        };
+        while let Some(cur) = work.pop() {
+            mask = mask.union(block_write_mask[cur.idx()]);
+            if mask.intersects(EffectMask::ARBITRARY) {
+                break;
+            }
+            if is_loop_hdr && cur == bb {
+                continue;
+            }
+            for &p in &func.blocks[cur.idx()].preds {
+                if p != dom && idom[p.idx()] != BlockId::INVALID && seen.insert(p) {
+                    work.push(p);
                 }
             }
-            merge_needs_invalidation[bb.idx()] = dirty_heap;
-            merge_invalidates_shapes[bb.idx()] = dirty_shapes;
         }
+        merge_write_mask[bb.idx()] = mask;
     }
 
     let mut subst: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut facts_stack: Vec<(BlockId, DomFacts)> = vec![(BlockId::ENTRY, DomFacts::default())];
+    let mut any_cfg_rewritten = false;
 
     while let Some((bb, mut facts)) = facts_stack.pop() {
-        if merge_needs_invalidation[bb.idx()] {
+        let mw = merge_write_mask[bb.idx()];
+        if mw.intersects(EffectMask::ARBITRARY) {
             facts.heap_gvn.clear();
-        }
-        if merge_invalidates_shapes[bb.idx()] {
             facts.known_shapes.clear();
             facts.known_dense_arrays.clear();
             facts.proto_epoch_checked = None;
+        } else {
+            if mw.intersects(EffectMask::OWN_PROP) {
+                facts
+                    .heap_gvn
+                    .retain(|k, _| !matches!(*k, HeapKey::OwnInline(..) | HeapKey::OwnOverflow(..)));
+            }
+            if mw.intersects(EffectMask::ARRAY_LEN) {
+                facts
+                    .heap_gvn
+                    .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(..) | HeapKey::ObjLength(..)));
+            }
+            if mw.intersects(EffectMask::UPVALUE) {
+                facts.heap_gvn.retain(|k, _| {
+                    !matches!(
+                        *k,
+                        HeapKey::Upvalue(_)
+                            | HeapKey::ClosedUpvalue(_)
+                            | HeapKey::CalleeUpvalue(_, _)
+                    )
+                });
+            }
+            if mw.intersects(EffectMask::GLOBAL) {
+                facts
+                    .heap_gvn
+                    .retain(|k, _| !matches!(*k, HeapKey::GlobalSlot(_)));
+            }
+            if mw.intersects(EffectMask::SHAPE) {
+                facts.known_shapes.clear();
+                facts.known_dense_arrays.clear();
+            }
+            if mw.intersects(EffectMask::PROTO) {
+                facts.proto_epoch_checked = None;
+            }
         }
         if let Some(&(ptr, sh)) = switch_arm_shape.get(&bb) {
             let ptr = resolve_subst(&subst, ptr);
             facts.known_shapes.insert(ptr, sh);
         }
+        if let Some(&(cond, is_true)) = branch_arm_cond.get(&bb) {
+            let cond = resolve_subst(&subst, cond);
+            facts.known_bool_vals.insert(cond, is_true);
+            if let Some(Op::IsTypeof { val, tag, negate }) = def_op(func, cond) {
+                let effective_eq = if negate { !is_true } else { is_true };
+                if effective_eq
+                    && !matches!(
+                        tag,
+                        crate::ir::TypeofTag::Undefined | crate::ir::TypeofTag::Object
+                    )
+                {
+                    facts.known_non_nullish.insert(resolve_subst(&subst, val));
+                }
+            }
+        }
 
         let old_insts = func.blocks[bb.idx()].insts.clone();
         let mut new_insts = Vec::with_capacity(old_insts.len());
+        let mut cfg_rewritten = false;
 
         for iid in old_insts {
             // Rewrite uses of `iid` immediately with current substitutions.
@@ -1964,6 +2719,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                 }
                 Op::GuardObjPtr { val, .. } => {
+                    facts.known_non_nullish.insert(val);
                     if let Some(&prev) = facts.pure_gvn.get(&GvnKey::GuardObjPtr(val)) {
                         subst.insert(res, prev);
                         continue;
@@ -2178,6 +2934,14 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                     facts.pure_gvn.insert(k, res);
                 }
+                Op::IsTypeof { val, tag, negate } => {
+                    let k = GvnKey::IsTypeof(val, tag, negate);
+                    if let Some(&prev) = facts.pure_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(k, res);
+                }
                 Op::CmpF64 { cc, a, b } => {
                     let k = GvnKey::CmpF64(cc, a, b);
                     if let Some(&prev) = facts.pure_gvn.get(&k) {
@@ -2222,8 +2986,70 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                     facts.heap_gvn.insert(k, res);
                 }
+                Op::GenericStrictEq { a, b, .. } | Op::GenericStrictNeq { a, b, .. } => {
+                    let is_neq = matches!(inst.op, Op::GenericStrictNeq { .. });
+                    let is_nullish_const = |v: ValueId| -> bool {
+                        matches!(
+                            def_op(func, v),
+                            Some(Op::ConstTagged(bits))
+                                if bits == kodra_vm::Value::NULL.bits()
+                                    || bits == kodra_vm::Value::UNDEFINED.bits()
+                        )
+                    };
+                    let other_non_nullish = (is_nullish_const(b)
+                        && (facts.known_non_nullish.contains(&a)
+                            || matches!(
+                                func.values[a.idx()].ty,
+                                ValueType::Int32
+                                    | ValueType::Number
+                                    | ValueType::Bool
+                                    | ValueType::String
+                            )))
+                        || (is_nullish_const(a)
+                            && (facts.known_non_nullish.contains(&b)
+                                || matches!(
+                                    func.values[b.idx()].ty,
+                                    ValueType::Int32
+                                        | ValueType::Number
+                                        | ValueType::Bool
+                                        | ValueType::String
+                                )));
+                    if other_non_nullish {
+                        let bits = kodra_vm::Value::from_bool(is_neq).bits();
+                        func.insts[iid.idx()].op = Op::ConstTagged(bits);
+                        func.values[res.idx()].ty = ValueType::Bool;
+                        if let Some(&prev) = facts.pure_gvn.get(&GvnKey::ConstTagged(bits)) {
+                            subst.insert(res, prev);
+                            continue;
+                        }
+                        facts.pure_gvn.insert(GvnKey::ConstTagged(bits), res);
+                    }
+                }
+                Op::Branch {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } => {
+                    if let Some(&dir) = facts.known_bool_vals.get(&cond) {
+                        func.insts[iid.idx()].op = Op::Jump {
+                            target: if dir { then_bb } else { else_bb },
+                            args: if dir { then_args } else { else_args },
+                        };
+                        cfg_rewritten = true;
+                    }
+                }
                 Op::LoadArrayLen { obj_ptr } => {
                     let k = HeapKey::ArrayLen(obj_ptr);
+                    if let Some(&prev) = facts.heap_gvn.get(&k) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.heap_gvn.insert(k, res);
+                }
+                Op::LoadLength { obj, .. } => {
+                    let k = HeapKey::ObjLength(obj);
                     if let Some(&prev) = facts.heap_gvn.get(&k) {
                         subst.insert(res, prev);
                         continue;
@@ -2339,7 +3165,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                 Op::StoreArrayElem { .. } | Op::ArrayPush { .. } => {
                     facts
                         .heap_gvn
-                        .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
+                        .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_) | HeapKey::ObjLength(_)));
                 }
                 Op::StoreGlobal { atom, val } => {
                     facts.heap_gvn.remove(&HeapKey::GlobalSlot(atom));
@@ -2350,6 +3176,24 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     facts.known_shapes.clear();
                     facts.known_dense_arrays.clear();
                     facts.proto_epoch_checked = None;
+                }
+                Op::SetPropGeneric {
+                    obj,
+                    fresh_plain: true,
+                    ..
+                } if safe_fresh_set_insts.contains(&iid) && facts.proto_epoch_checked.is_some() => {
+                    if !unobserved_fresh_plain.contains(&obj) {
+                        facts.known_shapes.retain(|&p, _| {
+                            !matches!(def_op(func, p), Some(Op::GuardObjPtr { val, .. }) if val == obj)
+                        });
+                        facts.heap_gvn.retain(|k, _| match *k {
+                            HeapKey::OwnInline(p, _) | HeapKey::OwnOverflow(p, _) => !matches!(
+                                def_op(func, p),
+                                Some(Op::GuardObjPtr { val, .. }) if val == obj
+                            ),
+                            _ => true,
+                        });
+                    }
                 }
                 // Arbitrary calls / generic stores invalidate mutable heap facts & shapes,
                 // guided by fine-grained Region Effect Lattice (`effects::op_effects`)!
@@ -2373,7 +3217,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     } else if dense_push {
                         facts
                             .heap_gvn
-                            .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_)));
+                            .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_) | HeapKey::ObjLength(_)));
                     } else if eff.writes.preserves_shapes_and_proto() {
                         facts.heap_gvn.clear();
                     } else {
@@ -2390,6 +3234,9 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
         }
 
         func.blocks[bb.idx()].insts = new_insts;
+        if cfg_rewritten {
+            any_cfg_rewritten = true;
+        }
 
         // Push dominator-tree children in reverse order so first child is processed next;
         // MOVE `facts` into the primary child (zero FxHashMap cloning on ~70% of blocks!).
@@ -2404,6 +3251,9 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
 
     // Rewrite all DeoptStates with final substitutions so dead values are never referenced.
     func.rewrite_all_deopts(|v| resolve_subst(&subst, v));
+    if any_cfg_rewritten {
+        func.rebuild_preds();
+    }
 }
 
 #[inline]
