@@ -29,6 +29,51 @@
     const INLINE_TAG_ARR_MAP: u32 = 19;
     const INLINE_TAG_FN_CALL: u32 = 20;
 
+    /// One-time outer binding check for `HoistedSelfBinding` (`UpvalueProp`) when the module env
+    /// object's shape transitioned after compile time (e.g. subsequent top-level `let`/`const`
+    /// declarations in ESM!). Returns `0` iff `uv[uv_idx]` is a plain non-Proxy, non-accessor
+    /// object whose own property `atom` equals `TAG_OBJ | vm.jit_closure_obj`, else `1` (dirty).
+    extern "C" fn loop_check_hoisted_uv_prop(vm: *const Vm, uv_idx: u32, atom: u32) -> u32 {
+        let vm_ref = unsafe { &*vm };
+        if vm_ref.jit_closure_uv_ptr.is_null() {
+            return 1;
+        }
+        let uv_id = unsafe { *vm_ref.jit_closure_uv_ptr.add(uv_idx as usize) };
+        let Some(uv) = vm_ref.heap.upvalues.get(uv_id as usize) else {
+            return 1;
+        };
+        let ns_val = match *uv {
+            UpvalueState::Closed(v) => v,
+            UpvalueState::Open(reg_idx) => match vm_ref.regs.get(reg_idx) {
+                Some(&v) => v,
+                None => return 1,
+            },
+        };
+        let Some(ns_oid) = ns_val.as_obj_id() else {
+            return 1;
+        };
+        let Some(obj) = vm_ref.heap.objects.get(ns_oid as usize) else {
+            return 1;
+        };
+        // Note: ESM module environment objects with `import` bindings carry `FLAG_HAS_OWN_META`
+        // (for live-binding accessors on *other* keys), so check `!accessors.contains_key(&(ns_oid, key))`
+        // explicitly rather than rejecting `FLAG_HAS_OWN_META`!
+        if (obj.flags & FLAG_GC_FREE) != 0 || (obj.kind as u8) >= (ObjKind::Proxy as u8) {
+            return 1;
+        }
+        let key = Atom(atom);
+        if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(ns_oid, key))
+        {
+            return 1;
+        }
+        if vm_ref.heap.get_own_prop(ns_oid, key) == Some(Value::from_obj_id(vm_ref.jit_closure_obj))
+        {
+            0
+        } else {
+            1
+        }
+    }
+
     const DV_TAG_GET_U16: u32 = 1;
     const DV_TAG_GET_U32: u32 = 2;
     const DV_TAG_GET_I32: u32 = 3;
@@ -377,27 +422,31 @@
         set_size_fn: NativeFnPtr,
     }
 
-    fn orig_map_set_size_getters() -> &'static OrigMapSetSizeGetters {
+    fn orig_map_set_size_getters(vm: &Vm) -> &'static OrigMapSetSizeGetters {
         static PTRS: std::sync::OnceLock<OrigMapSetSizeGetters> = std::sync::OnceLock::new();
         PTRS.get_or_init(|| {
-            let fresh = Vm::new();
-            let getter_ptr = |vm: &Vm, proto: u32| -> NativeFnPtr {
-                let acc = vm
-                    .heap
-                    .accessors
-                    .get(&(proto, atoms::SIZE))
-                    .expect("fresh Vm has Map/Set.prototype.size accessor");
-                let oid = acc
-                    .getter
-                    .and_then(Value::as_obj_id)
-                    .expect("size getter is NativeFn");
-                let extra = vm.heap.objects[oid as usize].extra as usize;
-                vm.heap.native_fns[extra].func
+            let extract = |v: &Vm| -> Option<OrigMapSetSizeGetters> {
+                let getter_ptr = |proto: u32| -> Option<NativeFnPtr> {
+                    let acc = v.heap.accessors.get(&(proto, atoms::SIZE))?;
+                    let oid = acc.getter.and_then(Value::as_obj_id)?;
+                    let obj = v.heap.objects.get(oid as usize)?;
+                    if obj.kind != ObjKind::NativeFn {
+                        return None;
+                    }
+                    Some(v.heap.native_fns.get(obj.extra as usize)?.func)
+                };
+                Some(OrigMapSetSizeGetters {
+                    map_size_fn: getter_ptr(v.heap.map_proto)?,
+                    set_size_fn: getter_ptr(v.heap.set_proto)?,
+                })
             };
-            OrigMapSetSizeGetters {
-                map_size_fn: getter_ptr(&fresh, fresh.heap.map_proto),
-                set_size_fn: getter_ptr(&fresh, fresh.heap.set_proto),
+            if vm.proto_epoch == 1 {
+                if let Some(g) = extract(vm) {
+                    return g;
+                }
             }
+            let fresh = Vm::new();
+            extract(&fresh).expect("fresh Vm has Map/Set.prototype.size accessor")
         })
     }
 
@@ -426,7 +475,7 @@
 
     #[inline]
     fn check_map_set_size_clean(vm: &Vm) -> (bool, bool) {
-        let ptrs = orig_map_set_size_getters();
+        let ptrs = orig_map_set_size_getters(vm);
         let map_ok = vm.heap.map_root_shape != u32::MAX
             && !vm.heap.shapes.get(vm.heap.map_root_shape).has_own_accessor
             && vm.heap.shapes.get(vm.heap.map_root_shape).proto == vm.heap.map_proto
@@ -1057,37 +1106,6 @@
         kodra_vm::jit_fastpaths::jit_math_imul_fast(arg0, arg1)
     }
 
-    struct OrigMathMinMaxPtrs {
-        min_fn: NativeFnPtr,
-        max_fn: NativeFnPtr,
-    }
-
-    fn orig_math_min_max_ptrs() -> &'static OrigMathMinMaxPtrs {
-        static PTRS: std::sync::OnceLock<OrigMathMinMaxPtrs> = std::sync::OnceLock::new();
-        PTRS.get_or_init(|| {
-            let mut fresh = Vm::new();
-            let math_atom = fresh.interner.intern("Math");
-            let math_oid = fresh
-                .get_global(math_atom)
-                .and_then(Value::as_obj_id)
-                .expect("fresh Vm has Math");
-            let lookup = |vm: &mut Vm, name: &str| -> NativeFnPtr {
-                let a = vm.interner.intern(name);
-                let oid = vm
-                    .heap
-                    .get_own_prop(math_oid, a)
-                    .and_then(Value::as_obj_id)
-                    .expect("fresh Vm Math method");
-                let ex = vm.heap.objects[oid as usize].extra as usize;
-                vm.heap.native_fns[ex].func
-            };
-            OrigMathMinMaxPtrs {
-                min_fn: lookup(&mut fresh, "min"),
-                max_fn: lookup(&mut fresh, "max"),
-            }
-        })
-    }
-
     #[inline(always)]
     fn math_min_max2_fast(arg0: u64, arg1: u64, is_max: bool) -> u64 {
         let v0 = Value::from_bits(arg0);
@@ -1633,17 +1651,12 @@
                         Some(loop_object_assign2_method as *const () as usize)
                     } else if oid == vm_ref.orig_weak_map_set_oid {
                         Some(loop_weak_map_set_method as *const () as usize)
-                    } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
-                        let mm = orig_math_min_max_ptrs();
-                        if nf.func as usize == mm.min_fn as usize {
-                            extra_flag = MATH_TAG_MIN;
-                            Some(loop_math_min2_method as *const () as usize)
-                        } else if nf.func as usize == mm.max_fn as usize {
-                            extra_flag = MATH_TAG_MAX;
-                            Some(loop_math_max2_method as *const () as usize)
-                        } else {
-                            None
-                        }
+                    } else if oid == vm_ref.orig_math_min_oid {
+                        extra_flag = MATH_TAG_MIN;
+                        Some(loop_math_min2_method as *const () as usize)
+                    } else if oid == vm_ref.orig_math_max_oid {
+                        extra_flag = MATH_TAG_MAX;
+                        Some(loop_math_max2_method as *const () as usize)
                     } else {
                         None
                     }
@@ -1753,17 +1766,12 @@
                 Some(kodra_vm::jit_fastpaths::jit_object_has_own_fast as *const () as usize)
             } else if oid == vm_ref.orig_object_assign_oid {
                 Some(kodra_vm::jit_fastpaths::jit_object_assign2_fast as *const () as usize)
-            } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
-                let mm = orig_math_min_max_ptrs();
-                if nf.func as usize == mm.min_fn as usize {
-                    extra_flag = MATH_TAG_MIN;
-                    Some(loop_math_min2_fn as *const () as usize)
-                } else if nf.func as usize == mm.max_fn as usize {
-                    extra_flag = MATH_TAG_MAX;
-                    Some(loop_math_max2_fn as *const () as usize)
-                } else {
-                    None
-                }
+            } else if oid == vm_ref.orig_math_min_oid {
+                extra_flag = MATH_TAG_MIN;
+                Some(loop_math_min2_fn as *const () as usize)
+            } else if oid == vm_ref.orig_math_max_oid {
+                extra_flag = MATH_TAG_MAX;
+                Some(loop_math_max2_fn as *const () as usize)
             } else {
                 None
             }
@@ -1791,7 +1799,7 @@
                 generic_extra = INLINE_TAG_ARR_SOME;
             } else if let Some(nf) = vm_ref.heap.native_fns.get(hdr.extra as usize) {
                 let faddr = nf.func as usize;
-                let hofs = orig_array_hof_ptrs();
+                let hofs = orig_array_hof_ptrs(vm_ref);
                 if faddr == hofs.every_fn as usize {
                     generic_extra = INLINE_TAG_ARR_EVERY;
                 } else if faddr == hofs.for_each_fn as usize {
@@ -3177,21 +3185,30 @@
         Value::UNDEFINED.bits()
     }
 
-    fn orig_regexp_li_accessors() -> (NativeFnPtr, NativeFnPtr) {
+    fn orig_regexp_li_accessors(vm: &Vm) -> (NativeFnPtr, NativeFnPtr) {
         static PTRS: std::sync::OnceLock<(NativeFnPtr, NativeFnPtr)> = std::sync::OnceLock::new();
         *PTRS.get_or_init(|| {
+            let extract = |v: &Vm| -> Option<(NativeFnPtr, NativeFnPtr)> {
+                let acc = v.heap.accessors.get(&(v.heap.regexp_proto, atoms::LAST_INDEX))?;
+                let get_oid = acc.getter.and_then(Value::as_obj_id)?;
+                let set_oid = acc.setter.and_then(Value::as_obj_id)?;
+                let gobj = v.heap.objects.get(get_oid as usize)?;
+                let sobj = v.heap.objects.get(set_oid as usize)?;
+                if gobj.kind != ObjKind::NativeFn || sobj.kind != ObjKind::NativeFn {
+                    return None;
+                }
+                Some((
+                    v.heap.native_fns.get(gobj.extra as usize)?.func,
+                    v.heap.native_fns.get(sobj.extra as usize)?.func,
+                ))
+            };
+            if vm.proto_epoch == 1 {
+                if let Some(p) = extract(vm) {
+                    return p;
+                }
+            }
             let fresh = Vm::new();
-            let acc = fresh
-                .heap
-                .accessors
-                .get(&(fresh.heap.regexp_proto, atoms::LAST_INDEX))
-                .expect("fresh Vm RegExp.prototype.lastIndex accessor");
-            let get_oid = acc.getter.and_then(Value::as_obj_id).expect("li getter");
-            let set_oid = acc.setter.and_then(Value::as_obj_id).expect("li setter");
-            (
-                fresh.heap.native_fns[fresh.heap.objects[get_oid as usize].extra as usize].func,
-                fresh.heap.native_fns[fresh.heap.objects[set_oid as usize].extra as usize].func,
-            )
+            extract(&fresh).expect("fresh Vm RegExp.prototype.lastIndex accessor")
         })
     }
 
@@ -3210,7 +3227,7 @@
         }
         let rp = vm_ref.heap.regexp_proto;
         let op = vm_ref.heap.object_proto;
-        let (li_get, li_set) = orig_regexp_li_accessors();
+        let (li_get, li_set) = orig_regexp_li_accessors(vm_ref);
         let is_fn = |val: Option<Value>, target: NativeFnPtr| -> bool {
             val.and_then(Value::as_obj_id).is_some_and(|oid| {
                 let o = vm_ref.heap.objects[oid as usize];
@@ -3680,47 +3697,57 @@
         species_getter_fn: NativeFnPtr,
     }
 
-    fn orig_array_hof_ptrs() -> &'static OrigArrayHofPtrs {
+    fn orig_array_hof_ptrs(vm: &Vm) -> &'static OrigArrayHofPtrs {
         static PTRS: std::sync::OnceLock<OrigArrayHofPtrs> = std::sync::OnceLock::new();
         PTRS.get_or_init(|| {
-            let mut fresh = Vm::new();
-            let lookup = |vm: &mut Vm, name: &str| -> NativeFnPtr {
-                let a = vm.interner.intern(name);
-                let oid = vm
+            let extract_readonly = |v: &Vm| -> Option<OrigArrayHofPtrs> {
+                let lookup = |name: &str| -> Option<NativeFnPtr> {
+                    let a = v.interner.lookup(name)?;
+                    let oid = v.heap.get_own_prop(v.heap.array_proto, a).and_then(Value::as_obj_id)?;
+                    let obj = v.heap.objects.get(oid as usize)?;
+                    if obj.kind != ObjKind::NativeFn {
+                        return None;
+                    }
+                    Some(v.heap.native_fns.get(obj.extra as usize)?.func)
+                };
+                let array_ctor_oid = v
                     .heap
-                    .get_own_prop(vm.heap.array_proto, a)
-                    .and_then(Value::as_obj_id)
-                    .expect("fresh Vm Array.prototype HOF");
-                let ex = vm.heap.objects[oid as usize].extra as usize;
-                vm.heap.native_fns[ex].func
+                    .get_own_prop(v.heap.array_proto, atoms::CONSTRUCTOR)
+                    .and_then(Value::as_obj_id)?;
+                let ctor_obj = v.heap.objects.get(array_ctor_oid as usize)?;
+                if ctor_obj.kind != ObjKind::NativeFn {
+                    return None;
+                }
+                let array_ctor_fn = v.heap.native_fns.get(ctor_obj.extra as usize)?.func;
+                let sp_id = v.well_known_symbol_id("species")?;
+                let sp_key = format!("\x01sym:{sp_id}");
+                let mut species_getter_fn = None;
+                for (&(oid, atom), acc) in &v.heap.accessors {
+                    if oid == array_ctor_oid && v.interner.resolve(atom) == sp_key {
+                        let goid = acc.getter.and_then(Value::as_obj_id)?;
+                        let gobj = v.heap.objects.get(goid as usize)?;
+                        if gobj.kind == ObjKind::NativeFn {
+                            species_getter_fn =
+                                v.heap.native_fns.get(gobj.extra as usize).map(|nf| nf.func);
+                        }
+                        break;
+                    }
+                }
+                Some(OrigArrayHofPtrs {
+                    every_fn: lookup("every")?,
+                    for_each_fn: lookup("forEach")?,
+                    map_fn: lookup("map")?,
+                    array_ctor_fn,
+                    species_getter_fn: species_getter_fn?,
+                })
             };
-            let array_ctor_oid = fresh
-                .heap
-                .get_own_prop(fresh.heap.array_proto, atoms::CONSTRUCTOR)
-                .and_then(Value::as_obj_id)
-                .expect("fresh Vm Array constructor");
-            let array_ctor_fn =
-                fresh.heap.native_fns[fresh.heap.objects[array_ctor_oid as usize].extra as usize].func;
-            let sp_id = fresh
-                .well_known_symbol_id("species")
-                .expect("fresh Vm Symbol.species");
-            let sp_atom = fresh.symbol_key_atom(sp_id);
-            let sp_getter_oid = fresh
-                .heap
-                .accessors
-                .get(&(array_ctor_oid, sp_atom))
-                .and_then(|acc| acc.getter)
-                .and_then(Value::as_obj_id)
-                .expect("fresh Vm Array[Symbol.species] getter");
-            let species_getter_fn =
-                fresh.heap.native_fns[fresh.heap.objects[sp_getter_oid as usize].extra as usize].func;
-            OrigArrayHofPtrs {
-                every_fn: lookup(&mut fresh, "every"),
-                for_each_fn: lookup(&mut fresh, "forEach"),
-                map_fn: lookup(&mut fresh, "map"),
-                array_ctor_fn,
-                species_getter_fn,
+            if vm.proto_epoch == 1 {
+                if let Some(p) = extract_readonly(vm) {
+                    return p;
+                }
             }
+            let fresh = Vm::new();
+            extract_readonly(&fresh).expect("fresh Vm Array.prototype HOFs")
         })
     }
 
@@ -3749,7 +3776,7 @@
             return false;
         }
         let ctor_obj = vm.heap.objects[ctor_oid as usize];
-        let ptrs = orig_array_hof_ptrs();
+        let ptrs = orig_array_hof_ptrs(vm);
         if ctor_obj.kind != ObjKind::NativeFn
             || !std::ptr::fn_addr_eq(
                 vm.heap.native_fns[ctor_obj.extra as usize].func,
@@ -3899,27 +3926,32 @@
         iter_next_fn: NativeFnPtr,
     }
 
-    fn orig_str_iter_ptrs() -> &'static OrigStrIterPtrs {
+    fn orig_str_iter_ptrs(vm: &mut Vm) -> &'static OrigStrIterPtrs {
         static PTRS: std::sync::OnceLock<OrigStrIterPtrs> = std::sync::OnceLock::new();
         PTRS.get_or_init(|| {
-            let mut fresh = Vm::new();
-            let sym_id = fresh
-                .well_known_symbol_id("iterator")
-                .expect("fresh Vm has Symbol.iterator");
-            let sym_atom = fresh.symbol_key_atom(sym_id);
-            let get_fn = |vm: &Vm, proto: u32, atom: Atom| -> NativeFnPtr {
-                let oid = vm
-                    .heap
-                    .get_own_prop(proto, atom)
-                    .and_then(Value::as_obj_id)
-                    .expect("fresh Vm string iter fn");
-                let ex = vm.heap.objects[oid as usize].extra as usize;
-                vm.heap.native_fns[ex].func
+            let extract = |v: &mut Vm| -> Option<OrigStrIterPtrs> {
+                let sym_id = v.well_known_symbol_id("iterator")?;
+                let sym_atom = v.symbol_key_atom(sym_id);
+                let get_fn = |v: &Vm, proto: u32, atom: Atom| -> Option<NativeFnPtr> {
+                    let oid = v.heap.get_own_prop(proto, atom).and_then(Value::as_obj_id)?;
+                    let obj = v.heap.objects.get(oid as usize)?;
+                    if obj.kind != ObjKind::NativeFn {
+                        return None;
+                    }
+                    Some(v.heap.native_fns.get(obj.extra as usize)?.func)
+                };
+                Some(OrigStrIterPtrs {
+                    str_iter_fn: get_fn(v, v.heap.string_proto, sym_atom)?,
+                    iter_next_fn: get_fn(v, v.heap.iterator_proto, atoms::NEXT)?,
+                })
             };
-            OrigStrIterPtrs {
-                str_iter_fn: get_fn(&fresh, fresh.heap.string_proto, sym_atom),
-                iter_next_fn: get_fn(&fresh, fresh.heap.iterator_proto, atoms::NEXT),
+            if vm.proto_epoch == 1 {
+                if let Some(p) = extract(vm) {
+                    return p;
+                }
             }
+            let mut fresh = Vm::new();
+            extract(&mut fresh).expect("fresh Vm string iter fn")
         })
     }
 
@@ -3935,7 +3967,7 @@
         if cached.0 == addr && cached.1 == epoch {
             return cached.2;
         }
-        let ptrs = orig_str_iter_ptrs();
+        let ptrs = orig_str_iter_ptrs(vm_ref);
         let sym_atom = match vm_ref.well_known_symbol_id("iterator") {
             Some(id) => vm_ref.symbol_key_atom(id),
             None => {

@@ -29,6 +29,7 @@ use kodra_bytecode::{Chunk, Constant, Instr, Op};
 use kodra_vm::heap::UpvalueState;
 use kodra_vm::shape::INVALID_OBJ;
 use kodra_vm::{ObjKind, Value, Vm, FLAG_GC_FREE};
+use rustc_hash::FxHashMap;
 
 /// Maximum bytecode instruction count of a single inlineable callee (legacy v0.10 cap).
 pub const MAX_INLINE_CALLEE_OPS: usize = 56;
@@ -80,6 +81,9 @@ pub struct InlinePlanConfig {
     /// Optional explicit live closure OID of the caller (used to resolve `Op::GetUpvalue`
     /// module-level callees when multiple closures share `caller_chunk_idx`).
     pub caller_closure_oid: Option<u32>,
+    /// Maximum bytecode ops for depth-2 nested callees (lets non-loop callers inline small
+    /// leaf helpers at depth 2 without blowing up compile time on medium-sized depth-2 methods).
+    pub max_depth2_callee_ops: usize,
 }
 
 impl InlinePlanConfig {
@@ -92,6 +96,7 @@ impl InlinePlanConfig {
             max_expanded_ops: MAX_CALLER_INLINE_BUDGET,
             allow_closed_upvalues: false,
             caller_closure_oid: None,
+            max_depth2_callee_ops: MAX_INLINE_CALLEE_OPS,
         }
     }
 
@@ -105,6 +110,7 @@ impl InlinePlanConfig {
             max_expanded_ops: MAX_CALLER_INLINE_EXPANDED_OPS,
             allow_closed_upvalues: true,
             caller_closure_oid: None,
+            max_depth2_callee_ops: MAX_INLINE_CALLEE_OPS_V10,
         }
     }
 }
@@ -633,6 +639,21 @@ fn analyze_early_exit_prefix(
     None
 }
 
+#[inline]
+fn is_callee_inlineable_cached(
+    vm: &Vm,
+    chunk_idx: usize,
+    allow_closed_upvalues: bool,
+    cache: &mut FxHashMap<usize, bool>,
+) -> bool {
+    if let Some(&v) = cache.get(&chunk_idx) {
+        return v;
+    }
+    let v = is_callee_inlineable_inner(vm, chunk_idx, allow_closed_upvalues);
+    cache.insert(chunk_idx, v);
+    v
+}
+
 /// Extract an inlineable closure `(chunk_idx, closed_uv_ids, early_exit)` from a live `Value`.
 #[inline]
 fn extract_inlineable_closure_ex(
@@ -641,6 +662,7 @@ fn extract_inlineable_closure_ex(
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
     known_this_shape: Option<u32>,
+    inlineable_cache: &mut FxHashMap<usize, bool>,
 ) -> Option<(usize, Vec<u32>, Option<EarlyExitInfo>)> {
     let oid = val.as_obj_id()?;
     let obj = vm.heap.objects.get(oid as usize)?;
@@ -655,7 +677,7 @@ fn extract_inlineable_closure_ex(
     if active_chunks.contains(&cidx) {
         return None;
     }
-    let early_exit = if is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
+    let early_exit = if is_callee_inlineable_cached(vm, cidx, allow_closed_upvalues, inlineable_cache) {
         None
     } else if let Some(ee) =
         analyze_early_exit_prefix(vm, cidx, allow_closed_upvalues, known_this_shape)
@@ -679,9 +701,16 @@ fn extract_inlineable_closure(
     val: Value,
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
+    inlineable_cache: &mut FxHashMap<usize, bool>,
 ) -> Option<(usize, Vec<u32>)> {
-    let (cidx, uvs, ee) =
-        extract_inlineable_closure_ex(vm, val, active_chunks, allow_closed_upvalues, None)?;
+    let (cidx, uvs, ee) = extract_inlineable_closure_ex(
+        vm,
+        val,
+        active_chunks,
+        allow_closed_upvalues,
+        None,
+        inlineable_cache,
+    )?;
     ee.is_none().then_some((cidx, uvs))
 }
 
@@ -770,6 +799,14 @@ fn resolve_unique_live_closure_oid(
 fn is_reg_dead_after(chunk: &Chunk, call_pc: usize, reg: u16) -> bool {
     let code_len = chunk.code.len();
     if call_pc + 1 >= code_len {
+        return true;
+    }
+    // Fast zero-alloc check: if no instruction after `call_pc` reads `reg` at all (the 95%+
+    // common case for fresh temporary `fn_reg`s!), skip CFG walk & heap allocation completely!
+    if !chunk.code[(call_pc + 1)..]
+        .iter()
+        .any(|&ins| instr_reads_reg(ins, reg))
+    {
         return true;
     }
     let mut visited = vec![false; code_len];
@@ -880,7 +917,7 @@ fn find_linked_method_get(
     dst: u16,
     argc: u8,
     known_this_shape: Option<u32>,
-    is_this_at_pc: Option<&[Vec<bool>]>,
+    is_this_at_pc: Option<&[u64]>,
 ) -> Option<LinkedMethodGet> {
     let start = call_pc.saturating_sub(MAX_GET_TO_CALL_WINDOW);
     let mut all_pure = true;
@@ -927,12 +964,11 @@ fn find_linked_method_get(
             all_pure = false;
         } else if !is_strictly_pure_non_throwing(chunk, ins) {
             let pure_known_this_get = ins.op == Op::GetProp
+                && ins.a < 64
                 && known_this_shape.is_some_and(|sh| {
                     is_this_at_pc
-                        .and_then(|m| m.get(pc))
-                        .and_then(|v| v.get(ins.a as usize))
-                        .copied()
-                        .unwrap_or(false)
+                        .and_then(|m| m.get(pc).copied())
+                        .is_some_and(|mask| (mask & (1u64 << ins.a)) != 0)
                         && chunk.prop_ics.get(ins.b as usize).is_some_and(|ic| {
                             matches!(
                                 crate::bb_cse::resolve_unconditional_shape_prop(vm, sh, ic.atom),
@@ -1081,42 +1117,44 @@ fn resolve_caller_closed_upvalue(
     }
 }
 
-/// Track which registers provably hold `this` at each PC inside a chunk (seeded at `Op::LoadThis`,
-/// propagated through `Op::Move`, cleared at jump targets and register writes).
-/// Enables direct compile-time resolution of depth-2 `this.method()` calls!
-fn compute_is_this_reg_at_pc(chunk: &Chunk, is_jump_target: &[bool]) -> Vec<Vec<bool>> {
-    let n_regs = (chunk.max_regs as usize).max(chunk.param_count as usize).max(1);
-    let mut cur = vec![false; n_regs];
+/// Track which registers (`0..64`, matching `MAX_INLINE_CALLEE_REGS`) provably hold `this`
+/// at each PC inside a callee chunk using a single flat `Vec<u64>` bitmask (1 alloc vs N allocs!).
+fn compute_is_this_reg_at_pc(chunk: &Chunk, is_jump_target: &[bool]) -> Vec<u64> {
+    let mut cur: u64 = 0;
     let mut out = Vec::with_capacity(chunk.code.len());
 
     for (pc, &ins) in chunk.code.iter().enumerate() {
         if is_jump_target.get(pc).copied().unwrap_or(false) {
-            cur.fill(false);
+            cur = 0;
         }
-        out.push(cur.clone());
+        out.push(cur);
 
         match ins.op {
             Op::LoadThis => {
-                if let Some(slot) = cur.get_mut(ins.dst as usize) {
-                    *slot = true;
+                if ins.dst < 64 {
+                    cur |= 1u64 << ins.dst;
                 }
             }
             Op::Move => {
-                let src_is_this = cur.get(ins.a as usize).copied().unwrap_or(false);
-                if let Some(slot) = cur.get_mut(ins.dst as usize) {
-                    *slot = src_is_this;
+                let src_is_this = ins.a < 64 && (cur & (1u64 << ins.a)) != 0;
+                if ins.dst < 64 {
+                    if src_is_this {
+                        cur |= 1u64 << ins.dst;
+                    } else {
+                        cur &= !(1u64 << ins.dst);
+                    }
                 }
             }
             _ => {
                 let (w0, w1) = instr_written_regs(ins);
                 if let Some(r) = w0 {
-                    if let Some(slot) = cur.get_mut(r as usize) {
-                        *slot = false;
+                    if r < 64 {
+                        cur &= !(1u64 << r);
                     }
                 }
                 if let Some(r) = w1 {
-                    if let Some(slot) = cur.get_mut(r as usize) {
-                        *slot = false;
+                    if r < 64 {
+                        cur &= !(1u64 << r);
                     }
                 }
             }
@@ -1195,6 +1233,7 @@ fn discover_call_candidates(
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
     allow_early_exit: bool,
+    inlineable_cache: &mut FxHashMap<usize, bool>,
 ) -> Vec<CandidateBranch> {
     let mut cands: Vec<CandidateBranch> = Vec::new();
     let linked_ic = linked_get.and_then(|lg| caller_chunk.prop_ics.get(lg.ic_idx as usize));
@@ -1224,6 +1263,7 @@ fn discover_call_candidates(
                         proto_val,
                         active_chunks,
                         allow_closed_upvalues,
+                        inlineable_cache,
                     ) {
                         push_candidate(
                             &mut cands,
@@ -1261,7 +1301,12 @@ fn discover_call_candidates(
                         continue;
                     }
                     let recv_sh_opt = (e.recv_shape != u32::MAX).then_some(e.recv_shape);
-                    let early_exit = if is_callee_inlineable_inner(vm, cidx, allow_closed_upvalues) {
+                    let early_exit = if is_callee_inlineable_cached(
+                        vm,
+                        cidx,
+                        allow_closed_upvalues,
+                        inlineable_cache,
+                    ) {
                         None
                     } else if allow_early_exit {
                         match analyze_early_exit_prefix(
@@ -1291,6 +1336,7 @@ fn discover_call_candidates(
                                             active_chunks,
                                             allow_closed_upvalues,
                                             Some(recv_sh),
+                                            inlineable_cache,
                                         )
                                     {
                                         if found_cidx == cidx && (allow_early_exit || found_ee.is_none()) {
@@ -1340,6 +1386,7 @@ fn discover_call_candidates(
                                                 val,
                                                 active_chunks,
                                                 allow_closed_upvalues,
+                                                inlineable_cache,
                                             )
                                         {
                                             if found_cidx == cidx {
@@ -1406,6 +1453,7 @@ fn discover_call_candidates(
                                     active_chunks,
                                     allow_closed_upvalues,
                                     None,
+                                    inlineable_cache,
                                 )
                             {
                                 if found_cidx == cidx && (allow_early_exit || found_ee.is_none()) {
@@ -1466,6 +1514,7 @@ fn discover_call_candidates(
                                     active_chunks,
                                     allow_closed_upvalues,
                                     Some(ic.shape_id),
+                                    inlineable_cache,
                                 )
                             {
                                 if allow_early_exit || found_ee.is_none() {
@@ -1507,6 +1556,7 @@ fn discover_call_candidates(
                                         active_chunks,
                                         allow_closed_upvalues,
                                         Some(e.shape_id),
+                                        inlineable_cache,
                                     )
                                 {
                                     if allow_early_exit || found_ee.is_none() {
@@ -1544,6 +1594,7 @@ fn discover_call_candidates(
                 active_chunks,
                 allow_closed_upvalues,
                 None,
+                inlineable_cache,
             ) {
                 if allow_early_exit || found_ee.is_none() {
                     push_candidate(
@@ -1587,14 +1638,27 @@ fn plan_sites_recursive(
     depth: usize,
     active_chunks: &[usize],
     allow_closed_upvalues: bool,
+    max_depth2_callee_ops: usize,
     remaining_budget: &mut usize,
+    inlineable_cache: &mut FxHashMap<usize, bool>,
 ) -> Vec<InlineSitePlan> {
-    if depth >= MAX_INLINE_DEPTH || *remaining_budget == 0 {
+    if depth >= MAX_INLINE_DEPTH
+        || *remaining_budget == 0
+        || (depth >= 1 && max_depth2_callee_ops == 0)
+    {
         return Vec::new();
     }
     let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
         return Vec::new();
     };
+    // Quick bailout: skip jump-target, loop-span, & `this`-tracking allocs on leaf callees with 0 calls!
+    if !chunk
+        .code
+        .iter()
+        .any(|ins| matches!(ins.op, Op::Call | Op::CallThis))
+    {
+        return Vec::new();
+    }
     let is_jump_target = compute_jump_targets(chunk);
     let is_this_at_pc = if known_this_shape.is_some() {
         Some(compute_is_this_reg_at_pc(chunk, &is_jump_target))
@@ -1606,26 +1670,36 @@ fn plan_sites_recursive(
     let mut claimed_get_pcs: Vec<usize> = Vec::new();
     let proto_epoch = vm.proto_epoch;
 
-    // Identify PCs inside loops via backward jump spans so calls inside hot loops rank ahead of
-    // cold straight-line branches when allocating `remaining_budget`!
+    // Identify PCs inside loops via backward jump spans ONLY at `depth == 0`
+    // (`depth >= 1` callees are strictly acyclic by construction -> 0 allocs!).
     let code_len = chunk.code.len();
-    let mut loop_diff = vec![0i32; code_len + 1];
-    let mut any_loop = false;
-    for (pc, &ins) in chunk.code.iter().enumerate() {
-        if let Some(tgt) = jump_target(ins) {
-            if tgt <= pc && tgt < code_len {
-                loop_diff[tgt] += 1;
-                loop_diff[pc + 1] -= 1;
-                any_loop = true;
+    let mut in_loop: Vec<bool> = Vec::new();
+    if depth == 0 {
+        let mut any_loop = false;
+        for (pc, &ins) in chunk.code.iter().enumerate() {
+            if let Some(tgt) = jump_target(ins) {
+                if tgt <= pc && tgt < code_len {
+                    any_loop = true;
+                    break;
+                }
             }
         }
-    }
-    let mut in_loop = vec![false; code_len];
-    if any_loop {
-        let mut cur = 0i32;
-        for pc in 0..code_len {
-            cur += loop_diff[pc];
-            in_loop[pc] = cur > 0;
+        if any_loop {
+            let mut loop_diff = vec![0i32; code_len + 1];
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if let Some(tgt) = jump_target(ins) {
+                    if tgt <= pc && tgt < code_len {
+                        loop_diff[tgt] += 1;
+                        loop_diff[pc + 1] -= 1;
+                    }
+                }
+            }
+            in_loop.resize(code_len, false);
+            let mut cur = 0i32;
+            for pc in 0..code_len {
+                cur += loop_diff[pc];
+                in_loop[pc] = cur > 0;
+            }
         }
     }
 
@@ -1691,7 +1765,7 @@ fn plan_sites_recursive(
         let known_recv_shape = if is_method {
             match (&is_this_at_pc, known_this_shape) {
                 (Some(tbl), Some(shape_id))
-                    if tbl[pc].get(arg_base as usize).copied().unwrap_or(false) =>
+                    if arg_base < 64 && (tbl[pc] & (1u64 << arg_base)) != 0 =>
                 {
                     Some(shape_id)
                 }
@@ -1716,6 +1790,7 @@ fn plan_sites_recursive(
             active_chunks,
             allow_closed_upvalues,
             depth == 0,
+            inlineable_cache,
         );
         if cands.is_empty() {
             continue;
@@ -1742,7 +1817,7 @@ fn plan_sites_recursive(
             linked_get,
             cands,
             max_hits,
-            is_in_loop: in_loop[pc],
+            is_in_loop: in_loop.get(pc).copied().unwrap_or(false),
             min_callee_ops,
         });
     }
@@ -1809,7 +1884,7 @@ fn plan_sites_recursive(
                 Some(ee) => ee.prefix_end_pc + ee.exit_block_len,
                 None => callee_ch.code.len(),
             };
-            if callee_ops > trial_budget {
+            if callee_ops > trial_budget || (depth >= 1 && callee_ops > max_depth2_callee_ops) {
                 continue;
             }
 
@@ -1870,7 +1945,9 @@ fn plan_sites_recursive(
                     depth + 1,
                     &next_active,
                     allow_closed_upvalues,
+                    max_depth2_callee_ops,
                     &mut trial_budget,
+                    inlineable_cache,
                 )
             } else {
                 Vec::new()
@@ -1997,6 +2074,7 @@ pub fn plan_caller_inlines_with_config(
 
     let mut remaining_budget = cfg.max_expanded_ops;
     let active = [caller_chunk_idx];
+    let mut inlineable_cache: FxHashMap<usize, bool> = FxHashMap::default();
     let sites = plan_sites_recursive(
         vm,
         caller_chunk_idx,
@@ -2006,7 +2084,9 @@ pub fn plan_caller_inlines_with_config(
         0,
         &active,
         cfg.allow_closed_upvalues,
+        cfg.max_depth2_callee_ops,
         &mut remaining_budget,
+        &mut inlineable_cache,
     );
 
     let mut peak_reg = base_frame_regs;

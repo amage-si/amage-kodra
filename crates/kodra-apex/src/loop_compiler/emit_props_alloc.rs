@@ -643,13 +643,19 @@
             let done = self.a.create_label();
             let mut cse_group_cell_ptr: Option<*mut LoopCseGroupCell> = None;
 
+            let use_cached_self_nop = use_cached_info.is_some_and(|(_, src_reg)| src_reg == dst);
             if let Some((slot_off, src_reg)) = use_cached_info {
-                // ---- Redundant Same-Object Same-Atom Value-CSE (`ev.meta.priority + ev.meta.source`!) ----
+                // ---- Redundant Same-Object Same-Atom Value-CSE (`ev.meta.priority + ev.meta.source`, `node.op`) ----
                 self.a.cmp_m64_i(Reg::Rsp, slot_off, 0);
                 self.a.jcc(Cc::E, cold_miss);
-                self.load_reg_raw(Reg::Rax, src_reg);
-                self.a.bind_label(done);
-                self.store_reg_raw(dst, Reg::Rax);
+                if use_cached_self_nop {
+                    // Self-move (`r3 = r3`): ZERO movs on hot path (2 insns total!); store lives in `cold_miss`!
+                    self.a.bind_label(done);
+                } else {
+                    self.load_reg_raw(Reg::Rax, src_reg);
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                }
             } else if let Some((slot_off, count, is_ov_mask, offs)) = use_poly_info {
                 // ---- Direct Speculative `UsePolyGroup` (0 tag/kind/shape checks, mixed inline/overflow!) ----
                 let n = count as usize;
@@ -1329,6 +1335,9 @@
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
             }
+            if use_cached_self_nop {
+                self.store_reg_raw(dst, Reg::Rax);
+            }
             self.a.jmp(done);
             self.a.leave_cold();
         }
@@ -1380,6 +1389,13 @@
             };
             let set_slow_clear = set_slow_clear_base | self.active_slow_clear_mask(pc);
             #[derive(Clone, Copy)]
+            struct PolySetOwnEntry {
+                shape: u32,
+                is_ov: bool,
+                ov_idx: u32,
+                byte_off: i32,
+            }
+            #[derive(Clone, Copy)]
             enum MonoSetFast {
                 None,
                 OwnInline {
@@ -1396,6 +1412,10 @@
                     new_shape: u32,
                     slot: u16,
                     byte_off: i32,
+                },
+                PolyOwn {
+                    count: u8,
+                    entries: [PolySetOwnEntry; 3],
                 },
             }
             let mut mono_set = MonoSetFast::None;
@@ -1509,8 +1529,17 @@
                 }
             } else if prop_ic.state == 4 {
                 let n = (prop_ic.pic_len as usize).min(4);
+                let mut poly_entries = [PolySetOwnEntry {
+                    shape: 0,
+                    is_ov: false,
+                    ov_idx: 0,
+                    byte_off: 0,
+                }; 3];
+                let mut poly_n = 0usize;
+                let mut poly_clean = n >= 2 && n <= 3;
                 for e in prop_ic.entries[..n].iter().rev() {
                     if e.shape_id == u32::MAX || e.kind != 1 {
+                        poly_clean = false;
                         continue;
                     }
                     let sh = self.vm.heap.shapes.get(e.shape_id);
@@ -1518,13 +1547,33 @@
                         && sh.lookup(atom) == Some(e.slot)
                         && sh.is_writable(e.slot)
                     {
-                        let enc = if (e.slot as usize) < INLINE_SLOTS {
-                            16u32 + (e.slot as u32) * 8
+                        let (enc, is_ov, ov_idx, byte_off) = if (e.slot as usize) < INLINE_SLOTS {
+                            let bo = 16 + (e.slot as i32) * 8;
+                            (bo as u32, false, 0u32, bo)
                         } else {
-                            0x8000_0000 | (((e.slot as usize) - INLINE_SLOTS) as u32 * 8)
+                            let oi = ((e.slot as usize) - INLINE_SLOTS) as u32;
+                            let bo = (oi * 8) as i32;
+                            (0x8000_0000 | (oi * 8), true, oi, bo)
                         };
                         cell_ref.insert_mru(e.shape_id, e.shape_id, enc, 0);
+                        if poly_clean && poly_n < 3 {
+                            poly_entries[poly_n] = PolySetOwnEntry {
+                                shape: e.shape_id,
+                                is_ov,
+                                ov_idx,
+                                byte_off,
+                            };
+                            poly_n += 1;
+                        }
+                    } else {
+                        poly_clean = false;
                     }
+                }
+                if poly_clean && poly_n == n {
+                    mono_set = MonoSetFast::PolyOwn {
+                        count: poly_n as u8,
+                        entries: poly_entries,
+                    };
                 }
             }
 
@@ -1663,6 +1712,61 @@
                     self.a.mov_mi32(Reg::Rax, 0, new_shape as i32);
                     self.a.mov_r_imm32(Reg::Rcx, (slot as u32) + 1);
                     self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
+                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.a.bind_label(done);
+                }
+                MonoSetFast::PolyOwn { count, entries } => {
+                    // Direct-branch hot 2..3-way polymorphic writable own store (skips `set_prop_thunk`!)
+                    let n = count as usize;
+                    let wb_lbl = self.a.create_label();
+                    self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
+                    let mut uniq: [(bool, u32, i32, Label); 3] = [(false, 0, 0, wb_lbl); 3];
+                    let mut uniq_n = 0usize;
+                    let mut etgt = [0usize; 3];
+                    for i in 0..n {
+                        let e = entries[i];
+                        if let Some(u) = (0..uniq_n).find(|&u| {
+                            uniq[u].0 == e.is_ov
+                                && uniq[u].1 == e.ov_idx
+                                && uniq[u].2 == e.byte_off
+                        }) {
+                            etgt[i] = u;
+                        } else {
+                            let lbl = self.a.create_label();
+                            uniq[uniq_n] = (e.is_ov, e.ov_idx, e.byte_off, lbl);
+                            etgt[i] = uniq_n;
+                            uniq_n += 1;
+                        }
+                    }
+                    for i in 0..n {
+                        self.a.cmp32_ri(Reg::R9, entries[i].shape as i32);
+                        self.a.jcc(Cc::E, uniq[etgt[i]].3);
+                    }
+                    self.a.jmp(cold_miss);
+                    for u in 0..uniq_n {
+                        let (is_ov, ov_idx, byte_off, lbl) = uniq[u];
+                        self.a.bind_label(lbl);
+                        if !is_ov {
+                            self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
+                        } else {
+                            self.a.mov_rm32(Reg::Rcx, Reg::Rax, 12);
+                            self.a.cmp32_ri(Reg::Rcx, -1);
+                            self.a.jcc(Cc::E, cold_miss);
+                            self.a.shl_ri(Reg::Rcx, 4);
+                            self.a
+                                .mov_rm64(Reg::R8, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                            self.a.add_rr(Reg::Rcx, Reg::R8);
+                            self.a.mov_rm64(Reg::R8, Reg::Rcx, 8);
+                            self.a.cmp_ri(Reg::R8, ov_idx as i32);
+                            self.a.jcc(Cc::Be, cold_miss);
+                            self.a.mov_rm64(Reg::Rcx, Reg::Rcx, 0);
+                            self.a.mov_mr64(Reg::Rcx, byte_off, Reg::Rdx);
+                        }
+                        if u + 1 < uniq_n {
+                            self.a.jmp(wb_lbl);
+                        }
+                    }
+                    self.a.bind_label(wb_lbl);
                     self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
                     self.a.bind_label(done);
                 }

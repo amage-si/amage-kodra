@@ -811,7 +811,11 @@ fn instr_may_run_js_on_slow_path(chunk: &Chunk, ins: Instr) -> bool {
 /// `chunk.prop_ics[ic_idx]`, returning `None` if cold, polymorphic, megamorphic, accessor-tainted,
 /// or stale.
 #[inline]
-fn inspect_mono_get_prop_ic(vm: &Vm, chunk: &Chunk, ic_idx: usize) -> Option<(u32, KnownSlotKind)> {
+pub(crate) fn inspect_mono_get_prop_ic(
+    vm: &Vm,
+    chunk: &Chunk,
+    ic_idx: usize,
+) -> Option<(u32, KnownSlotKind)> {
     let ic = chunk.prop_ics.get(ic_idx)?;
     if ic.shape_id == u32::MAX {
         return None;
@@ -2067,9 +2071,19 @@ pub fn plan_bb_cse_with_purity_and_captured(
         killed_slot
     };
 
+    let mut skipped_prop_cache: [Option<(u16, Atom, u16)>; 4] = [None; 4];
+    let clear_skipped_reg = |r: u16, cache: &mut [Option<(u16, Atom, u16)>; 4]| {
+        for e in cache.iter_mut() {
+            if matches!(*e, Some((o, _, d)) if o == r || d == r) {
+                *e = None;
+            }
+        }
+    };
+
     for (pc, &ins) in chunk.code.iter().enumerate() {
         tick = tick.wrapping_add(1);
         if is_jump_target.get(pc).copied().unwrap_or(false) {
+            skipped_prop_cache = [None; 4];
             if propagate_single_pred_fwd {
                 if let Some((saved_a, saved_t, saved_u)) =
                     saved_branch_state.get_mut(pc).and_then(Option::take)
@@ -2117,6 +2131,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     {
                         ops[pc] = CseSlotOp::InvalidateSlot(killed);
                     }
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
                     if !is_captured(dst) {
                         match src_origin {
                             CseOrigin::This => record_this_reg(dst, &mut this_regs),
@@ -2143,6 +2158,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     {
                         ops[pc] = CseSlotOp::InvalidateSlot(killed);
                     }
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
                 } else {
                     clear_reg_origins(dst, &mut this_regs, &mut uv_regs);
                     let mut killed = None;
@@ -2163,6 +2179,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     if let Some(k) = killed {
                         ops[pc] = CseSlotOp::InvalidateSlot(k);
                     }
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
                     record_this_reg(dst, &mut this_regs);
                     for s in 0..MAX_CSE_SLOTS {
                         if let Some(st) = active[s].as_mut() {
@@ -2184,6 +2201,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     {
                         ops[pc] = CseSlotOp::InvalidateSlot(killed);
                     }
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
                 } else {
                     clear_reg_origins(dst, &mut this_regs, &mut uv_regs);
                     let mut killed = None;
@@ -2204,6 +2222,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     if let Some(k) = killed {
                         ops[pc] = CseSlotOp::InvalidateSlot(k);
                     }
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
                     record_uv_reg(dst, uv_idx, &mut uv_regs);
                     for s in 0..MAX_CSE_SLOTS {
                         if let Some(st) = active[s].as_mut() {
@@ -2234,9 +2253,45 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 }
             }
             Op::GetProp if is_skipped_get_prop => {
-                // Fused `GetProp` eliminated by `micro_inline`: never start/use a CSE slot,
-                // conservatively invalidate `ins.dst`.
-                let _ = on_write_reg(ins.dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
+                // Skipped `GetProp` (e.g. `ShapeSplitRegion` own load on `recv_reg`): never
+                // start/use a CSE slot directly, but track repeated `(obj, atom)` loads within
+                // the same straight-line block so `ev.meta.priority + ev.meta.source` aliases
+                // `r14` onto `r13`'s active CSE slot (`UsePolyGroup` instead of 2x shape check!).
+                let dst = ins.dst;
+                let obj = ins.a;
+                let atom_opt = chunk.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                let prev_alias = atom_opt.and_then(|atom| {
+                    if dst == obj || is_captured(dst) || is_captured(obj) {
+                        return None;
+                    }
+                    skipped_prop_cache.iter().find_map(|e| match *e {
+                        Some((o, a, prev_d)) if o == obj && a == atom && prev_d != dst => {
+                            Some(prev_d)
+                        }
+                        _ => None,
+                    })
+                });
+                let _ = on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
+                clear_skipped_reg(dst, &mut skipped_prop_cache);
+                if let Some(prev_d) = prev_alias {
+                    for s in 0..MAX_CSE_SLOTS {
+                        if let Some(st) = active[s].as_mut() {
+                            if st.contains_reg(prev_d) {
+                                st.add_reg(dst);
+                                st.last_touch = tick;
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(atom) = atom_opt {
+                    if dst != obj && !is_captured(dst) && !is_captured(obj) {
+                        if let Some(slot) = skipped_prop_cache.iter_mut().find(|e| e.is_none()) {
+                            *slot = Some((obj, atom, dst));
+                        } else {
+                            skipped_prop_cache[0] = Some((obj, atom, dst));
+                        }
+                    }
+                }
             }
             Op::GetProp => {
                 let dst = ins.dst;
@@ -2386,6 +2441,17 @@ pub fn plan_bb_cse_with_purity_and_captured(
                             Some((hint_sh, kind))
                         });
                         if let Some((shape_id, kind)) = mono_hit {
+                            // If `obj_reg` was shadowed by a wider `StartPolyGroup` (or stale
+                            // conflicting `StartGroup`) that couldn't resolve this property,
+                            // narrow `obj_reg` cleanly into the new monomorphic slot so subsequent
+                            // reads (`node.right`, `node.op`) hit the mono slot + `UseCachedProp`!
+                            if let Some(old_s) = existing_slot {
+                                if let Some(st) = active[old_s].as_mut() {
+                                    if st.remove_reg(obj_reg) {
+                                        active[old_s] = None;
+                                    }
+                                }
+                            }
                             let chosen = pick_slot(&mut active);
                             let req_plain = is_special_prop(atom);
                             let group_id = groups.len();
@@ -2472,8 +2538,13 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     }
                 }
 
-                // Always invalidate `dst` AFTER processing the read of `obj_reg`!
-                let _ = on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
+                // Always invalidate `dst` AFTER processing the read of `obj_reg`, EXCEPT when
+                // `UseCachedProp` is a no-op self-move (`dst == prev_reg`) so the cached `(atom, dst)`
+                // stays live for subsequent repeated reads (`node.op === 1`, `node.op === 2`)!
+                if alias_from_reg != Some(dst) {
+                    let _ = on_write_reg(dst, &mut active, &mut this_regs, &mut uv_regs, &groups);
+                    clear_skipped_reg(dst, &mut skipped_prop_cache);
+                }
                 if let Some(src_r) = alias_from_reg {
                     if dst != src_r && !is_captured(dst) {
                         for s in 0..MAX_CSE_SLOTS {
@@ -2498,6 +2569,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
             }
             Op::SetProp => {
                 let ic_idx = ins.b as usize;
+                skipped_prop_cache = [None; 4];
                 // Any `SetProp` can overwrite a cached property value even without shape change!
                 for st in active.iter_mut().flatten() {
                     st.clear_cached_props();
@@ -2622,6 +2694,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 {
                     ops[pc] = CseSlotOp::InvalidateSlot(killed);
                 }
+                clear_skipped_reg(ins.dst, &mut skipped_prop_cache);
             }
             _ if is_pure_native_call => {
                 // Verified pure built-in native call (`Map.get`, `Set.has`, `RegExp.test`,
@@ -2652,11 +2725,13 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 if let Some(k) = killed {
                     ops[pc] = CseSlotOp::InvalidateSlot(k);
                 }
+                clear_skipped_reg(ins.dst, &mut skipped_prop_cache);
             }
             _ if is_unconditional_cse_barrier(chunk, ins) => {
                 active = [None; MAX_CSE_SLOTS];
                 this_regs = [None; 4];
                 uv_regs = [None; 4];
+                skipped_prop_cache = [None; 4];
                 ops[pc] = CseSlotOp::InvalidateAll;
             }
             _ => {
@@ -2664,6 +2739,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 let mut killed = None;
                 if let Some(r) = w0 {
                     killed = on_write_reg(r, &mut active, &mut this_regs, &mut uv_regs, &groups);
+                    clear_skipped_reg(r, &mut skipped_prop_cache);
                 }
                 if let Some(r) = w1 {
                     if let Some(k2) =
@@ -2671,6 +2747,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     {
                         killed = Some(k2);
                     }
+                    clear_skipped_reg(r, &mut skipped_prop_cache);
                 }
                 if let Some(k) = killed {
                     ops[pc] = CseSlotOp::InvalidateSlot(k);

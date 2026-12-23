@@ -31,8 +31,59 @@
 
     #[derive(Clone, Copy, Debug)]
     struct SplitRecvState {
+        recv_reg: u16,
+        /// Bitmask of virtual registers `< 64` proven to hold the exact same value as `recv_reg`
+        /// (populated from `Op::Move`, e.g. `Move r13, r10; GetProp r12, r13, 'score'; CallThis`).
+        recv_aliases_mask: u64,
+        known_shape: u32,
+        /// Cached `ov_data_ptr` at `[Rsp + split_recv_ptr_off + 8]` valid for `ov_idx <= max_ov_idx`.
+        cached_ov_max_idx: Option<u32>,
+        /// `true` iff the split header already validated `vm.proto_epoch == snapshot_proto_epoch`.
+        proto_epoch_checked: bool,
         /// `true` once any instruction in this arm could invoke arbitrary JS (e.g. cold slow path).
         maybe_invalidated: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SelfBindKind {
+        Global {
+            atom: u32,
+        },
+        UpvalueProp {
+            uv_idx: u16,
+            atom: u32,
+            ns_hint: Option<(u32, KnownSlotKind)>,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct HoistedSelfCallSite {
+        load_pc: usize,
+        prop_pc: Option<usize>,
+        call_pc: usize,
+        fn_reg: u16,
+        uv_reg: u16,
+        prop_ic_idx: u16,
+    }
+
+    #[derive(Clone, Debug)]
+    struct HoistedSelfBinding {
+        bind: SelfBindKind,
+        sites: Vec<HoistedSelfCallSite>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SelfLeafRet {
+        OwnInline(i32),
+        Param0,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SelfPropLeaf {
+        leaf_shape: u32,
+        tag_byte_off: i32,
+        tag_val: i32,
+        ret: SelfLeafRet,
     }
 
     #[derive(Clone, Debug)]
@@ -205,6 +256,7 @@
 
     #[derive(Clone, Copy, Debug)]
     struct FusedAddBitOr {
+        op: Op,
         dst: u16,
         a: u16,
         b: u16,
@@ -377,6 +429,21 @@
                 Self::Max => MATH_TAG_MAX,
             }
         }
+
+        #[inline(always)]
+        fn orig_oid(self, vm: &Vm) -> u32 {
+            match self {
+                Self::Floor => vm.orig_math_floor_oid,
+                Self::Ceil => vm.orig_math_ceil_oid,
+                Self::Trunc => vm.orig_math_trunc_oid,
+                Self::Round => vm.orig_math_round_oid,
+                Self::Abs => vm.orig_math_abs_oid,
+                Self::Sqrt => vm.orig_math_sqrt_oid,
+                Self::Imul => vm.orig_math_imul_oid,
+                Self::Min => vm.orig_math_min_oid,
+                Self::Max => vm.orig_math_max_oid,
+            }
+        }
     }
 
     struct LoopPlan {
@@ -455,6 +522,16 @@
         ta_hoist_hdr_mask: Vec<u8>,
         /// Optional raw x86-64 register-to-register self-recursion integer kernel (`fib`, `ack`, `tak`, ...).
         self_int_kernel: Option<SelfIntKernelPlan>,
+        /// Shared ultra-lean register-direct `self_entry_lbl` for recursive chunks (pushes ONLY `R13` + `pinned`!).
+        has_reg_self_stub: bool,
+        /// Non-empty iff this `has_reg_self_stub` chunk is shape-pure on its fast path (enabling CSE across
+        /// self-recursive calls with 1-bit `TMP_SLOT4_OFF` dirty propagation on cold slow paths!).
+        pure_self_call_pcs: Vec<bool>,
+        /// Hoisted outer self-binding check eliminating per-call `GetGlobal` / `GetUpvalue+GetProp`
+        /// on binding-pure self-recursive functions (`evalTree`, `transformTree`, `buildExprTree`).
+        hoisted_self_binding: Option<HoistedSelfBinding>,
+        /// Zero-frame leaf base-case peel at `self_entry_lbl` (`if (node.tag === 0) return node.val`).
+        self_prop_leaf: Option<SelfPropLeaf>,
         /// 1..3-way polymorphic depth-2 micro-inlining plan (`micro_inline`).
         inline_plan: CallerInlinePlan,
         /// Basic-block + single-pred forward `else` object-pointer CSE plan (`bb_cse`).
@@ -685,6 +762,78 @@
         None
     }
 
+    /// Static self-call detector shared by `analyze_chunk` and `emit_call` (covers global, closure
+    /// upvalue, named-fn-expr, recursive method `this.m()`, AND ESM module-object `uv.fn()`!).
+    fn detect_possible_self_call_static(
+        vm: &Vm,
+        chunk_idx: usize,
+        chunk: &Chunk,
+        is_jump_target: &[bool],
+        pc: usize,
+        is_method: bool,
+        fn_reg: u16,
+    ) -> bool {
+        if vm.call_feedback.get(chunk_idx).is_some_and(|sites| {
+            sites.iter().any(|s| {
+                s.pc == pc as u32
+                    && s.state != 0
+                    && s.entries[..(s.len as usize).min(s.entries.len())]
+                        .iter()
+                        .any(|e| e.callee_chunk == chunk_idx as u32)
+            })
+        }) {
+            return true;
+        }
+        let start = pc.saturating_sub(24);
+        for k in (start..pc).rev() {
+            let ins = chunk.code[k];
+            let (w0, w1) = bb_cse::instr_written_regs(ins);
+            if w0 == Some(fn_reg) || w1 == Some(fn_reg) {
+                return match ins.op {
+                    Op::GetGlobal => chunk.name == Some(Atom(ins.get_u32())),
+                    Op::GetUpvalue => !chunk.upvalues.is_empty(),
+                    Op::LoadSuperCtor => ins.flags == 2,
+                    Op::GetProp => {
+                        let atom_matches = chunk.name.is_some()
+                            && chunk.name
+                                == chunk.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                        if !atom_matches {
+                            false
+                        } else if is_method {
+                            true
+                        } else if !chunk.upvalues.is_empty() {
+                            // ESM/bundler pattern: `GetUpvalue obj, u; GetProp fn, obj, self.name; Call fn(...)`
+                            let obj_reg = ins.a;
+                            let s2 = k.saturating_sub(8);
+                            let mut from_uv = false;
+                            for j in (s2..k).rev() {
+                                let ji = chunk.code[j];
+                                let (jw0, jw1) = bb_cse::instr_written_regs(ji);
+                                if jw0 == Some(obj_reg) || jw1 == Some(obj_reg) {
+                                    from_uv = ji.op == Op::GetUpvalue;
+                                    break;
+                                }
+                                if is_jump_target.get(j).copied().unwrap_or(false)
+                                    || jump_target(ji).is_some()
+                                {
+                                    break;
+                                }
+                            }
+                            from_uv
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+            }
+            if is_jump_target.get(k).copied().unwrap_or(false) || jump_target(ins).is_some() {
+                break;
+            }
+        }
+        false
+    }
+
     /// Returns `true` iff `br` (and all its depth-2 nested inlines) cannot mutate object shapes,
     /// allocate heap objects, or invoke arbitrary JS on its hot path — allowing caller CSE slots
     /// to stay live straight across the inlined call (while clearing them on any cold slow path!).
@@ -695,7 +844,7 @@
         let Some(ch) = vm.program.chunks.get(br.callee_chunk_idx) else {
             return false;
         };
-        let is_jt = bb_cse::compute_jump_targets(ch);
+        let mut is_jt_opt: Option<Vec<bool>> = None;
         for (pc, &ins) in ch.code.iter().enumerate() {
             match ins.op {
                 Op::Move
@@ -770,18 +919,21 @@
                         {
                             return false;
                         }
-                    } else if detect_inline_math_in_chunk(
-                        vm,
-                        ch,
-                        &is_jt,
-                        pc,
-                        ins.op == Op::CallThis,
-                        ins.a,
-                        ins.flags,
-                    )
-                    .is_none()
-                    {
-                        return false;
+                    } else {
+                        let is_jt = is_jt_opt.get_or_insert_with(|| bb_cse::compute_jump_targets(ch));
+                        if detect_inline_math_in_chunk(
+                            vm,
+                            ch,
+                            is_jt,
+                            pc,
+                            ins.op == Op::CallThis,
+                            ins.a,
+                            ins.flags,
+                        )
+                        .is_none()
+                        {
+                            return false;
+                        }
                     }
                 }
                 _ => return false,
@@ -790,7 +942,12 @@
         true
     }
 
-    fn analyze_chunk(vm: &Vm, chunk_idx: usize, chunk: &Chunk) -> Result<LoopPlan, &'static str> {
+    fn analyze_chunk(
+        vm: &Vm,
+        chunk_idx: usize,
+        chunk: &Chunk,
+        callee_hints_cache: &mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
+    ) -> Result<LoopPlan, &'static str> {
         if chunk.is_async {
             return Err("async_function");
         }
@@ -1107,7 +1264,7 @@
             }
         }
 
-        // ---- Peephole Fusion: `Add tmp, a, b` + `LoadInt z, 0` + `BitOr out, tmp, z` ----
+        // ---- Peephole Fusion: `(Add|Sub|BitXor) tmp, a, b` + `LoadInt z, 0` + `BitOr out, tmp, z` ----
         let mut fused_add_bitor: Vec<Option<FusedAddBitOr>> = Vec::new();
         let mut skip_pc = vec![false; code_len];
         if has_bit_or && code_len >= 3 {
@@ -1116,7 +1273,7 @@
                 let i0 = chunk.code[pc];
                 let i1 = chunk.code[pc + 1];
                 let i2 = chunk.code[pc + 2];
-                if i0.op == Op::Add
+                if matches!(i0.op, Op::Add | Op::Sub | Op::BitXor)
                     && !is_jump_target[pc + 1]
                     && !is_jump_target[pc + 2]
                     && i1.op == Op::LoadInt
@@ -1137,6 +1294,7 @@
                             fused_add_bitor.resize(code_len, None);
                         }
                         fused_add_bitor[pc] = Some(FusedAddBitOr {
+                            op: i0.op,
                             dst: i2.dst,
                             a: i0.a,
                             b: i0.b,
@@ -2235,6 +2393,43 @@
 
         // ---- Pick top 3 hottest registers to pin into `Rbp`, `R14`, `R15` ----
         // Exclude fast stack-iterator registers, captured locals, & catch error registers!
+        // In non-loop functions with calls (e.g. recursive tree walkers), prefer pinning params
+        // & call results that stay live across calls over short-lived call-argument temps!
+        if !has_loops && (has_call || has_call_this) {
+            let mut is_call_arg = vec![false; n_regs];
+            let mut is_call_dst = vec![false; n_regs];
+            for &ins in &chunk.code {
+                if matches!(ins.op, Op::Call | Op::CallThis) {
+                    if (ins.dst as usize) < n_regs {
+                        is_call_dst[ins.dst as usize] = true;
+                    }
+                    let first = if ins.op == Op::CallThis {
+                        ins.b as usize
+                    } else {
+                        ins.b as usize
+                    };
+                    let cnt = (ins.flags as usize) + usize::from(ins.op == Op::CallThis);
+                    for k in 0..cnt {
+                        if first + k < n_regs {
+                            is_call_arg[first + k] = true;
+                        }
+                    }
+                    if (ins.a as usize) < n_regs {
+                        is_call_arg[ins.a as usize] = true;
+                    }
+                }
+            }
+            for r in 0..frame_regs.min(n_regs) {
+                if weights[r] == 0 {
+                    continue;
+                }
+                if is_call_arg[r] && r >= param_cnt && !is_call_dst[r] {
+                    weights[r] /= 2;
+                } else if r < param_cnt || is_call_dst[r] {
+                    weights[r] = weights[r].saturating_add(64);
+                }
+            }
+        }
         let mut ranked: Vec<(u32, u16)> = weights
             .iter()
             .enumerate()
@@ -2598,14 +2793,374 @@
             }
         }
 
+        // ---- 1..3-Way Polymorphic Depth-2 Micro-Inlining Planner (`micro_inline` v1.0!) ----
+        // Per-register `captured_locals` gating unlocks inlining even in functions that contain
+        // cold nested closures (filtering out any fused `GetProp` whose `fn_reg` is captured!).
+        let inline_plan = if (has_call || has_call_this)
+            && !chunk.is_class_ctor
+            && !chunk.is_derived_ctor
+            && frame_regs < MAX_LOOP_REGS
+            && code_len <= micro_inline::MAX_CALLER_OPS_R2
+        {
+            let cfg = InlinePlanConfig {
+                max_caller_ops: micro_inline::MAX_CALLER_OPS_R2,
+                max_expanded_ops: if has_loops {
+                    micro_inline::MAX_CALLER_INLINE_EXPANDED_OPS_R2
+                } else {
+                    micro_inline::MAX_CALLER_INLINE_EXPANDED_OPS
+                },
+                allow_closed_upvalues: ENABLE_CLOSED_UV_INLINE,
+                caller_closure_oid: None,
+                max_depth2_callee_ops: if has_loops {
+                    micro_inline::MAX_INLINE_CALLEE_OPS_V10
+                } else {
+                    24
+                },
+            };
+            let mut plan_i =
+                micro_inline::plan_caller_inlines_with_config(vm, chunk_idx, frame_regs, cfg);
+            if has_captured_locals && !plan_i.is_empty() {
+                // Soundness: never skip a fused `GetProp` if its `fn_reg` is captured by a closure!
+                let mut dropped_any = false;
+                plan_i.sites.retain(|s| {
+                    let drop = s.fused_get_prop_pc.is_some()
+                        && (s.fn_reg as usize) < n_regs
+                        && captured_locals[s.fn_reg as usize];
+                    if drop {
+                        dropped_any = true;
+                    }
+                    !drop
+                });
+                if dropped_any {
+                    plan_i.fused_get_prop_pcs.clear();
+                    for s in &plan_i.sites {
+                        if let Some(gpc) = s.fused_get_prop_pc {
+                            plan_i.fused_get_prop_pcs.push(gpc);
+                        }
+                    }
+                    plan_i.fused_get_prop_pcs.sort_unstable();
+                    plan_i.fused_get_prop_pcs.dedup();
+                }
+            }
+            plan_i
+        } else {
+            CallerInlinePlan::default()
+        };
+
+        // Propagate float-returning inlined calls (incl. depth-2 nested inlines) & loop-carried
+        // float accumulators (e.g. `weighted += ev.score(1.05)`) into caller `float_known_pc` so
+        // downstream `Add`/`Sub`/`Mul`/`Neg` run straight-line SSE2 (`fmask = 3`)!
+        let mut inlined_ret_f64: Vec<bool> = Vec::new();
+        if !inline_plan.is_empty() {
+            fn branch_returns_float(
+                vm: &Vm,
+                cache: &mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
+                br: &InlineBranch,
+                arg_mask: u8,
+            ) -> bool {
+                let cch = &vm.program.chunks[br.callee_chunk_idx];
+                let chints = get_callee_local_hints(cache, br.callee_chunk_idx, cch, arg_mask);
+                if chints.returns_float {
+                    return true;
+                }
+                if br.nested_inlines.is_empty() {
+                    return false;
+                }
+                // Check if any `Return` returns a value directly derived from a float-returning nested call.
+                let mut nret = vec![false; cch.code.len()];
+                let mut any_n = false;
+                for (_, ns) in &br.nested_inlines {
+                    if ns.call_pc < cch.code.len()
+                        && !ns.branches.is_empty()
+                        && ns.branches.iter().all(|nb| {
+                            let nch = &vm.program.chunks[nb.callee_chunk_idx];
+                            get_callee_local_hints(
+                                cache,
+                                nb.callee_chunk_idx,
+                                nch,
+                                chints.call_arg_f64_mask[ns.call_pc],
+                            )
+                            .returns_float
+                        })
+                    {
+                        nret[ns.call_pc] = true;
+                        any_n = true;
+                    }
+                }
+                if !any_n {
+                    return false;
+                }
+                let cn = (cch.max_regs as usize).max(cch.param_count as usize).max(1);
+                let mut rf = vec![false; cn];
+                for k in 0..(cch.param_count as usize).min(8) {
+                    if (arg_mask & (1u8 << k)) != 0 && k < cn {
+                        rf[k] = true;
+                    }
+                }
+                for (cpc, &ins) in cch.code.iter().enumerate() {
+                    if chints.is_jump_target[cpc] {
+                        rf.fill(false);
+                    }
+                    if nret[cpc] {
+                        if (ins.dst as usize) < cn {
+                            rf[ins.dst as usize] = true;
+                        }
+                        continue;
+                    }
+                    match ins.op {
+                        Op::LoadConst => {
+                            if (ins.dst as usize) < cn {
+                                rf[ins.dst as usize] = matches!(
+                                    cch.consts.get(ins.get_u32() as usize),
+                                    Some(Constant::Float(_))
+                                );
+                            }
+                        }
+                        Op::Move => {
+                            let v = (ins.a as usize) < cn && rf[ins.a as usize];
+                            if (ins.dst as usize) < cn {
+                                rf[ins.dst as usize] = v;
+                            }
+                        }
+                        Op::Add | Op::Sub | Op::Mul => {
+                            let fa = (ins.a as usize) < cn && rf[ins.a as usize];
+                            let fb = (ins.b as usize) < cn && rf[ins.b as usize];
+                            if (ins.dst as usize) < cn {
+                                rf[ins.dst as usize] = fa || fb;
+                            }
+                        }
+                        Op::Div => {
+                            if (ins.dst as usize) < cn {
+                                rf[ins.dst as usize] = true;
+                            }
+                        }
+                        Op::Neg => {
+                            let fa = (ins.a as usize) < cn && rf[ins.a as usize];
+                            if (ins.dst as usize) < cn {
+                                rf[ins.dst as usize] = fa;
+                            }
+                        }
+                        Op::Return => {
+                            if (ins.a as usize) < cn && rf[ins.a as usize] {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            let (w0, w1) = bb_cse::instr_written_regs(ins);
+                            for w in [w0, w1].into_iter().flatten() {
+                                if (w as usize) < cn {
+                                    rf[w as usize] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+
+            inlined_ret_f64.resize(code_len, false);
+            for site in &inline_plan.sites {
+                if site.call_pc >= code_len {
+                    continue;
+                }
+                let arg_mask = call_arg_f64_mask.get(site.call_pc).copied().unwrap_or(0);
+                let all_f64_ret = !site.branches.is_empty()
+                    && site
+                        .branches
+                        .iter()
+                        .all(|br| branch_returns_float(vm, callee_hints_cache, br, arg_mask));
+                if all_f64_ret {
+                    inlined_ret_f64[site.call_pc] = true;
+                }
+            }
+            if inlined_ret_f64.iter().any(|&b| b) {
+                if float_known_pc.is_empty() {
+                    float_known_pc.resize(code_len, 0u8);
+                }
+                let mut reg_f64 = vec![false; n_regs];
+                for (pc, &ins) in chunk.code.iter().enumerate() {
+                    if is_jump_target[pc] {
+                        reg_f64.fill(false);
+                    }
+                    if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
+                        continue;
+                    }
+                    if inlined_ret_f64[pc] {
+                        if (ins.dst as usize) < n_regs {
+                            reg_f64[ins.dst as usize] = true;
+                        }
+                        continue;
+                    }
+                    match ins.op {
+                        Op::LoadConst => {
+                            let is_flt = matches!(
+                                chunk.consts.get(ins.get_u32() as usize),
+                                Some(Constant::Float(_))
+                            );
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = is_flt;
+                            }
+                        }
+                        Op::Move => {
+                            let v = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = v;
+                            }
+                        }
+                        Op::Add | Op::Sub | Op::Mul => {
+                            let fa = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
+                            let fb = (ins.b as usize) < n_regs && reg_f64[ins.b as usize];
+                            let mask = (fa as u8) | ((fb as u8) << 1);
+                            if mask != 0 {
+                                float_known_pc[pc] |= mask;
+                            }
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = mask != 0;
+                            }
+                        }
+                        Op::Div => {
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = true;
+                            }
+                        }
+                        Op::Neg => {
+                            let fa = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
+                            if fa {
+                                float_known_pc[pc] = 1;
+                            }
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = fa;
+                            }
+                        }
+                        _ => {
+                            let (w0, w1) = bb_cse::instr_written_regs(ins);
+                            for w in [w0, w1].into_iter().flatten() {
+                                if (w as usize) < n_regs {
+                                    reg_f64[w as usize] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Loop-carried float accumulator propagation (e.g. `let weighted = 0; for (...) weighted += ev.score(1.05)`):
+        // preserves `reg_f64[acc] = true` across loop headers so `emit_f64_binop_hot` emits straight-line
+        // `fmask = 3` (2-insn tag check + `addsd`, with cold fallback cleanly handling iteration 0's `0`!).
+        if has_loops && !float_known_pc.is_empty() {
+            let mut float_written = vec![false; n_regs];
+            let mut non_num_written = vec![false; n_regs];
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
+                    continue;
+                }
+                let (w0, w1) = bb_cse::instr_written_regs(ins);
+                for w in [w0, w1].into_iter().flatten() {
+                    let wi = w as usize;
+                    if wi >= n_regs {
+                        continue;
+                    }
+                    let is_flt_w = (matches!(ins.op, Op::Add | Op::Sub | Op::Mul)
+                        && float_known_pc[pc] != 0)
+                        || ins.op == Op::Div
+                        || inlined_ret_f64.get(pc).copied().unwrap_or(false);
+                    if is_flt_w {
+                        float_written[wi] = true;
+                    } else if !matches!(ins.op, Op::LoadInt | Op::Move | Op::Add | Op::Sub | Op::Mul)
+                        && !(ins.op == Op::LoadConst
+                            && matches!(
+                                chunk.consts.get(ins.get_u32() as usize),
+                                Some(Constant::Float(_))
+                            ))
+                    {
+                        non_num_written[wi] = true;
+                    }
+                }
+            }
+            let mut float_accum = vec![false; n_regs];
+            let mut any_accum = false;
+            for r in 0..n_regs {
+                if float_written[r]
+                    && !non_num_written[r]
+                    && !captured_locals[r]
+                    && pin_map[r].is_none_or(|(_, rp)| rp != PinRepr::UnboxedI32)
+                {
+                    float_accum[r] = true;
+                    any_accum = true;
+                }
+            }
+            if any_accum {
+                let mut reg_f64 = float_accum.clone();
+                for (pc, &ins) in chunk.code.iter().enumerate() {
+                    if is_jump_target[pc] {
+                        reg_f64.copy_from_slice(&float_accum);
+                    }
+                    if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
+                        continue;
+                    }
+                    if inlined_ret_f64.get(pc).copied().unwrap_or(false) {
+                        if (ins.dst as usize) < n_regs {
+                            reg_f64[ins.dst as usize] = true;
+                        }
+                        continue;
+                    }
+                    match ins.op {
+                        Op::Add | Op::Sub | Op::Mul => {
+                            let fa = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
+                            let fb = (ins.b as usize) < n_regs && reg_f64[ins.b as usize];
+                            let mask = (fa as u8) | ((fb as u8) << 1);
+                            if mask != 0 {
+                                float_known_pc[pc] |= mask;
+                            }
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = mask != 0;
+                            }
+                        }
+                        Op::Move => {
+                            let v = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = v;
+                            }
+                        }
+                        Op::LoadConst => {
+                            let is_flt = matches!(
+                                chunk.consts.get(ins.get_u32() as usize),
+                                Some(Constant::Float(_))
+                            );
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = is_flt;
+                            }
+                        }
+                        Op::Div => {
+                            if (ins.dst as usize) < n_regs {
+                                reg_f64[ins.dst as usize] = true;
+                            }
+                        }
+                        _ => {
+                            let (w0, w1) = bb_cse::instr_written_regs(ins);
+                            for w in [w0, w1].into_iter().flatten() {
+                                if (w as usize) < n_regs && !float_accum[w as usize] {
+                                    reg_f64[w as usize] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- Unified Loop-Invariant `Array` + `TypedArray` Data-Pointer Hoisting ----
+        // Runs AFTER `inline_plan` so loops containing ONLY pure inlined calls (e.g.
+        // `events[i]` + `ev.score(1.05)` in `06_shapes_polymorphic`) also hoist `events`!
+        // Soundness: every cold slow path (incl. inline guard miss & inlined slow paths) calls
+        // `emit_clear_cse_and_inline_on_slow`, which unconditionally zeroes ALL `ta_hoist_slots`!
         let mut ta_hoist_slots: Vec<TaHoistSlot> = Vec::new();
         let mut ta_hoist_pc: Vec<Option<u8>> = Vec::new();
         let mut ta_hoist_hdr_mask: Vec<u8> = Vec::new();
         if has_loops && (has_get_elem || has_set_elem) {
             ta_hoist_pc.resize(code_len, None);
             ta_hoist_hdr_mask.resize(code_len, 0u8);
-            // Sort spans shortest-first so innermost loops win hoist slots first!
             let mut sorted_spans = loop_spans.clone();
             sorted_spans.sort_unstable_by_key(|&(h, b)| b.saturating_sub(h));
             for (hdr, back) in sorted_spans {
@@ -2617,7 +3172,6 @@
                 {
                     continue;
                 }
-                // 1. Verify NO external jump targets any PC in `hdr..=back` (single-entry loop!)
                 let mut single_entry = true;
                 for (jpc, &jins) in chunk.code.iter().enumerate() {
                     if let Some(tgt) = jump_target(jins) {
@@ -2630,8 +3184,6 @@
                 if !single_entry {
                     continue;
                 }
-                // 2. Verify the loop body is 100% call-free, allocation-free, & mutation-free
-                //    (except `SetElem`, which cannot detach/resize or reallocate in-bounds!)
                 let mut call_free = true;
                 let mut has_elem_op = false;
                 let mut written_in_loop = vec![false; n_regs];
@@ -2646,7 +3198,9 @@
                         | Op::LoadNull
                         | Op::LoadBool
                         | Op::LoadInt
+                        | Op::LoadThis
                         | Op::GetGlobal
+                        | Op::GetUpvalue
                         | Op::GetProp
                         | Op::GetLength
                         | Op::Add
@@ -2666,6 +3220,7 @@
                         | Op::Neg
                         | Op::Not
                         | Op::BitNot
+                        | Op::Typeof
                         | Op::Eq
                         | Op::Neq
                         | Op::StrictEq
@@ -2687,57 +3242,25 @@
                         | Op::StrictNeqJumpFalse => true,
                         Op::LoadConst => matches!(
                             chunk.consts.get(lins.get_u32() as usize),
-                            Some(Constant::Float(_))
+                            Some(Constant::Float(_) | Constant::Str(_))
                         ),
                         Op::GetElem | Op::SetElem => {
                             has_elem_op = true;
                             true
                         }
+                        Op::Call | Op::CallThis => inline_plan.site_at_pc(lpc).is_some_and(|site| {
+                            site.branches
+                                .iter()
+                                .all(|b| is_inline_branch_pure_for_cse(vm, b))
+                        }),
                         _ => false,
                     };
                     if !ok {
                         call_free = false;
                         break;
                     }
-                    let wreg = match lins.op {
-                        Op::GetGlobal
-                        | Op::Move
-                        | Op::LoadUndefined
-                        | Op::LoadNull
-                        | Op::LoadBool
-                        | Op::LoadInt
-                        | Op::LoadConst
-                        | Op::GetProp
-                        | Op::GetElem
-                        | Op::GetLength
-                        | Op::Add
-                        | Op::Sub
-                        | Op::Mul
-                        | Op::Div
-                        | Op::Mod
-                        | Op::AddIntImm
-                        | Op::Inc
-                        | Op::Dec
-                        | Op::BitAnd
-                        | Op::BitOr
-                        | Op::BitXor
-                        | Op::Shl
-                        | Op::Shr
-                        | Op::Ushr
-                        | Op::Neg
-                        | Op::Not
-                        | Op::BitNot
-                        | Op::Eq
-                        | Op::Neq
-                        | Op::StrictEq
-                        | Op::StrictNeq
-                        | Op::Lt
-                        | Op::Lte
-                        | Op::Gt
-                        | Op::Gte => Some(lins.dst),
-                        _ => None,
-                    };
-                    if let Some(d) = wreg {
+                    let (w0, w1) = bb_cse::instr_written_regs(lins);
+                    for d in [w0, w1].into_iter().flatten() {
                         let di = d as usize;
                         if di < n_regs {
                             written_in_loop[di] = true;
@@ -2748,9 +3271,6 @@
                     continue;
                 }
 
-                // 3. Intra-block reaching-def pass inside `hdr..=back`:
-                //    hoists loop-invariant registers, `Move` copies (`Move r12, r5; SetElem r12, ...`),
-                //    AND `GetGlobal` loads even when the temp register is later reused (`CRC_TABLE`!)
                 #[derive(Clone, Copy, PartialEq, Eq)]
                 enum HoistKey {
                     Reg(u16),
@@ -2844,176 +3364,11 @@
                                 cur_def[lins.dst as usize] = None;
                             }
                         }
-                        Op::LoadUndefined
-                        | Op::LoadNull
-                        | Op::LoadBool
-                        | Op::LoadInt
-                        | Op::LoadConst
-                        | Op::GetProp
-                        | Op::Add
-                        | Op::Sub
-                        | Op::Mul
-                        | Op::Div
-                        | Op::Mod
-                        | Op::AddIntImm
-                        | Op::Inc
-                        | Op::Dec
-                        | Op::BitAnd
-                        | Op::BitOr
-                        | Op::BitXor
-                        | Op::Shl
-                        | Op::Shr
-                        | Op::Ushr
-                        | Op::Neg
-                        | Op::Not
-                        | Op::BitNot
-                        | Op::Eq
-                        | Op::Neq
-                        | Op::StrictEq
-                        | Op::StrictNeq
-                        | Op::Lt
-                        | Op::Lte
-                        | Op::Gt
-                        | Op::Gte => {
-                            let d = lins.dst as usize;
-                            if d < n_regs {
-                                cur_def[d] = None;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        // ---- 1..3-Way Polymorphic Depth-2 Micro-Inlining Planner (`micro_inline` v1.0!) ----
-        // Per-register `captured_locals` gating unlocks inlining even in functions that contain
-        // cold nested closures (filtering out any fused `GetProp` whose `fn_reg` is captured!).
-        let inline_plan = if (has_call || has_call_this)
-            && !chunk.is_class_ctor
-            && !chunk.is_derived_ctor
-            && frame_regs < MAX_LOOP_REGS
-            && code_len <= micro_inline::MAX_CALLER_OPS_R2
-        {
-            let cfg = InlinePlanConfig {
-                max_caller_ops: micro_inline::MAX_CALLER_OPS_R2,
-                max_expanded_ops: micro_inline::MAX_CALLER_INLINE_EXPANDED_OPS_R2,
-                allow_closed_upvalues: ENABLE_CLOSED_UV_INLINE,
-                caller_closure_oid: None,
-            };
-            let mut plan_i =
-                micro_inline::plan_caller_inlines_with_config(vm, chunk_idx, frame_regs, cfg);
-            if has_captured_locals && !plan_i.is_empty() {
-                // Soundness: never skip a fused `GetProp` if its `fn_reg` is captured by a closure!
-                let mut dropped_any = false;
-                plan_i.sites.retain(|s| {
-                    let drop = s.fused_get_prop_pc.is_some()
-                        && (s.fn_reg as usize) < n_regs
-                        && captured_locals[s.fn_reg as usize];
-                    if drop {
-                        dropped_any = true;
-                    }
-                    !drop
-                });
-                if dropped_any {
-                    plan_i.fused_get_prop_pcs.clear();
-                    for s in &plan_i.sites {
-                        if let Some(gpc) = s.fused_get_prop_pc {
-                            plan_i.fused_get_prop_pcs.push(gpc);
-                        }
-                    }
-                    plan_i.fused_get_prop_pcs.sort_unstable();
-                    plan_i.fused_get_prop_pcs.dedup();
-                }
-            }
-            plan_i
-        } else {
-            CallerInlinePlan::default()
-        };
-
-        // Propagate float-returning inlined calls (e.g. `weighted += ev.score(1.05)`) into caller
-        // `float_known_pc` so downstream `Add`/`Sub`/`Mul`/`Neg` stay 100% hot in SSE2!
-        if !inline_plan.is_empty() {
-            let mut inlined_ret_f64 = vec![false; code_len];
-            for site in &inline_plan.sites {
-                if site.call_pc >= code_len {
-                    continue;
-                }
-                let arg_mask = call_arg_f64_mask.get(site.call_pc).copied().unwrap_or(0);
-                let all_f64_ret = !site.branches.is_empty()
-                    && site.branches.iter().all(|br| {
-                        let cch = &vm.program.chunks[br.callee_chunk_idx];
-                        let chints = analyze_callee_local_hints(cch, arg_mask);
-                        chints.returns_float
-                    });
-                if all_f64_ret {
-                    inlined_ret_f64[site.call_pc] = true;
-                }
-            }
-            if inlined_ret_f64.iter().any(|&b| b) {
-                if float_known_pc.is_empty() {
-                    float_known_pc.resize(code_len, 0u8);
-                }
-                let mut reg_f64 = vec![false; n_regs];
-                for (pc, &ins) in chunk.code.iter().enumerate() {
-                    if is_jump_target[pc] {
-                        reg_f64.fill(false);
-                    }
-                    if skip_pc[pc] || fused_add_bitor.get(pc).copied().flatten().is_some() {
-                        continue;
-                    }
-                    if inlined_ret_f64[pc] {
-                        if (ins.dst as usize) < n_regs {
-                            reg_f64[ins.dst as usize] = true;
-                        }
-                        continue;
-                    }
-                    match ins.op {
-                        Op::LoadConst => {
-                            let is_flt = matches!(
-                                chunk.consts.get(ins.get_u32() as usize),
-                                Some(Constant::Float(_))
-                            );
-                            if (ins.dst as usize) < n_regs {
-                                reg_f64[ins.dst as usize] = is_flt;
-                            }
-                        }
-                        Op::Move => {
-                            let v = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
-                            if (ins.dst as usize) < n_regs {
-                                reg_f64[ins.dst as usize] = v;
-                            }
-                        }
-                        Op::Add | Op::Sub | Op::Mul => {
-                            let fa = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
-                            let fb = (ins.b as usize) < n_regs && reg_f64[ins.b as usize];
-                            let mask = (fa as u8) | ((fb as u8) << 1);
-                            if mask != 0 {
-                                float_known_pc[pc] |= mask;
-                            }
-                            if (ins.dst as usize) < n_regs {
-                                reg_f64[ins.dst as usize] = mask != 0;
-                            }
-                        }
-                        Op::Div => {
-                            if (ins.dst as usize) < n_regs {
-                                reg_f64[ins.dst as usize] = true;
-                            }
-                        }
-                        Op::Neg => {
-                            let fa = (ins.a as usize) < n_regs && reg_f64[ins.a as usize];
-                            if fa {
-                                float_known_pc[pc] = 1;
-                            }
-                            if (ins.dst as usize) < n_regs {
-                                reg_f64[ins.dst as usize] = fa;
-                            }
-                        }
                         _ => {
-                            let (w0, w1) = bb_cse::instr_written_regs(ins);
-                            for w in [w0, w1].into_iter().flatten() {
-                                if (w as usize) < n_regs {
-                                    reg_f64[w as usize] = false;
+                            let (w0, w1) = bb_cse::instr_written_regs(lins);
+                            for d in [w0, w1].into_iter().flatten() {
+                                if (d as usize) < n_regs {
+                                    cur_def[d as usize] = None;
                                 }
                             }
                         }
@@ -3396,27 +3751,65 @@
         }
 
         // ---- Wave 3 Peepholes: Switch Jump Tables, Fused `/re/.test(s)`, & Fused `[...str].length` ----
-        let is_free_for_w3 = |p: usize,
-                              skip_pc: &[bool],
-                              fused_add_bitor: &[Option<FusedAddBitOr>],
-                              fused_math_floor: &[Option<FusedMathFloor>],
-                              sroa_pc_actions: &[SroaPcAction],
-                              virtual_matches: &[VirtualMatchPlan]|
-         -> bool {
-            !skip_pc[p]
-                && fused_add_bitor.get(p).copied().flatten().is_none()
-                && fused_math_floor.get(p).copied().flatten().is_none()
-                && !in_fast_loop(p)
-                && !in_shape_split(p)
-                && matches!(
-                    sroa_pc_actions.get(p).copied().unwrap_or(SroaPcAction::None),
-                    SroaPcAction::None
-                )
-                && inline_plan.site_at_pc(p).is_none()
-                && !inline_plan.is_fused_get_prop(p)
-                && virtual_matches.iter().all(|v| {
-                    v.exec_pc != p && !v.skip_pcs[p] && v.uses_at_pc[p].is_none()
-                })
+        // Precompute O(1) `blocked_w3` bitmap ONCE (eliminates O(N*K) closure scans on every PC!).
+        let need_w3 = (has_strict_eq && code_len >= 8)
+            || (has_regexp_const && has_call_this && code_len >= 3)
+            || (has_array_spread && code_len >= 3)
+            || (has_call_this && get_prop_count > 0 && code_len >= 2)
+            || (has_sync_iter_init && has_handlers && code_len >= 12);
+        let mut blocked_w3 = if need_w3 {
+            let mut b = vec![false; code_len];
+            for &(h, end) in &fast_loop_ranges {
+                for p in h..=end.min(code_len.saturating_sub(1)) {
+                    b[p] = true;
+                }
+            }
+            for r in &shape_split_regions {
+                for p in r.start_pc..r.end_pc.min(code_len) {
+                    b[p] = true;
+                }
+            }
+            for (p, act) in sroa_pc_actions.iter().enumerate() {
+                if !matches!(act, SroaPcAction::None) {
+                    b[p] = true;
+                }
+            }
+            for (p, x) in fused_add_bitor.iter().enumerate() {
+                if x.is_some() {
+                    b[p] = true;
+                }
+            }
+            for (p, x) in fused_math_floor.iter().enumerate() {
+                if x.is_some() {
+                    b[p] = true;
+                }
+            }
+            for s in &inline_plan.sites {
+                if s.call_pc < code_len {
+                    b[s.call_pc] = true;
+                }
+            }
+            for &gpc in &inline_plan.fused_get_prop_pcs {
+                if gpc < code_len {
+                    b[gpc] = true;
+                }
+            }
+            for v in &virtual_matches {
+                if v.exec_pc < code_len {
+                    b[v.exec_pc] = true;
+                }
+                for p in 0..code_len {
+                    if v.skip_pcs[p] || v.uses_at_pc[p].is_some() {
+                        b[p] = true;
+                    }
+                }
+            }
+            b
+        } else {
+            Vec::new()
+        };
+        let is_free_for_w3 = |p: usize, skip_pc: &[bool], blocked_w3: &[bool]| -> bool {
+            !skip_pc[p] && !blocked_w3[p]
         };
 
         // 1. Dense Integer `switch` Jump Tables (`>= 6` cases, `span <= 256`) &
@@ -3426,14 +3819,7 @@
         if has_strict_eq && code_len >= 8 {
             let mut pc = 0usize;
             while pc + 6 < code_len {
-                if !is_free_for_w3(
-                    pc,
-                    &skip_pc,
-                    &fused_add_bitor,
-                    &fused_math_floor,
-                    &sroa_pc_actions,
-                    &virtual_matches,
-                ) {
+                if !is_free_for_w3(pc, &skip_pc, &blocked_w3) {
                     pc += 1;
                     continue;
                 }
@@ -3458,14 +3844,7 @@
                     if cur > pc && is_jump_target[cur] {
                         break;
                     }
-                    if !is_free_for_w3(
-                        cur,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    ) {
+                    if !is_free_for_w3(cur, &skip_pc, &blocked_w3) {
                         break;
                     }
                     let ld = chunk.code[cur];
@@ -3488,16 +3867,7 @@
                     if key_int.is_none() && key_str.is_none() {
                         break;
                     }
-                    if is_jump_target[cur + 1]
-                        || !is_free_for_w3(
-                            cur + 1,
-                            &skip_pc,
-                            &fused_add_bitor,
-                            &fused_math_floor,
-                            &sroa_pc_actions,
-                            &virtual_matches,
-                        )
-                    {
+                    if is_jump_target[cur + 1] || !is_free_for_w3(cur + 1, &skip_pc, &blocked_w3) {
                         break;
                     }
                     let i1 = chunk.code[cur + 1];
@@ -3514,14 +3884,7 @@
                         } else if i1.op == Op::StrictEq
                             && cur + 2 < code_len
                             && !is_jump_target[cur + 2]
-                            && is_free_for_w3(
-                                cur + 2,
-                                &skip_pc,
-                                &fused_add_bitor,
-                                &fused_math_floor,
-                                &sroa_pc_actions,
-                                &virtual_matches,
-                            )
+                            && is_free_for_w3(cur + 2, &skip_pc, &blocked_w3)
                         {
                             let i2 = chunk.code[cur + 2];
                             let cmp_r = i1.dst;
@@ -3573,14 +3936,8 @@
                 let (default_pc, chain_end_pc) = if cur < code_len
                     && !is_jump_target[cur]
                     && chunk.code[cur].op == Op::Jump
-                    && is_free_for_w3(
-                        cur,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    ) {
+                    && is_free_for_w3(cur, &skip_pc, &blocked_w3)
+                {
                     (chunk.code[cur].get_u32() as usize, cur + 1)
                 } else {
                     (cur, cur)
@@ -3644,6 +4001,7 @@
                             default_pc,
                             targets,
                         });
+                        blocked_w3[pc] = true;
                         for sp in (pc + 1)..chain_end_pc {
                             skip_pc[sp] = true;
                         }
@@ -3675,6 +4033,7 @@
                             const_indices: uniq_cis,
                             targets: uniq_tgts,
                         });
+                        blocked_w3[pc] = true;
                         for sp in (pc + 1)..chain_end_pc {
                             skip_pc[sp] = true;
                         }
@@ -3691,16 +4050,7 @@
         if has_regexp_const && has_call_this && code_len >= 3 {
             let mut pc = 0usize;
             while pc + 2 < code_len {
-                if !is_free_for_w3(
-                    pc,
-                    &skip_pc,
-                    &fused_add_bitor,
-                    &fused_math_floor,
-                    &sroa_pc_actions,
-                    &virtual_matches,
-                ) || int_switches.get(pc).and_then(|o| o.as_ref()).is_some()
-                    || str_switches.iter().any(|s| s.start_pc == pc)
-                {
+                if !is_free_for_w3(pc, &skip_pc, &blocked_w3) {
                     pc += 1;
                     continue;
                 }
@@ -3714,14 +4064,7 @@
                     let i1 = chunk.code[pc + 1];
                     if non_stateful_re
                         && !is_jump_target[pc + 1]
-                        && is_free_for_w3(
-                            pc + 1,
-                            &skip_pc,
-                            &fused_add_bitor,
-                            &fused_math_floor,
-                            &sroa_pc_actions,
-                            &virtual_matches,
-                        )
+                        && is_free_for_w3(pc + 1, &skip_pc, &blocked_w3)
                         && i1.op == Op::GetProp
                         && i1.a == i0.dst
                         && i1.dst != i0.dst
@@ -3736,16 +4079,7 @@
                         let max_k = (pc + 6).min(code_len);
                         let mut found_call = None;
                         for k in (pc + 2)..max_k {
-                            if is_jump_target[k]
-                                || !is_free_for_w3(
-                                    k,
-                                    &skip_pc,
-                                    &fused_add_bitor,
-                                    &fused_math_floor,
-                                    &sroa_pc_actions,
-                                    &virtual_matches,
-                                )
-                            {
+                            if is_jump_target[k] || !is_free_for_w3(k, &skip_pc, &blocked_w3) {
                                 break;
                             }
                             let ik = chunk.code[k];
@@ -3812,6 +4146,7 @@
                                     ic_idx,
                                     dst,
                                 });
+                                blocked_w3[call_pc] = true;
                                 skip_pc[pc] = true;
                                 skip_pc[pc + 1] = true;
                                 pc = call_pc + 1;
@@ -3839,30 +4174,9 @@
                     && i1.op == Op::ArraySpread
                     && i1.dst == i0.dst
                     && i1.a != i0.dst
-                    && is_free_for_w3(
-                        pc,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    )
-                    && is_free_for_w3(
-                        pc + 1,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    )
-                    && is_free_for_w3(
-                        pc + 2,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    )
+                    && is_free_for_w3(pc, &skip_pc, &blocked_w3)
+                    && is_free_for_w3(pc + 1, &skip_pc, &blocked_w3)
+                    && is_free_for_w3(pc + 2, &skip_pc, &blocked_w3)
                 {
                     let len_ic: Option<Option<u16>> = if i2.op == Op::GetLength && i2.a == i0.dst {
                         Some(None)
@@ -3893,6 +4207,7 @@
                                 dst: i2.dst,
                                 get_prop_ic,
                             });
+                            blocked_w3[pc] = true;
                             skip_pc[pc + 1] = true;
                             skip_pc[pc + 2] = true;
                             pc += 3;
@@ -3921,19 +4236,7 @@
                 let i0 = chunk.code[pc];
                 if i0.op == Op::GetProp
                     && i0.dst != i0.a
-                    && is_free_for_w3(
-                        pc,
-                        &skip_pc,
-                        &fused_add_bitor,
-                        &fused_math_floor,
-                        &sroa_pc_actions,
-                        &virtual_matches,
-                    )
-                    && !inline_plan.is_fused_get_prop(pc)
-                    && int_switches.get(pc).and_then(|o| o.as_ref()).is_none()
-                    && !str_switches.iter().any(|s| s.start_pc == pc)
-                    && fused_regexp_tests.get(pc).copied().flatten().is_none()
-                    && fused_spread_str_len.get(pc).copied().flatten().is_none()
+                    && is_free_for_w3(pc, &skip_pc, &blocked_w3)
                     && chunk
                         .prop_ics
                         .get(i0.b as usize)
@@ -3945,18 +4248,7 @@
                     let max_k = (pc + 6).min(code_len);
                     let mut found_call = None;
                     for k in (pc + 1)..max_k {
-                        if is_jump_target[k]
-                            || !is_free_for_w3(
-                                k,
-                                &skip_pc,
-                                &fused_add_bitor,
-                                &fused_math_floor,
-                                &sroa_pc_actions,
-                                &virtual_matches,
-                            )
-                            || fused_regexp_tests.get(k).copied().flatten().is_some()
-                            || fused_spread_str_len.get(k).copied().flatten().is_some()
-                        {
+                        if is_jump_target[k] || !is_free_for_w3(k, &skip_pc, &blocked_w3) {
                             break;
                         }
                         let ik = chunk.code[k];
@@ -3968,8 +4260,6 @@
                             found_call = Some((k, ik.dst));
                             break;
                         }
-                        // Strict ES2023 eval order: only non-throwing pure arg setup allowed
-                        // between `GetProp(str, "charCodeAt")` and `CallThis`!
                         let pure_setup = matches!(
                             ik.op,
                             Op::Move
@@ -4017,6 +4307,7 @@
                                 ic_idx,
                                 dst,
                             });
+                            blocked_w3[call_pc] = true;
                             skip_pc[pc] = true;
                             pc = call_pc + 1;
                             continue;
@@ -4033,7 +4324,6 @@
         //              PopHandler; IterClose(0); Jump -> after; IterClose(1); Throw err`
         let mut fast_array_destructs: Vec<Option<FastArrayDestruct>> = Vec::new();
         if has_sync_iter_init && has_handlers && code_len >= 12 {
-            // Collect external jump/handler target counts to guarantee no external jump lands inside `[pc+1..after_pc)`.
             let mut ext_in_count = vec![0u32; code_len];
             for &ins in &chunk.code {
                 if let Some(t) = jump_target(ins) {
@@ -4138,16 +4428,8 @@
                             && ext_in_count[cur + 4] == 0
                             && after_pc < code_len;
                         if tail_ok {
-                            let mut regs_ok = (pc..after_pc).all(|p| {
-                                is_free_for_w3(
-                                    p,
-                                    &skip_pc,
-                                    &fused_add_bitor,
-                                    &fused_math_floor,
-                                    &sroa_pc_actions,
-                                    &virtual_matches,
-                                ) && fused_char_code_at.get(p).copied().flatten().is_none()
-                            });
+                            let mut regs_ok =
+                                (pc..after_pc).all(|p| is_free_for_w3(p, &skip_pc, &blocked_w3));
                             for j in 0..k {
                                 let d = dsts[j];
                                 let di = d as usize;
@@ -4204,11 +4486,12 @@
                 vm: &Vm,
                 br: &InlineBranch,
                 arg_mask: u8,
+                hints_cache: &mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
                 weights: &mut [u32],
                 forbidden: &mut [bool],
             ) {
                 let cch = &vm.program.chunks[br.callee_chunk_idx];
-                let hints = analyze_callee_local_hints(cch, arg_mask);
+                let hints = get_callee_local_hints(hints_cache, br.callee_chunk_idx, cch, arg_mask);
                 let base = br.reg_base as usize;
                 for k in 0..(br.param_count as usize) {
                     if base + k < forbidden.len() {
@@ -4231,6 +4514,7 @@
                                 vm,
                                 nb,
                                 hints.call_arg_f64_mask[cpc],
+                                hints_cache,
                                 weights,
                                 forbidden,
                             );
@@ -4256,7 +4540,14 @@
             for site in &inline_plan.sites {
                 let am = call_arg_f64_mask.get(site.call_pc).copied().unwrap_or(0);
                 for br in &site.branches {
-                    scan_inline_branch_pin(vm, br, am, &mut inl_weights, &mut inl_forbidden);
+                    scan_inline_branch_pin(
+                        vm,
+                        br,
+                        am,
+                        callee_hints_cache,
+                        &mut inl_weights,
+                        &mut inl_forbidden,
+                    );
                 }
             }
             let mut inl_ranked: Vec<(u32, u16)> = (frame_regs..inline_end_reg)
@@ -4278,8 +4569,424 @@
             }
         }
 
-        // ---- Basic-Block & Forward Single-Pred `else` Shape-CSE Planner with Pure-Native Preservation (`bb_cse`) ----
+        // ---- Detect pure self-recursive `i32` functions (`SelfIntKernel`: `fib`, `ack`, `tak`, ...) ----
+        let self_int_kernel = if !has_loops
+            && !chunk.is_derived_ctor
+            && has_call
+            && inline_plan.is_empty()
+            && sroa_slots.is_empty()
+        {
+            analyze_self_int_kernel(
+                chunk,
+                frame_regs,
+                has_handlers,
+                has_captured_locals,
+                uses_this,
+                has_loops,
+                &is_jump_target,
+                &dead_undef_pc,
+                &may_read_undef,
+            )
+        } else {
+            None
+        };
+
+        // ---- Shared Ultra-Lean Register-Direct Self-Recursion Stub (`has_reg_self_stub`) ----
+        // Unlocks 1..4-push frames (`R13` + `pinned` only, ZERO `Rbx`/`R12` push/pop, ZERO `jmp`
+        // into `pc_labels[0]`, ZERO duplicate per-callsite prologues!) on recursive AST/tree walkers!
+        let has_reg_self_stub = !chunk.is_class_ctor
+            && !chunk.is_derived_ctor
+            && !chunk.is_async
+            && !chunk.is_generator
+            && code_len <= 256
+            && !uses_this
+            && !uses_new_target
+            && !has_handlers
+            && !has_finally
+            && !has_captured_locals
+            && self_int_kernel.is_none()
+            && chunk.param_count <= 3
+            && osr_headers.is_empty()
+            && has_call
+            && chunk.code.iter().enumerate().any(|(pc, &ins)| {
+                ins.op == Op::Call
+                    && u16::from(ins.flags) == chunk.param_count
+                    && detect_possible_self_call_static(
+                        vm,
+                        chunk_idx,
+                        chunk,
+                        &is_jump_target,
+                        pc,
+                        false,
+                        ins.a,
+                    )
+            });
+
+        // ---- Zero-Frame Leaf Base-Case Peeling (`SelfPropLeaf`) at `self_entry_lbl` ----
+        // Matches `[LoadUndefined*]` -> `GetProp tag, r0, ic_tag` -> `LoadInt imm, c` ->
+        // `StrictEqJumpFalse tag, imm -> rec` -> (`Return r0` | `GetProp ret, r0, ic_val; Return ret`)
+        // when `leaf_shape` is a clean own-inline shape containing both `tag` and `val`!
+        let self_prop_leaf: Option<SelfPropLeaf> = if has_reg_self_stub && chunk.param_count >= 1 {
+            let mut p = 0usize;
+            while p < code_len
+                && !is_jump_target[p]
+                && chunk.code[p].op == Op::LoadUndefined
+                && chunk.code[p].dst != 0
+            {
+                p += 1;
+            }
+            (|| -> Option<SelfPropLeaf> {
+                if p + 3 >= code_len {
+                    return None;
+                }
+                let i_tag = chunk.code[p];
+                let i_imm = chunk.code[p + 1];
+                let i_br = chunk.code[p + 2];
+                if i_tag.op != Op::GetProp
+                    || i_tag.a != 0
+                    || i_tag.dst == 0
+                    || is_jump_target[p + 1]
+                    || i_imm.op != Op::LoadInt
+                    || i_imm.dst == 0
+                    || i_imm.dst == i_tag.dst
+                    || is_jump_target[p + 2]
+                    || i_br.op != Op::StrictEqJumpFalse
+                    || !((i_br.dst == i_tag.dst && i_br.a == i_imm.dst)
+                        || (i_br.a == i_tag.dst && i_br.dst == i_imm.dst))
+                {
+                    return None;
+                }
+                let tag_atom = chunk.prop_ics.get(i_tag.b as usize)?.atom;
+                if bb_cse::is_special_prop(tag_atom) {
+                    return None;
+                }
+                let tag_val = i_imm.get_i32();
+                let p3 = p + 3;
+                if is_jump_target[p3] {
+                    return None;
+                }
+                let i3 = chunk.code[p3];
+                if i3.op == Op::Return && i3.dst == 0 {
+                    let (leaf_shape, KnownSlotKind::OwnInline { byte_off: tag_byte_off }) =
+                        bb_cse::inspect_mono_get_prop_ic(vm, chunk, i_tag.b as usize)?
+                    else {
+                        return None;
+                    };
+                    Some(SelfPropLeaf {
+                        leaf_shape,
+                        tag_byte_off,
+                        tag_val,
+                        ret: SelfLeafRet::Param0,
+                    })
+                } else if p3 + 1 < code_len
+                    && i3.op == Op::GetProp
+                    && i3.a == 0
+                    && !is_jump_target[p3 + 1]
+                    && chunk.code[p3 + 1].op == Op::Return
+                    && chunk.code[p3 + 1].dst == i3.dst
+                {
+                    let val_atom = chunk.prop_ics.get(i3.b as usize)?.atom;
+                    if bb_cse::is_special_prop(val_atom) {
+                        return None;
+                    }
+                    let (leaf_shape, KnownSlotKind::OwnInline { byte_off: val_byte_off }) =
+                        bb_cse::inspect_mono_get_prop_ic(vm, chunk, i3.b as usize)?
+                    else {
+                        return None;
+                    };
+                    let KnownSlotKind::OwnInline { byte_off: tag_byte_off } =
+                        bb_cse::resolve_unconditional_shape_prop(vm, leaf_shape, tag_atom)?
+                    else {
+                        return None;
+                    };
+                    Some(SelfPropLeaf {
+                        leaf_shape,
+                        tag_byte_off,
+                        tag_val,
+                        ret: SelfLeafRet::OwnInline(val_byte_off),
+                    })
+                } else {
+                    None
+                }
+            })()
+        } else {
+            None
+        };
+
+        // ---- Hoisted Self-Binding Guard (`HoistedSelfBinding`) for `has_reg_self_stub` ----
+        // Verifies the module/global self-binding ONCE at outer entry and skips per-call
+        // `GetGlobal` / `GetUpvalue + GetProp` on binding-pure self-recursive functions!
+        let hoisted_self_binding: Option<HoistedSelfBinding> = if has_reg_self_stub
+            && inline_plan.is_empty()
+            && sroa_slots.is_empty()
+            && shape_split_regions.is_empty()
+            && int_switches.is_empty()
+            && str_switches.is_empty()
+            && chunk.name.is_some()
+        {
+            let pure_native_for_hoist =
+                bb_cse::detect_pure_native_calls(vm, chunk, &is_jump_target);
+            let is_reg_dead_after = |after_pc: usize, reg: u16| -> bool {
+                for q in (after_pc + 1)..code_len {
+                    if is_jump_target[q] {
+                        return false;
+                    }
+                    let qi = chunk.code[q];
+                    if bb_cse::instr_reads_reg(qi, reg) {
+                        return false;
+                    }
+                    if matches!(qi.op, Op::Return | Op::ReturnUndefined | Op::Throw) {
+                        return true;
+                    }
+                    if jump_target(qi).is_some() {
+                        return false;
+                    }
+                    let (w0, w1) = bb_cse::instr_written_regs(qi);
+                    if w0 == Some(reg) || w1 == Some(reg) {
+                        return true;
+                    }
+                }
+                true
+            };
+            let mut bind_kind: Option<SelfBindKind> = None;
+            let mut sites: Vec<HoistedSelfCallSite> = Vec::new();
+            let mut all_ok = true;
+            for (pc, &ins) in chunk.code.iter().enumerate() {
+                if skip_pc[pc] {
+                    continue;
+                }
+                let ok = match ins.op {
+                    Op::Move
+                    | Op::LoadUndefined
+                    | Op::LoadNull
+                    | Op::LoadBool
+                    | Op::LoadInt
+                    | Op::GetGlobal
+                    | Op::GetUpvalue
+                    | Op::GetProp
+                    | Op::GetLength
+                    | Op::NewObjectLiteral
+                    | Op::NewArray
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::AddIntImm
+                    | Op::Inc
+                    | Op::Dec
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::Ushr
+                    | Op::Neg
+                    | Op::ToNumber
+                    | Op::Not
+                    | Op::BitNot
+                    | Op::Typeof
+                    | Op::Eq
+                    | Op::Neq
+                    | Op::StrictEq
+                    | Op::StrictNeq
+                    | Op::Lt
+                    | Op::Lte
+                    | Op::Gt
+                    | Op::Gte
+                    | Op::Jump
+                    | Op::JumpIfFalse
+                    | Op::JumpIfTrue
+                    | Op::JumpIfNullish
+                    | Op::JumpIfNotNullish
+                    | Op::LtJumpFalse
+                    | Op::LteJumpFalse
+                    | Op::GtJumpFalse
+                    | Op::GteJumpFalse
+                    | Op::StrictEqJumpFalse
+                    | Op::StrictNeqJumpFalse
+                    | Op::Return
+                    | Op::ReturnUndefined => true,
+                    Op::LoadConst => matches!(
+                        chunk.consts.get(ins.get_u32() as usize),
+                        Some(Constant::Float(_) | Constant::Str(_))
+                    ),
+                    Op::LoadSuperCtor => matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20),
+                    Op::Call => {
+                        if pure_native_for_hoist[pc]
+                            && resolve_pure_native_expected_oid(vm, chunk, &is_jump_target, pc)
+                                .is_some()
+                        {
+                            true
+                        } else if u16::from(ins.flags) == chunk.param_count {
+                            let fn_reg = ins.a;
+                            let mut matched: Option<(SelfBindKind, HoistedSelfCallSite)> = None;
+                            if is_reg_dead_after(pc, fn_reg) {
+                                let start = pc.saturating_sub(12);
+                                for k in (start..pc).rev() {
+                                    if is_jump_target[k + 1] || jump_target(chunk.code[k]).is_some()
+                                    {
+                                        break;
+                                    }
+                                    let ki = chunk.code[k];
+                                    let (w0, w1) = bb_cse::instr_written_regs(ki);
+                                    if w0 == Some(fn_reg) || w1 == Some(fn_reg) {
+                                        let read_between = ((k + 1)..pc).any(|q| {
+                                            bb_cse::instr_reads_reg(chunk.code[q], fn_reg)
+                                        });
+                                        if read_between {
+                                            break;
+                                        }
+                                        if ki.op == Op::GetGlobal
+                                            && chunk.name == Some(Atom(ki.get_u32()))
+                                        {
+                                            matched = Some((
+                                                SelfBindKind::Global { atom: ki.get_u32() },
+                                                HoistedSelfCallSite {
+                                                    load_pc: k,
+                                                    prop_pc: None,
+                                                    call_pc: pc,
+                                                    fn_reg,
+                                                    uv_reg: 0,
+                                                    prop_ic_idx: 0,
+                                                },
+                                            ));
+                                        } else if ki.op == Op::GetProp
+                                            && !chunk.upvalues.is_empty()
+                                            && chunk
+                                                .prop_ics
+                                                .get(ki.b as usize)
+                                                .is_some_and(|ic| Some(ic.atom) == chunk.name)
+                                        {
+                                            let atom = chunk.name.unwrap().0;
+                                            let ns_hint = bb_cse::inspect_mono_get_prop_ic(
+                                                vm,
+                                                chunk,
+                                                ki.b as usize,
+                                            )
+                                            .filter(|(_, knd)| {
+                                                matches!(
+                                                    knd,
+                                                    KnownSlotKind::OwnInline { .. }
+                                                        | KnownSlotKind::OwnOverflow { .. }
+                                                )
+                                            });
+                                            let uv_reg = ki.a;
+                                            if uv_reg != fn_reg && is_reg_dead_after(k, uv_reg) {
+                                                let s2 = k.saturating_sub(4);
+                                                for j in (s2..k).rev() {
+                                                    if is_jump_target[j + 1]
+                                                        || jump_target(chunk.code[j]).is_some()
+                                                    {
+                                                        break;
+                                                    }
+                                                    let ji = chunk.code[j];
+                                                    let (jw0, jw1) =
+                                                        bb_cse::instr_written_regs(ji);
+                                                    if jw0 == Some(uv_reg) || jw1 == Some(uv_reg) {
+                                                        let uv_read_between = ((j + 1)..k).any(
+                                                            |q| {
+                                                                bb_cse::instr_reads_reg(
+                                                                    chunk.code[q],
+                                                                    uv_reg,
+                                                                )
+                                                            },
+                                                        );
+                                                        if ji.op == Op::GetUpvalue
+                                                            && !uv_read_between
+                                                        {
+                                                            matched = Some((
+                                                                SelfBindKind::UpvalueProp {
+                                                                    uv_idx: ji.a,
+                                                                    atom,
+                                                                    ns_hint,
+                                                                },
+                                                                HoistedSelfCallSite {
+                                                                    load_pc: j,
+                                                                    prop_pc: Some(k),
+                                                                    call_pc: pc,
+                                                                    fn_reg,
+                                                                    uv_reg,
+                                                                    prop_ic_idx: ki.b,
+                                                                },
+                                                            ));
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    if bb_cse::instr_reads_reg(ki, fn_reg) {
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some((bk, site)) = matched {
+                                let same = match (bind_kind, bk) {
+                                    (None, _) => {
+                                        bind_kind = Some(bk);
+                                        true
+                                    }
+                                    (
+                                        Some(SelfBindKind::Global { atom: a1 }),
+                                        SelfBindKind::Global { atom: a2 },
+                                    ) => a1 == a2,
+                                    (
+                                        Some(SelfBindKind::UpvalueProp {
+                                            uv_idx: u1,
+                                            atom: a1,
+                                            ..
+                                        }),
+                                        SelfBindKind::UpvalueProp {
+                                            uv_idx: u2,
+                                            atom: a2,
+                                            ..
+                                        },
+                                    ) => u1 == u2 && a1 == a2,
+                                    _ => false,
+                                };
+                                if same {
+                                    sites.push(site);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::CallThis => {
+                        pure_native_for_hoist[pc]
+                            && resolve_pure_native_expected_oid(vm, chunk, &is_jump_target, pc)
+                                .is_some()
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !sites.is_empty() {
+                Some(HoistedSelfBinding {
+                    bind: bind_kind.unwrap(),
+                    sites,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // ---- Basic-Block & Forward Single-Pred `else` Shape-CSE Planner with Pure-Native & Pure-Self Preservation ----
         let mut pure_native_expected_oid = Vec::new();
+        let mut pure_self_call_pcs = Vec::new();
         let can_have_cse = get_prop_count >= 2
             || (get_prop_count >= 1 && (set_prop_count >= 1 || has_call_this));
         let cse_plan = if can_have_cse {
@@ -4289,8 +4996,19 @@
                 || !shape_split_regions.is_empty()
                 || !sroa_slots.is_empty()
                 || !fused_char_code_at.is_empty()
+                || hoisted_self_binding.is_some()
             {
                 skip_get_props.resize(code_len, false);
+                if let Some(ref hb) = hoisted_self_binding {
+                    for s in &hb.sites {
+                        if let Some(ppc) = s.prop_pc {
+                            if ppc < code_len {
+                                skip_get_props[ppc] = true;
+                                any_skip_gp = true;
+                            }
+                        }
+                    }
+                }
                 for &gpc in &inline_plan.fused_get_prop_pcs {
                     if gpc < code_len {
                         skip_get_props[gpc] = true;
@@ -4355,6 +5073,111 @@
                         }
                     }
                 }
+                // Pure Self-Recursion CSE Preservation (`evalTree(node)`!):
+                // When `has_reg_self_stub` is active AND every instruction in `chunk` is shape-pure
+                // on its fast path (only read-only ops, pure inlines, verified `PureNative` calls,
+                // or matching-arity static self-calls), preserve CSE slots straight across self-calls!
+                // Soundness against deep Proxy/getter/monkey-patch mutations is guaranteed 100% by
+                // the 1-bit `TMP_SLOT4_OFF` dirty flag propagated on `self_entry_lbl` return (`Edx`).
+                if has_reg_self_stub {
+                    let mut self_pcs = Vec::new();
+                    let mut all_pure = true;
+                    for (pc, &ins) in chunk.code.iter().enumerate() {
+                        if skip_pc[pc] {
+                            continue;
+                        }
+                        let ok = match ins.op {
+                            Op::Move
+                            | Op::LoadUndefined
+                            | Op::LoadNull
+                            | Op::LoadBool
+                            | Op::LoadInt
+                            | Op::GetGlobal
+                            | Op::GetUpvalue
+                            | Op::GetProp
+                            | Op::GetLength
+                            | Op::Add
+                            | Op::Sub
+                            | Op::Mul
+                            | Op::Div
+                            | Op::Mod
+                            | Op::AddIntImm
+                            | Op::Inc
+                            | Op::Dec
+                            | Op::BitAnd
+                            | Op::BitOr
+                            | Op::BitXor
+                            | Op::Shl
+                            | Op::Shr
+                            | Op::Ushr
+                            | Op::Neg
+                            | Op::ToNumber
+                            | Op::Not
+                            | Op::BitNot
+                            | Op::Typeof
+                            | Op::Eq
+                            | Op::Neq
+                            | Op::StrictEq
+                            | Op::StrictNeq
+                            | Op::Lt
+                            | Op::Lte
+                            | Op::Gt
+                            | Op::Gte
+                            | Op::Jump
+                            | Op::JumpIfFalse
+                            | Op::JumpIfTrue
+                            | Op::JumpIfNullish
+                            | Op::JumpIfNotNullish
+                            | Op::LtJumpFalse
+                            | Op::LteJumpFalse
+                            | Op::GtJumpFalse
+                            | Op::GteJumpFalse
+                            | Op::StrictEqJumpFalse
+                            | Op::StrictNeqJumpFalse
+                            | Op::Return
+                            | Op::ReturnUndefined => true,
+                            Op::LoadConst => matches!(
+                                chunk.consts.get(ins.get_u32() as usize),
+                                Some(Constant::Float(_) | Constant::Str(_))
+                            ),
+                            Op::LoadSuperCtor => matches!(ins.flags, 2 | 5 | 6 | 9 | 13 | 20),
+                            Op::Call => {
+                                if pure_inlined[pc] || pure_native[pc] {
+                                    true
+                                } else if u16::from(ins.flags) == chunk.param_count
+                                    && detect_possible_self_call_static(
+                                        vm,
+                                        chunk_idx,
+                                        chunk,
+                                        &is_jump_target,
+                                        pc,
+                                        false,
+                                        ins.a,
+                                    )
+                                {
+                                    self_pcs.push(pc);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Op::CallThis => pure_inlined[pc] || pure_native[pc],
+                            _ => false,
+                        };
+                        if !ok {
+                            all_pure = false;
+                            break;
+                        }
+                    }
+                    if all_pure && !self_pcs.is_empty() {
+                        pure_self_call_pcs.resize(code_len, false);
+                        for spc in self_pcs {
+                            pure_self_call_pcs[spc] = true;
+                            pure_inlined[spc] = true;
+                            any_inlined = true;
+                        }
+                    }
+                }
                 bb_cse::plan_bb_cse_with_purity_and_captured(
                     vm,
                     chunk,
@@ -4381,31 +5204,11 @@
             CseSlotPlan::default()
         };
 
-        // ---- Detect pure self-recursive `i32` functions (`SelfIntKernel`: `fib`, `ack`, `tak`, ...) ----
-        let self_int_kernel = if !has_loops
-            && !chunk.is_derived_ctor
-            && has_call
-            && inline_plan.is_empty()
-            && sroa_slots.is_empty()
-        {
-            analyze_self_int_kernel(
-                chunk,
-                frame_regs,
-                has_handlers,
-                has_captured_locals,
-                uses_this,
-                has_loops,
-                &is_jump_target,
-                &dead_undef_pc,
-                &may_read_undef,
-            )
-        } else {
-            None
-        };
-
         // ---- Speculative dominant `this` / `upvalue[0]` shape hints for cold `state == 0` props ----
         let mut cold_prop_shape_hint: Vec<u32> = Vec::new();
-        if (get_prop_count > 0 || set_prop_count > 0) && !chunk.prop_ics.is_empty() {
+        if (get_prop_count > 0 || set_prop_count > 0)
+            && chunk.prop_ics.iter().any(|ic| ic.state == 0)
+        {
             let (dom_this, dom_uv0) =
                 bb_cse::infer_dominant_origin_shapes(vm, chunk, &is_jump_target);
             if dom_this.is_some() || dom_uv0.is_some() {
@@ -4532,6 +5335,10 @@
             ta_hoist_pc,
             ta_hoist_hdr_mask,
             self_int_kernel,
+            has_reg_self_stub,
+            pure_self_call_pcs,
+            hoisted_self_binding,
+            self_prop_leaf,
             inline_plan,
             cse_plan,
             cold_prop_shape_hint,
@@ -5201,6 +6008,13 @@
     ) -> Vec<VirtualMatchPlan> {
         let mut results: Vec<VirtualMatchPlan> = Vec::new();
         if vm.orig_regexp_exec_oid == INVALID_OBJ {
+            return results;
+        }
+        // Fast O(prop_ics) early exit: skip all CFG/constant/pred allocations on chunks with zero `.exec`!
+        let Some(exec_atom) = vm.interner.lookup("exec") else {
+            return results;
+        };
+        if !chunk.prop_ics.iter().any(|ic| ic.atom == exec_atom) {
             return results;
         }
         let code_len = chunk.code.len();
@@ -7466,6 +8280,8 @@
         reg_base: u16,
         this_off: i32,
         this_ptr_off: i32,
+        /// Optional cached `(rsp_off, max_ov_idx)` for direct 2-insn `this.prop` overflow loads!
+        this_ov_ptr_off: Option<(i32, u32)>,
         known_this_shape: Option<u32>,
         /// `true` once any instruction in this branch with a cold JS-invoking slow path was emitted.
         this_ptr_maybe_invalidated: bool,
@@ -7476,18 +8292,14 @@
         this_regs_mask: u64,
         pc_labels: Vec<Label>,
         ret_lbl: Label,
-        is_jump_target: Vec<bool>,
-        float_known_pc: Vec<u8>,
-        rhs_const_i32: Vec<Option<i32>>,
-        strict_eq_interned_str_pc: Vec<bool>,
-        call_arg_f64_mask: Vec<u8>,
+        hints: std::rc::Rc<CalleeLocalHints>,
         /// Exact `(atom, kind)` pairs folded via `emit_known_this_get_prop` inside this branch.
         folded_this_props: Vec<(Atom, KnownSlotKind)>,
         /// Exact depth-2 zero-guard `this.method()` calls folded inside this branch.
         folded_depth2_calls: Vec<InlineShapeReq>,
     }
 
-    struct CalleeLocalHints {
+    pub(super) struct CalleeLocalHints {
         is_jump_target: Vec<bool>,
         float_known_pc: Vec<u8>,
         rhs_const_i32: Vec<Option<i32>>,
@@ -7495,6 +8307,21 @@
         call_arg_f64_mask: Vec<u8>,
         init_undef_locals: Vec<u16>,
         returns_float: bool,
+    }
+
+    #[inline]
+    fn get_callee_local_hints(
+        cache: &mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
+        callee_chunk_idx: usize,
+        chunk: &Chunk,
+        arg_f64_mask: u8,
+    ) -> std::rc::Rc<CalleeLocalHints> {
+        if let Some(existing) = cache.get(&(callee_chunk_idx, arg_f64_mask)) {
+            return std::rc::Rc::clone(existing);
+        }
+        let built = std::rc::Rc::new(analyze_callee_local_hints(chunk, arg_f64_mask));
+        cache.insert((callee_chunk_idx, arg_f64_mask), std::rc::Rc::clone(&built));
+        built
     }
 
     /// Lightweight `O(N)` (`< 0.5 µs`) per-callee local hints for an inlined `<= 56`-op chunk:
