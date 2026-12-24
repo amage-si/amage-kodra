@@ -28,7 +28,8 @@ use crate::helpers::{
     baseline_load_super_ctor, baseline_load_super_proto, baseline_lt_checked, baseline_lte_checked,
     baseline_materialize_fast_iter, baseline_record_call_feedback, baseline_resolve_obj_lit_shape,
     baseline_set_global, baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic,
-    baseline_str_switch_init, baseline_super_call_direct, baseline_super_call_spread,
+    baseline_str_char_at_method, baseline_str_switch_init, baseline_super_call_direct,
+    baseline_super_call_spread,
     baseline_throw_const_assign, baseline_throw_derived_return_type, baseline_throw_stack_overflow,
     baseline_throw_super_twice, baseline_throw_tdz, baseline_throw_this_uninit, baseline_to_number,
     baseline_wrap_promise, register_gen_entry, CallIcCell, FusedYsIcCell, GenRegToken,
@@ -48,7 +49,7 @@ use kodra_vm::heap::{
 };
 use kodra_vm::jit_fastpaths::{
     jit_gc_safepoint_prepare, jit_instanceof_fill_ic, jit_new_array_fast, jit_object_spread_fast,
-    JIT_GC_SAFEPOINT_BITS,
+    jit_str_char_code_at_method_fast, JIT_GC_SAFEPOINT_BITS,
 };
 use kodra_vm::jit_v06_helpers;
 use kodra_vm::{
@@ -201,13 +202,14 @@ const SAVE_NT_OFF: i32 = 48; // saved prev vm.current_new_target (u64)
 const TMP_SLOT3_OFF: i32 = 56; // scratch u64 (inst_val in Construct / fn_ptr in Call feedback / finally_rip in exc)
 const FINALLY_SP_OFF: i32 = 64; // per-frame pending-finally stack depth (u64, used iff has_finally)
 const TMP_SLOT4_OFF: i32 = 72; // scratch u64 (saved_fsp across jit_take_pending_exception in exc_lbl)
-const FIXED_SPILL_BYTES: usize = 80;
+const BB_CSE_OFF: i32 = 80; // 4 x u32 basic-block property CSE validity flags (used iff n_bb_cse > 0)
+const FIXED_SPILL_BYTES: usize = 96;
 // Dedicated spill slots for `CompileMode::Generator` output pointers (zero aliasing with Normal mode!)
-const GEN_OUT_PC_OFF: i32 = 80;
-const GEN_OUT_DST_OFF: i32 = 88;
-const GEN_OUT_STATUS_OFF: i32 = 96;
-const GEN_HAS_CELLS_OFF: i32 = 104;
-const GEN_FIXED_SPILL_BYTES: usize = 112;
+const GEN_OUT_PC_OFF: i32 = 96;
+const GEN_OUT_DST_OFF: i32 = 104;
+const GEN_OUT_STATUS_OFF: i32 = 112;
+const GEN_HAS_CELLS_OFF: i32 = 120;
+const GEN_FIXED_SPILL_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompileMode {
@@ -217,12 +219,19 @@ enum CompileMode {
 
 /// Process/instance-shared cold out-of-line x86-64 thunks emitted ONCE per `BaselineJit` into
 /// `ExecMem`. Dramatically slashes per-chunk Baseline compile time and JIT I-cache footprint by
-/// hoisting ~170 cold instructions per `GetProp` / `Call` / `CallThis` site into 3 shared routines.
+/// hoisting ~90 cold instructions per `GetProp` site and ~90 cold instructions per `Call`/`CallThis`
+/// site into 2 shared routines.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct BaselineSharedThunks {
-    pub get_prop_getter: usize,
-    pub get_prop_stub_probe: usize,
+    pub get_prop_cold: usize,
     pub call_ic_miss: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BbPropCse {
+    None,
+    Producer(u8),
+    Consumer { src_reg: u16, slot: u8 },
 }
 
 /// Reusable scratch buffers kept on `BaselineJit` across chunk compilations (zero per-chunk
@@ -240,6 +249,7 @@ pub(crate) struct CompileScratch {
     pub blocked_pc: Vec<bool>,
     pub pc_labels: Vec<Label>,
     pub fused_call_ys: Vec<bool>,
+    pub bb_cse: Vec<BbPropCse>,
 }
 
 /// Pinned runtime inline-cache cell pools owned by `BaselineJit`.
@@ -324,7 +334,7 @@ fn pinned_ascii_str_bits(vm: &Vm, s: &str) -> Option<u64> {
     None
 }
 
-/// Lazily emit the 3 shared cold x86-64 thunks ONCE into `exec_mem`.
+/// Lazily emit the 2 shared cold x86-64 thunks ONCE into `exec_mem`.
 fn ensure_shared_thunks(
     exec_mem: &mut ExecMem,
     thunks: &mut BaselineSharedThunks,
@@ -333,19 +343,203 @@ fn ensure_shared_thunks(
         return Ok(*thunks);
     }
 
-    // ---- Thunk 1: `shared_get_prop_getter_thunk` ----
+    // ---- Thunk 1: `shared_get_prop_cold_thunk` ----
+    // Handles ALL cold `Op::GetProp` paths in one shared routine emitted ONCE per `BaselineJit`:
+    // Ways 0..3 (own inline, own overflow, cached proto callable `0x6000_0000`, proto data
+    // inline/overflow, negative lookup, direct JIT-to-JIT prototype getter `0xC000_0000`) +
+    // megamorphic `PropStubCache` 2-way probe!
+    //
     // Entry (`RSP % 16 == 8` via `call r11`):
-    //   RBX=vm, R12=objects_ptr, RSI=recv(TAG_OBJ, preserved on miss), EAX=getter_oid,
-    //   ECX=0xC000_0000|chunk, R8=cell_ptr, R9d=max_direct_depth.
+    //   RBX=vm, R12=objects_ptr, RSI=recv (preserved on miss!), RDX=obj_addr (valid iff R9 !=
+    //   STRING_PROTO_SENTINEL_SHAPE), R8=cell_ptr, R9=shape_id (u64 zero-ext), EDI=atom.0 (u64).
     // Returns:
-    //   RAX = Value::EMPTY.bits() on IC/interrupt/uncompiled miss (RSI & R12 preserved),
-    //   RAX = JIT_EXCEPTION_BITS on exception / stack overflow (R12 reloaded),
-    //   RAX = getter return value otherwise (R12 reloaded).
-    let get_prop_getter = {
-        let mut a = Assembler::with_capacity(256);
+    //   RAX = prop value (or UNDEFINED on negative hit),
+    //   RAX = Value::EMPTY.bits() on miss (RSI & R12 preserved -> caller runs `baseline_get_prop_fill_ic`),
+    //   RAX = JIT_EXCEPTION_BITS on getter exception / stack overflow (R12 reloaded).
+    let get_prop_cold = {
+        let mut a = Assembler::with_capacity(768);
+        let way_lbls = [
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        ];
+        let proto_hits = [
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        ];
+        let stub_probe = a.create_label();
+        let ov_hit = a.create_label();
+        let check_proto_epoch = a.create_label();
+        let check_proto_data_or_getter = a.create_label();
+        let getter_hit = a.create_label();
+        let proto_ov = a.create_label();
+        let neg_hit = a.create_label();
+        let stub_hit = a.create_label();
+        let stub_own = a.create_label();
+        let stub_ov = a.create_label();
         let ret_miss = a.create_label();
         let do_ovf = a.create_label();
 
+        // Ways 0..3 check
+        for w in 0..4 {
+            a.bind_label(way_lbls[w]);
+            let next = if w < 3 { way_lbls[w + 1] } else { stub_probe };
+            a.cmp_rm32(Reg::R9, Reg::R8, (w * 4) as i32);
+            a.jcc(Cc::Ne, next);
+            a.mov_rm32(Reg::Rcx, Reg::R8, (16 + w * 4) as i32);
+            a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
+            a.jcc(Cc::Ne, proto_hits[w]);
+            a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
+            a.ret();
+        }
+
+        // Megamorphic PropStubCache 2-way probe (when cell.shapes[3] != u32::MAX)
+        a.bind_label(stub_probe);
+        a.cmp32_ri(Reg::R9, STRING_PROTO_SENTINEL_SHAPE as i32);
+        a.jcc(Cc::E, ret_miss);
+        a.cmp_m32_i(Reg::R8, 12, -1); // cell.shapes[3] == u32::MAX?
+        a.jcc(Cc::E, ret_miss);
+        a.imul32_rri(Reg::Rax, Reg::R9, PROP_STUB_HASH_MULT);
+        a.xor32_rr(Reg::Rax, Reg::Rdi);
+        // Key in R11 = (atom.0 << 32) | shape_id
+        a.mov_rr(Reg::R11, Reg::Rdi);
+        a.shl_ri(Reg::R11, 32);
+        a.or_rr(Reg::R11, Reg::R9);
+        if PROP_STUB_SHIFTED_2WAY {
+            a.and32_ri(Reg::Rax, (PROP_STUB_CACHE_MASK >> 1) as i32);
+            a.shl_ri(Reg::Rax, 5);
+            a.mov_rm64(Reg::R8, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.add_rr(Reg::R8, Reg::Rax);
+            a.cmp_rm64(Reg::R11, Reg::R8, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.add_ri(Reg::R8, 16);
+            a.cmp_rm64(Reg::R11, Reg::R8, 0);
+            a.jcc(Cc::Ne, ret_miss);
+        } else {
+            a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
+            a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
+            a.mov_rr(Reg::R8, Reg::Rax);
+            a.shl_ri(Reg::R8, 4);
+            a.add_rr(Reg::R8, Reg::R10);
+            a.cmp_rm64(Reg::R11, Reg::R8, 0);
+            a.jcc(Cc::E, stub_hit);
+            a.xor32_ri(Reg::Rax, 1);
+            a.shl_ri(Reg::Rax, 4);
+            a.lea_sib(Reg::R8, Reg::R10, Reg::Rax, 1, 0);
+            a.cmp_rm64(Reg::R11, Reg::R8, 0);
+            a.jcc(Cc::Ne, ret_miss);
+        }
+
+        a.bind_label(stub_hit);
+        a.mov_rm32(Reg::Rcx, Reg::R8, 8); // enc
+        a.mov_rm32(Reg::Rax, Reg::R8, 12); // proto_oid
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, stub_own);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
+        a.cmp_rm64(Reg::R10, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.jcc(Cc::Ne, ret_miss);
+        a.cmp32_ri(Reg::Rax, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, neg_hit);
+        a.shl_ri(Reg::Rax, 6);
+        a.add_rr(Reg::Rax, Reg::R12);
+        a.mov_rr(Reg::Rdx, Reg::Rax);
+
+        a.bind_label(stub_own);
+        a.cmp32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, stub_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 8, 16);
+        a.ret();
+
+        a.bind_label(stub_ov);
+        a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, ret_miss);
+        a.shl_ri(Reg::Rax, 4);
+        a.mov_rm64(Reg::R8, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::Rax, Reg::R8);
+        a.cmp_rm64(Reg::Rcx, Reg::Rax, 8);
+        a.jcc(Cc::Ae, ret_miss);
+        a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
+        a.ret();
+
+        // Way 0..3 non-inline dispatch: own overflow vs proto/negative/callable/getter
+        for w in 0..4 {
+            a.bind_label(proto_hits[w]);
+            a.test32_ri(Reg::Rcx, 0x4000_0000);
+            a.jcc(Cc::E, ov_hit);
+            a.mov_rm32(Reg::Rax, Reg::R8, (32 + w * 4) as i32); // proto_oids[w]
+            if w < 3 {
+                a.jmp(check_proto_epoch);
+            }
+        }
+
+        // Shared prototype / negative / cached-callable / direct-getter handler
+        a.bind_label(check_proto_epoch);
+        a.test32_ri(Reg::Rcx, 0x2000_0000);
+        a.jcc(Cc::E, check_proto_data_or_getter);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+        a.cmp_rm64(Reg::R9, Reg::R8, 56); // cell.getter_epoch
+        a.jcc(Cc::Ne, ret_miss);
+        a.mov_r_imm64(Reg::R9, TAG_OBJ);
+        a.or_rr(Reg::Rax, Reg::R9);
+        a.ret();
+
+        a.bind_label(check_proto_data_or_getter);
+        a.test32_rr(Reg::Rcx, Reg::Rcx);
+        a.jcc(Cc::S, getter_hit);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+        a.cmp_rm64(Reg::R9, Reg::R8, 48); // cell.epoch
+        a.jcc(Cc::Ne, ret_miss);
+        a.cmp32_ri(Reg::Rax, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, neg_hit);
+        a.shl_ri(Reg::Rax, 6);
+        a.add_rr(Reg::Rax, Reg::R12); // proto_addr
+        a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);
+        a.cmp32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, proto_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 16);
+        a.ret();
+
+        a.bind_label(proto_ov);
+        a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::Rdx, Reg::Rax, 12);
+        a.cmp32_ri(Reg::Rdx, -1);
+        a.jcc(Cc::E, ret_miss);
+        a.shl_ri(Reg::Rdx, 4);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::Rdx, Reg::Rax);
+        a.cmp_rm64(Reg::Rcx, Reg::Rdx, 8);
+        a.jcc(Cc::Ae, ret_miss);
+        a.mov_rm64(Reg::Rdx, Reg::Rdx, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 8, 0);
+        a.ret();
+
+        // Own overflow slot load (`RDX` = obj_addr, `ECX` = 0x8000_0000 | ov_idx)
+        a.bind_label(ov_hit);
+        a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, ret_miss);
+        a.shl_ri(Reg::Rax, 4);
+        a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::Rax, Reg::Rdx);
+        a.cmp_rm64(Reg::Rcx, Reg::Rax, 8);
+        a.jcc(Cc::Ae, ret_miss);
+        a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
+        a.ret();
+
+        a.bind_label(neg_hit);
+        a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+        a.ret();
+
+        // Direct JIT-to-JIT prototype getter call (`EAX`=getter_oid, `ECX`=0xC000_0000|chunk, `R8`=cell_ptr)
+        a.bind_label(getter_hit);
         a.mov_rm64(Reg::R10, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
         a.cmp_rm64(Reg::R10, Reg::R8, 56); // cell.getter_epoch
         a.jcc(Cc::Ne, ret_miss);
@@ -355,16 +549,15 @@ fn ensure_shared_thunks(
         a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_DEPTH_OFF);
         a.cmp_rm64(Reg::R10, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
         a.jcc(Cc::Ae, do_ovf);
-        a.cmp_rr(Reg::R10, Reg::R9); // jit_depth >= max_direct_depth
-        a.jcc(Cc::Ae, do_ovf);
+        a.cmp_ri(Reg::R10, 128);
+        a.jcc(Cc::Ae, ret_miss); // conservative direct stack guard -> safe fallback
 
         a.and32_ri(Reg::Rcx, 0x1FFF_FFFF); // getter_chunk
         a.mov_rm64(Reg::R11, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
-        a.mov_rm64_sib(Reg::R11, Reg::R11, Reg::Rcx, 8, 0); // live fn_ptr
+        a.mov_rm64_sib(Reg::R11, Reg::R11, Reg::Rcx, 8, 0);
         a.test_rr(Reg::R11, Reg::R11);
         a.jcc(Cc::E, ret_miss);
 
-        // Load uv_ptr = closure_headers[objects[getter_oid].extra].uv_ptr
         a.mov32_rr(Reg::Rdx, Reg::Rax);
         a.shl_ri(Reg::Rdx, 6);
         a.add_rr(Reg::Rdx, Reg::R12);
@@ -419,100 +612,6 @@ fn ensure_shared_thunks(
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.mov_r_imm64(Reg::Rax, JIT_EXCEPTION_BITS);
         a.add_ri(Reg::Rsp, 40);
-        a.ret();
-
-        let bytes = a.finish()?;
-        exec_mem.emit_code(&bytes)? as usize
-    };
-
-    // ---- Thunk 2: `shared_get_prop_stub_probe_thunk` (pure leaf) ----
-    // Entry: RBX=vm, R12=objects_ptr, RSI=recv (preserved), RDX=obj_addr, R8=cell_ptr,
-    //        R9=shape_id (u64), EDI=atom.0 (u64 zero-ext).
-    // Returns: RAX = prop value (or UNDEFINED on negative stub hit), or Value::EMPTY.bits() on miss.
-    let get_prop_stub_probe = {
-        let mut a = Assembler::with_capacity(256);
-        let stub_hit = a.create_label();
-        let stub_own = a.create_label();
-        let stub_ov = a.create_label();
-        let ret_undef = a.create_label();
-        let ret_miss = a.create_label();
-
-        a.cmp32_ri(Reg::R9, STRING_PROTO_SENTINEL_SHAPE as i32);
-        a.jcc(Cc::E, ret_miss);
-        a.cmp_m32_i(Reg::R8, 12, -1); // cell.shapes[3] == u32::MAX?
-        a.jcc(Cc::E, ret_miss);
-        a.imul32_rri(Reg::Rax, Reg::R9, PROP_STUB_HASH_MULT);
-        a.xor32_rr(Reg::Rax, Reg::Rdi);
-        // Key in R11 = (atom.0 << 32) | shape_id
-        a.mov_rr(Reg::R11, Reg::Rdi);
-        a.shl_ri(Reg::R11, 32);
-        a.or_rr(Reg::R11, Reg::R9);
-        if PROP_STUB_SHIFTED_2WAY {
-            a.and32_ri(Reg::Rax, (PROP_STUB_CACHE_MASK >> 1) as i32);
-            a.shl_ri(Reg::Rax, 5);
-            a.mov_rm64(Reg::R8, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-            a.add_rr(Reg::R8, Reg::Rax);
-            a.cmp_rm64(Reg::R11, Reg::R8, 0);
-            a.jcc(Cc::E, stub_hit);
-            a.add_ri(Reg::R8, 16);
-            a.cmp_rm64(Reg::R11, Reg::R8, 0);
-            a.jcc(Cc::Ne, ret_miss);
-        } else {
-            a.and32_ri(Reg::Rax, PROP_STUB_CACHE_MASK as i32);
-            a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_CACHE_PTR_OFF);
-            a.mov_rr(Reg::R8, Reg::Rax);
-            a.shl_ri(Reg::R8, 4);
-            a.add_rr(Reg::R8, Reg::R10);
-            a.cmp_rm64(Reg::R11, Reg::R8, 0);
-            a.jcc(Cc::E, stub_hit);
-            a.xor32_ri(Reg::Rax, 1);
-            a.shl_ri(Reg::Rax, 4);
-            a.lea_sib(Reg::R8, Reg::R10, Reg::Rax, 1, 0);
-            a.cmp_rm64(Reg::R11, Reg::R8, 0);
-            a.jcc(Cc::Ne, ret_miss);
-        }
-
-        a.bind_label(stub_hit);
-        a.mov_rm32(Reg::Rcx, Reg::R8, 8); // enc
-        a.mov_rm32(Reg::Rax, Reg::R8, 12); // proto_oid
-        a.cmp32_ri(Reg::Rax, -1);
-        a.jcc(Cc::E, stub_own);
-
-        a.mov_rm64(Reg::R10, Reg::Rbx, VM_PROP_STUB_EPOCH_OFF);
-        a.cmp_rm64(Reg::R10, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-        a.jcc(Cc::Ne, ret_miss);
-        a.cmp32_ri(Reg::Rax, PROP_STUB_MISSING as i32);
-        a.jcc(Cc::E, ret_undef);
-        a.shl_ri(Reg::Rax, 6);
-        a.add_rr(Reg::Rax, Reg::R12);
-        a.mov_rr(Reg::Rdx, Reg::Rax);
-
-        a.bind_label(stub_own);
-        a.cmp32_ri(Reg::Rcx, INLINE_SLOTS as i32);
-        a.jcc(Cc::Ae, stub_ov);
-        a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 8, 16);
-        a.ret();
-
-        a.bind_label(stub_ov);
-        a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
-        a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
-        a.cmp32_ri(Reg::Rax, -1);
-        a.jcc(Cc::E, ret_miss);
-        a.shl_ri(Reg::Rax, 4);
-        a.mov_rm64(Reg::R8, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
-        a.add_rr(Reg::Rax, Reg::R8);
-        a.cmp_rm64(Reg::Rcx, Reg::Rax, 8);
-        a.jcc(Cc::Ae, ret_miss);
-        a.mov_rm64(Reg::Rax, Reg::Rax, 0);
-        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
-        a.ret();
-
-        a.bind_label(ret_undef);
-        a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-        a.ret();
-
-        a.bind_label(ret_miss);
-        a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
         a.ret();
 
         let bytes = a.finish()?;
@@ -647,8 +746,7 @@ fn ensure_shared_thunks(
     };
 
     *thunks = BaselineSharedThunks {
-        get_prop_getter,
-        get_prop_stub_probe,
+        get_prop_cold,
         call_ic_miss,
     };
     Ok(*thunks)
@@ -727,6 +825,8 @@ struct BaselineFastPlan {
     fused_const_cmp: Vec<Option<FusedConstCmp>>,
     skip_pc: Vec<bool>,
     n_str_switches: usize,
+    bb_cse: Vec<BbPropCse>,
+    n_bb_cse: usize,
 }
 
 /// Fast single-pass bytecode analyzer for `kodra-baseline` (`Normal` & `Generator`):
@@ -1633,6 +1733,232 @@ fn analyze_baseline_fast_paths(
         }
     }
 
+    // Basic-block property CSE (`this.buffer`, `this.pos`, `this.type`, `ev.cents`, etc.):
+    // 100% sound (runtime-guarded on own-data-slot Way 0 hits; cleared on any slow/cold path or
+    // potentially mutating op; zero cost on basic blocks with no repeated `GetProp`).
+    let mut bb_cse = std::mem::take(&mut scratch.bb_cse);
+    bb_cse.clear();
+    let mut n_bb_cse = 0usize;
+    if !chunk.prop_ics.is_empty() && code_len >= 2 {
+        const BB_OBJ_THIS: u16 = 0xFFFE;
+        #[derive(Clone, Copy)]
+        struct BbEntry {
+            obj_key: u16,
+            atom_id: u32,
+            prod_pc: usize,
+            val_reg: u16,
+            slot: u8,
+            used: bool,
+        }
+        let is_cap_reg = |r: u16| -> bool {
+            has_captured_locals && captured_locals.get(r as usize).copied().unwrap_or(false)
+        };
+        let mut entries: [BbEntry; 4] = [BbEntry {
+            obj_key: u16::MAX,
+            atom_id: 0,
+            prod_pc: 0,
+            val_reg: 0,
+            slot: 0,
+            used: false,
+        }; 4];
+        let mut next_slot = 0u8;
+        let mut bb_this_regs: u64 = 0;
+
+        let clear_entries = |entries: &mut [BbEntry; 4], next_slot: &mut u8| {
+            for e in entries.iter_mut() {
+                e.obj_key = u16::MAX;
+            }
+            *next_slot = 0;
+        };
+        let kill_reg = |entries: &mut [BbEntry; 4], reg: u16| {
+            for e in entries.iter_mut() {
+                if e.obj_key != u16::MAX && (e.val_reg == reg || e.obj_key == reg) {
+                    e.obj_key = u16::MAX;
+                }
+            }
+        };
+
+        for pc in 0..code_len {
+            let is_skipped = !skip_pc.is_empty() && skip_pc[pc];
+            let is_blocked = !blocked_pc.is_empty() && blocked_pc[pc];
+            let is_special_pc = is_jump_target[pc]
+                || is_skipped
+                || is_blocked
+                || (!int_switches.is_empty() && int_switches[pc].is_some())
+                || (!ascii_switches.is_empty() && ascii_switches[pc].is_some())
+                || (!str_switches.is_empty() && str_switches[pc].is_some())
+                || (!fused_const_cmp.is_empty() && fused_const_cmp[pc].is_some());
+            if is_special_pc {
+                clear_entries(&mut entries, &mut next_slot);
+                bb_this_regs = 0;
+                continue;
+            }
+            let ins = code[pc];
+            match ins.op {
+                Op::LoadThis => {
+                    kill_reg(&mut entries, ins.dst);
+                    if ins.dst < 64 && !is_cap_reg(ins.dst) && !chunk.is_derived_ctor {
+                        bb_this_regs |= 1u64 << ins.dst;
+                    }
+                }
+                Op::Move => {
+                    kill_reg(&mut entries, ins.dst);
+                    if ins.dst < 64 {
+                        if !is_cap_reg(ins.dst)
+                            && ins.a < 64
+                            && (bb_this_regs & (1u64 << ins.a)) != 0
+                        {
+                            bb_this_regs |= 1u64 << ins.dst;
+                        } else {
+                            bb_this_regs &= !(1u64 << ins.dst);
+                        }
+                    }
+                }
+                Op::GetProp => {
+                    let pic = &chunk.prop_ics[ins.b as usize];
+                    let atom = pic.atom;
+                    let is_special_prop =
+                        matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
+                    let obj_key = if ins.a < 64 && (bb_this_regs & (1u64 << ins.a)) != 0 {
+                        Some(BB_OBJ_THIS)
+                    } else if !is_cap_reg(ins.a) {
+                        Some(ins.a)
+                    } else {
+                        None
+                    };
+                    let mut matched = None;
+                    if !is_special_prop && !is_cap_reg(ins.dst) {
+                        if let Some(ok) = obj_key {
+                            for e in entries.iter_mut() {
+                                if e.obj_key == ok && e.atom_id == atom.0 {
+                                    e.used = true;
+                                    matched = Some((e.prod_pc, e.val_reg, e.slot));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((prod_pc, val_reg, slot)) = matched {
+                        if bb_cse.is_empty() {
+                            bb_cse.resize(code_len, BbPropCse::None);
+                        }
+                        bb_cse[prod_pc] = BbPropCse::Producer(slot);
+                        bb_cse[pc] = BbPropCse::Consumer {
+                            src_reg: val_reg,
+                            slot,
+                        };
+                        n_bb_cse += 1;
+                    }
+                    kill_reg(&mut entries, ins.dst);
+                    if ins.dst < 64 {
+                        bb_this_regs &= !(1u64 << ins.dst);
+                    }
+                    if matched.is_none() && !is_special_prop && !is_cap_reg(ins.dst) {
+                        if let Some(ok) = obj_key {
+                            if ok == BB_OBJ_THIS || ok != ins.dst {
+                                let slot = if next_slot < 4 {
+                                    let s = next_slot;
+                                    next_slot += 1;
+                                    s
+                                } else {
+                                    let mut avail = None;
+                                    for (idx, e) in entries.iter().enumerate() {
+                                        if e.obj_key == u16::MAX || !e.used {
+                                            avail = Some(idx as u8);
+                                            break;
+                                        }
+                                    }
+                                    avail.unwrap_or(255)
+                                };
+                                if slot < 4 {
+                                    entries[slot as usize] = BbEntry {
+                                        obj_key: ok,
+                                        atom_id: atom.0,
+                                        prod_pc: pc,
+                                        val_reg: ins.dst,
+                                        slot,
+                                        used: false,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                Op::LoadUndefined
+                | Op::LoadNull
+                | Op::LoadBool
+                | Op::LoadInt
+                | Op::LoadConst
+                | Op::TypeofGlobal
+                | Op::GetUpvalue
+                | Op::Typeof
+                | Op::Not
+                | Op::StrictEq
+                | Op::StrictNeq
+                | Op::GetLength
+                | Op::GetElem
+                | Op::NewObject
+                | Op::NewArray
+                | Op::NewObjectLiteral => {
+                    kill_reg(&mut entries, ins.dst);
+                    if ins.dst < 64 {
+                        bb_this_regs &= !(1u64 << ins.dst);
+                    }
+                }
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {}
+                _ => {
+                    clear_entries(&mut entries, &mut next_slot);
+                    match ins.op {
+                        Op::Yield | Op::YieldStar | Op::Await => {
+                            bb_this_regs = 0;
+                        }
+                        Op::IterNext => {
+                            if ins.dst < 64 {
+                                bb_this_regs &= !(1u64 << ins.dst);
+                            }
+                            if ins.b < 64 {
+                                bb_this_regs &= !(1u64 << ins.b);
+                            }
+                        }
+                        Op::Jump
+                        | Op::LtJumpFalse
+                        | Op::LteJumpFalse
+                        | Op::GtJumpFalse
+                        | Op::GteJumpFalse
+                        | Op::Return
+                        | Op::ReturnUndefined
+                        | Op::Throw
+                        | Op::SetGlobal
+                        | Op::DefineGlobal
+                        | Op::SetUpvalue
+                        | Op::SetProp
+                        | Op::DefineProp
+                        | Op::SetElem
+                        | Op::ArrayPush
+                        | Op::ArraySpread
+                        | Op::ObjectSpread
+                        | Op::IterClose
+                        | Op::PushHandler
+                        | Op::PopHandler
+                        | Op::EndFinally
+                        | Op::CloseUpvalues
+                        | Op::RequireObjectCoercible => {}
+                        _ => {
+                            if ins.dst < 64 {
+                                bb_this_regs &= !(1u64 << ins.dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     scratch.jt_refs = jt_refs;
     BaselineFastPlan {
         is_jump_target,
@@ -1643,6 +1969,8 @@ fn analyze_baseline_fast_paths(
         fused_const_cmp,
         skip_pc,
         n_str_switches,
+        bb_cse,
+        n_bb_cse,
     }
 }
 
@@ -2696,6 +3024,7 @@ pub(crate) fn compile_chunk(
     ics.scratch.is_jump_target = c.fast_plan.is_jump_target;
     ics.scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
     ics.scratch.skip_pc = c.fast_plan.skip_pc;
+    ics.scratch.bb_cse = c.fast_plan.bb_cse;
     ics.scratch.pc_labels = c.pc_labels;
 
     let code = match c.a.finish() {
@@ -3465,6 +3794,7 @@ pub(crate) fn compile_generator_chunk_inner(
     ics.scratch.is_jump_target = c.fast_plan.is_jump_target;
     ics.scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
     ics.scratch.skip_pc = c.fast_plan.skip_pc;
+    ics.scratch.bb_cse = c.fast_plan.bb_cse;
     ics.scratch.pc_labels = c.pc_labels;
     ics.scratch.fused_call_ys = c.fused_call_ys;
 
@@ -3508,8 +3838,13 @@ pub(crate) fn compile_generator_chunk_inner(
     let func: BaselineGenFn = unsafe { std::mem::transmute::<*const u8, BaselineGenFn>(entry_ptr) };
     let num_regs = gplan.frame_regs as u16;
     if !is_async_fn {
-        ics.gen_reg_tokens
-            .push(register_gen_entry(vm, chunk_idx, func, num_regs));
+        ics.gen_reg_tokens.push(register_gen_entry(
+            vm,
+            chunk_idx,
+            func,
+            num_regs,
+            gplan.has_yield_star,
+        ));
     }
     Ok(BaselineGenCode {
         func,
@@ -3912,6 +4247,10 @@ impl<'a> Emitter<'a> {
         if self.plan.has_finally {
             self.a.mov_mi64_sext(Reg::Rsp, FINALLY_SP_OFF, 0);
         }
+        if self.fast_plan.n_bb_cse > 0 {
+            self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+            self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+        }
 
         // Zero all zero-alloc stack-iterator `fast_arr_bits` slots if present
         if !self.plan.fast_iter_regs.is_empty() {
@@ -3989,6 +4328,10 @@ impl<'a> Emitter<'a> {
         }
         if self.plan.has_handlers {
             self.a.mov_mi64_sext(Reg::Rsp, HANDLER_SP_OFF, 0);
+        }
+        if self.fast_plan.n_bb_cse > 0 {
+            self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+            self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
         }
 
         self.reload_objs_ptr();
@@ -4452,8 +4795,9 @@ impl<'a> Emitter<'a> {
         // loading `fn_reg` observed a `NativeFn` on a prototype (e.g. `arr.push`, `re.test`,
         // `set.has`, `map.get`, `arr.some`), place `native_dispatch` straight-line in the HOT stream
         // with ZERO taken jumps while keeping full runtime guards & JS fallback 100% intact.
-        let prefer_native_hot = has_native && is_method && {
+        let (prefer_native_hot, inline_str_method) = if has_native && is_method {
             let mut found = false;
+            let mut str_kind = 0u8; // 1 = charCodeAt, 2 = charAt
             let lo = pc.saturating_sub(8);
             let mut p = pc;
             while p > lo {
@@ -4471,6 +4815,14 @@ impl<'a> Emitter<'a> {
                             .is_some_and(|o| o.kind == ObjKind::NativeFn);
                     } else if self.chunk_has_prop_feedback && pic.state == 0 {
                         found = is_string_proto_native_method(self.vm, pic.atom);
+                    }
+                    if found && argc == 1 {
+                        let name = self.vm.interner.resolve(pic.atom);
+                        if name == "charCodeAt" {
+                            str_kind = 1;
+                        } else if name == "charAt" && self.ascii_sids_identity {
+                            str_kind = 2;
+                        }
                     }
                     break;
                 }
@@ -4510,7 +4862,9 @@ impl<'a> Emitter<'a> {
                     break;
                 }
             }
-            found
+            (found, str_kind)
+        } else {
+            (false, 0u8)
         };
 
         let try_way1 = self.a.create_label();
@@ -4521,6 +4875,11 @@ impl<'a> Emitter<'a> {
         let slow_call_reload = self.a.create_label();
         let slow_call_do = self.a.create_label();
         let after_call = self.a.create_label();
+        let after_call_fast = if inline_str_method != 0 {
+            Some(self.a.create_label())
+        } else {
+            None
+        };
         let check_special_flag = if need_flag_check {
             Some(self.a.create_label())
         } else {
@@ -4561,6 +4920,55 @@ impl<'a> Emitter<'a> {
             self.a.jcc(Cc::Ns, way0_not_native.unwrap());
 
             self.a.bind_label(nat_lbl);
+            if inline_str_method != 0 {
+                // Zero-C-ABI inline ASCII x86-64 fast path for `str.charCodeAt(i)` / `str.charAt(i)`!
+                // Falls seamlessly into `call r11` for non-ASCII, inline-small, OOB, or non-int args.
+                let nat_call_fallback = self.a.create_label();
+                let expected_fn = if inline_str_method == 1 {
+                    jit_str_char_code_at_method_fast as *const () as usize
+                } else {
+                    baseline_str_char_at_method as *const () as usize
+                };
+                self.a.mov_r_imm64(Reg::Rcx, expected_fn as u64);
+                self.a.cmp_rr(Reg::R11, Reg::Rcx);
+                self.a.jcc(Cc::Ne, nat_call_fallback);
+                self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
+                self.a.jcc(Cc::Ne, nat_call_fallback);
+                self.a.mov_rm64(Reg::Rdx, args_base, args_disp);
+                self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, nat_call_fallback);
+                self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                self.a.jcc(Cc::S, nat_call_fallback);
+
+                self.a.mov32_rr(Reg::R9, Reg::Rsi); // sid
+                self.a.lea_sib(Reg::R9, Reg::R9, Reg::R9, 2, 0);
+                self.a.shl_ri(Reg::R9, 3); // sid * 24
+                self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_STRINGS_PTR_OFF);
+                self.a.add_rr(Reg::R9, Reg::R10);
+                self.a.movzx_rm8(Reg::Rcx, Reg::R9, 23); // tag
+                self.a.cmp32_ri(Reg::Rcx, 0xFD);
+                self.a.jcc(Cc::B, nat_call_fallback);
+                self.a.cmp_m8_i(Reg::R9, 16, 1); // ascii_flag == 1
+                self.a.jcc(Cc::Ne, nat_call_fallback);
+                self.a.mov32_rr(Reg::Rcx, Reg::Rdx); // idx
+                self.a.cmp_rm32(Reg::Rcx, Reg::R9, 8); // idx < byte_len?
+                self.a.jcc(Cc::Ae, nat_call_fallback);
+                self.a.mov_rm64(Reg::R10, Reg::R9, 0); // data_ptr
+                self.a.movzx_rm8_sib(Reg::Rcx, Reg::R10, Reg::Rcx, 1, 0);
+                if inline_str_method == 1 {
+                    self.box_int_zext(Reg::Rax, Reg::Rcx);
+                } else {
+                    self.a.mov_r_imm64(Reg::Rax, TAG_STR + 1);
+                    self.a.add_rr(Reg::Rax, Reg::Rcx);
+                }
+                self.a.jmp(after_call_fast.unwrap());
+
+                self.a.bind_label(nat_call_fallback);
+            }
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             if argc == 0 {
                 self.a.mov_r_imm64(Reg::Rdx, Value::EMPTY.bits());
@@ -4665,6 +5073,9 @@ impl<'a> Emitter<'a> {
         self.a.bind_label(after_call);
         self.reload_objs_ptr();
         self.check_exc(Reg::Rax);
+        if let Some(fast_lbl) = after_call_fast {
+            self.a.bind_label(fast_lbl);
+        }
         self.store_reg_val(dst, Reg::Rax);
 
         // ---- Cold section: feedback, Way 1, native/JS alt path, inline IC miss, slow_call ----
@@ -7509,9 +7920,50 @@ impl<'a> Emitter<'a> {
                 let cell_ptr = unsafe { self.prop_arena_ptr.add(self.prop_arena_idx) } as usize;
                 self.prop_arena_idx += 1;
 
+                let cse_action = if !self.fast_plan.bb_cse.is_empty() {
+                    self.fast_plan.bb_cse[pc]
+                } else {
+                    BbPropCse::None
+                };
+
+                // Fast basic-block property CSE consumer (`this.buffer`, `this.pos`, `this.type`, etc.):
+                // 4 hot instructions (0 `PropIcCell` / `objects_ptr` / shape / overflow loads!).
+                if let BbPropCse::Consumer { src_reg, slot } = cse_action {
+                    let slow = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.a
+                        .cmp_m32_i(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 0);
+                    self.a.jcc(Cc::E, slow);
+                    self.load_reg_val(Reg::Rax, src_reg);
+                    self.a.bind_label(done);
+                    self.store_reg_val(ins.dst, Reg::Rax);
+
+                    self.a.enter_cold();
+                    self.a.bind_label(slow);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+                    if ins.a < 64 && (self.bb_this_regs & (1u64 << ins.a)) != 0 {
+                        self.a.mov_rr(Reg::Rsi, Reg::R14);
+                    } else {
+                        self.load_reg_val(Reg::Rsi, ins.a);
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
+                    self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
+                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a
+                        .call_abs(baseline_get_prop_fill_ic as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                    return;
+                }
+
                 let pic = &self.chunk.prop_ics[ins.b as usize];
                 let atom = pic.atom;
                 let is_special_prop = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
+                let has_bb_cse = self.fast_plan.n_bb_cse > 0;
                 // Pure code-layout hints from the interpreter's warmed `PropIc` (every runtime
                 // shape/epoch/overflow/null guard stays 100% intact; only hot vs cold placement changes):
                 let hot_overflow_own =
@@ -7531,19 +7983,14 @@ impl<'a> Emitter<'a> {
                     && pic.state == 0
                     && is_string_proto_native_method(self.vm, atom);
 
-                let try1 = self.a.create_label();
-                let try2 = self.a.create_label();
-                let try3 = self.a.create_label();
-                let stub_probe = self.a.create_label();
-                let ov_hit = self.a.create_label();
-                let proto_hits = [
-                    self.a.create_label(),
-                    self.a.create_label(),
-                    self.a.create_label(),
-                    self.a.create_label(),
-                ];
-                let proto_or_getter_0 = self.a.create_label();
-                let way0_alt_cold = if hot_overflow_own || hot_proto_callable {
+                let cold_probe = self.a.create_label();
+                let inline_ov_cold = if !is_special_prop
+                    && !hot_overflow_own
+                    && !hot_proto_callable
+                    && !hot_str_prim
+                    && (self.mode == CompileMode::Generator
+                        || matches!(cse_action, BbPropCse::Producer(_)))
+                {
                     Some(self.a.create_label())
                 } else {
                     None
@@ -7554,11 +8001,6 @@ impl<'a> Emitter<'a> {
                 } else {
                     None
                 };
-                let check_proto_epoch = self.a.create_label();
-                let check_proto_data_or_getter = self.a.create_label();
-                let getter_hit = self.a.create_label();
-                let proto_ov = self.a.create_label();
-                let neg_hit = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
@@ -7577,16 +8019,20 @@ impl<'a> Emitter<'a> {
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                     self.a.mov_r_imm32(Reg::R9, STRING_PROTO_SENTINEL_SHAPE);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
-                    self.a.jcc(Cc::Ne, try1);
+                    self.a.jcc(Cc::Ne, cold_probe);
                     self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
                     self.a.cmp32_ri(Reg::Rcx, 0x6000_0000);
-                    self.a.jcc(Cc::Ne, proto_hits[0]);
+                    self.a.jcc(Cc::Ne, cold_probe);
                     self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
                     self.a.cmp_rm64(Reg::R9, Reg::R8, 56); // cell.getter_epoch
                     self.a.jcc(Cc::Ne, slow);
                     self.a.mov_rm32(Reg::Rax, Reg::R8, 32); // proto_oids[0]
                     self.a.mov_r_imm64(Reg::R9, TAG_OBJ);
                     self.a.or_rr(Reg::Rax, Reg::R9);
+                    if let BbPropCse::Producer(slot) = cse_action {
+                        self.a
+                            .mov_mi32(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 0);
+                    }
                 } else {
                     self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
                     if is_special_prop {
@@ -7599,11 +8045,9 @@ impl<'a> Emitter<'a> {
                     self.a.shl_ri(Reg::Rdx, 6);
                     self.a.add_rr(Reg::Rdx, Reg::R12); // obj_addr
                     if is_special_prop {
-                        // Keep Array.length, TypedArray.length, Closure.{length,name}, Map/Set.size on dynamic handler!
                         self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Plain as u8);
                         self.a.jcc(Cc::Ne, slow);
                     } else {
-                        // Allow Plain..=DataView (0..=15) including FLAG_HAS_OWN_META; reject Proxy (16) & ModuleNamespace (20).
                         self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Proxy as u8);
                         self.a.jcc(Cc::Ae, slow);
                     }
@@ -7613,15 +8057,13 @@ impl<'a> Emitter<'a> {
 
                     // Hot Way 0 (MRU): straight-line fallthrough into `done` with ZERO taken jumps!
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
-                    self.a.jcc(Cc::Ne, try1);
+                    self.a.jcc(Cc::Ne, cold_probe);
                     self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
                     if hot_overflow_own {
                         self.a.test32_ri(Reg::Rcx, 0x4000_0000);
-                        self.a.jcc(Cc::Ne, proto_or_getter_0);
+                        self.a.jcc(Cc::Ne, cold_probe);
                         self.a.test32_rr(Reg::Rcx, Reg::Rcx);
-                        self.a.jcc(Cc::Ns, way0_alt_cold.unwrap());
-                        // Shared own overflow slot load (`RDX` = obj_addr, `ECX` = 0x8000_0000 | ov_idx)
-                        self.a.bind_label(ov_hit);
+                        self.a.jcc(Cc::Ns, cold_probe);
                         self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF); // ov_idx
                         self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12); // obj.overflow
                         self.a.cmp32_ri(Reg::Rax, -1); // NO_OVERFLOW guard
@@ -7634,27 +8076,62 @@ impl<'a> Emitter<'a> {
                         self.a.jcc(Cc::Ae, slow);
                         self.a.mov_rm64(Reg::Rax, Reg::Rax, 0); // ov.ptr
                         self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
+                        if let BbPropCse::Producer(slot) = cse_action {
+                            self.a
+                                .mov_mi32(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 1);
+                        }
                     } else if hot_proto_callable {
                         self.a.cmp32_ri(Reg::Rcx, 0x6000_0000);
-                        self.a.jcc(Cc::Ne, way0_alt_cold.unwrap());
+                        self.a.jcc(Cc::Ne, cold_probe);
                         self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
                         self.a.cmp_rm64(Reg::R9, Reg::R8, 56); // cell.getter_epoch
                         self.a.jcc(Cc::Ne, slow);
                         self.a.mov_rm32(Reg::Rax, Reg::R8, 32); // proto_oids[0]
                         self.a.mov_r_imm64(Reg::R9, TAG_OBJ);
                         self.a.or_rr(Reg::Rax, Reg::R9);
+                        if let BbPropCse::Producer(slot) = cse_action {
+                            self.a
+                                .mov_mi32(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 0);
+                        }
                     } else {
                         self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
-                        self.a.jcc(Cc::Ne, proto_hits[0]);
+                        self.a.jcc(Cc::Ne, inline_ov_cold.unwrap_or(cold_probe));
                         self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
+                        if let BbPropCse::Producer(slot) = cse_action {
+                            self.a
+                                .mov_mi32(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 1);
+                        }
                     }
                 }
 
                 self.a.bind_label(done);
                 self.store_reg_val(ins.dst, Reg::Rax);
 
-                // ---- Cold section: TAG_STR/TAG_OBJ alt, Ways 1..3, shared PropStubCache & getter thunks, overflow, slow ----
+                // ---- Compact cold section (~14 insns!): delegates Ways 0(alt)..3 + overflow + proto + getter + PropStubCache to shared `get_prop_cold` thunk! ----
                 self.a.enter_cold();
+                if let Some(ov_lbl) = inline_ov_cold {
+                    // Direct Way 0 own-overflow load for generators & CSE producers (0 thunk call, preserves BbPropCse!)
+                    self.a.bind_label(ov_lbl);
+                    self.a.test32_ri(Reg::Rcx, 0x4000_0000);
+                    self.a.jcc(Cc::Ne, cold_probe);
+                    self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
+                    self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
+                    self.a.cmp32_ri(Reg::Rax, -1);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.shl_ri(Reg::Rax, 4);
+                    self.a
+                        .mov_rm64(Reg::Rdx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+                    self.a.add_rr(Reg::Rax, Reg::Rdx);
+                    self.a.cmp_rm64(Reg::Rcx, Reg::Rax, 8);
+                    self.a.jcc(Cc::Ae, slow);
+                    self.a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
+                    if let BbPropCse::Producer(slot) = cse_action {
+                        self.a
+                            .mov_mi32(Reg::Rsp, BB_CSE_OFF + (slot as i32) * 4, 1);
+                    }
+                    self.a.jmp(done);
+                }
                 if let Some(obj_lbl) = obj_recv_cold {
                     self.a.bind_label(obj_lbl);
                     self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
@@ -7666,145 +8143,24 @@ impl<'a> Emitter<'a> {
                     self.a.jcc(Cc::Ae, slow);
                     self.a.mov_rm32(Reg::R9, Reg::Rdx, 0); // obj.shape
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
-                    self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
-                    self.a.jcc(Cc::Ne, try1);
-                    self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
-                    self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
-                    self.a.jcc(Cc::Ne, proto_hits[0]);
-                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
-                    self.a.jmp(done);
-                }
-                if let Some(alt_lbl) = way0_alt_cold {
-                    self.a.bind_label(alt_lbl);
-                    if hot_proto_callable {
-                        self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
-                        self.a.jcc(Cc::Ne, proto_hits[0]);
-                    }
-                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
-                    self.a.jmp(done);
+                    self.a.jmp(cold_probe);
                 }
                 if !is_special_prop && !hot_str_prim {
-                    // Direct 2-jump fast path for `TAG_STR` method lookups (`str.substr`, `str.slice`,
-                    // `str.indexOf`, `str.charCodeAt`): checks Way 0 inline for cached callable `0x6000_0000`!
                     self.a.bind_label(check_str_prim);
                     self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                     self.a.jcc(Cc::Ne, slow);
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                     self.a.mov_r_imm32(Reg::R9, STRING_PROTO_SENTINEL_SHAPE);
-                    self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
-                    self.a.jcc(Cc::Ne, try1);
-                    self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
-                    self.a.cmp32_ri(Reg::Rcx, 0x6000_0000);
-                    self.a.jcc(Cc::Ne, proto_hits[0]);
-                    self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
-                    self.a.cmp_rm64(Reg::R9, Reg::R8, 56); // cell.getter_epoch
-                    self.a.jcc(Cc::Ne, slow);
-                    self.a.mov_rm32(Reg::Rax, Reg::R8, 32); // proto_oids[0]
-                    self.a.mov_r_imm64(Reg::R9, TAG_OBJ);
-                    self.a.or_rr(Reg::Rax, Reg::R9);
-                    self.a.jmp(done);
-                }
-                let next_lbls = [try1, try2, try3, stub_probe];
-                for w in 1..4 {
-                    if w == 1 {
-                        self.a.bind_label(try1);
-                    } else if w == 2 {
-                        self.a.bind_label(try2);
-                    } else {
-                        self.a.bind_label(try3);
-                    }
-                    self.a.cmp_rm32(Reg::R9, Reg::R8, (w * 4) as i32);
-                    self.a.jcc(Cc::Ne, next_lbls[w]);
-                    self.a.mov_rm32(Reg::Rcx, Reg::R8, (16 + w * 4) as i32);
-                    self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
-                    self.a.jcc(Cc::Ne, proto_hits[w]);
-                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
-                    self.a.jmp(done);
                 }
 
-                // Shared leaf megamorphic PropStubCache probe thunk (saves ~48 cold insns/site!)
-                self.a.bind_label(stub_probe);
+                self.a.bind_label(cold_probe);
+                if has_bb_cse {
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+                }
                 self.a.mov_r_imm32(Reg::Rdi, atom.0);
                 self.a
-                    .mov_r_imm64(Reg::R11, self.thunks.get_prop_stub_probe as u64);
-                self.a.call_r(Reg::R11);
-                self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
-                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
-                self.a.jcc(Cc::Ne, done);
-                self.a.jmp(slow);
-
-                // Way 0 non-inline handler: own overflow (`0x8000_0000`) jumps or falls straight into `ov_hit`!
-                self.a.bind_label(proto_hits[0]);
-                self.a.test32_ri(Reg::Rcx, 0x4000_0000);
-                self.a.jcc(Cc::Ne, proto_or_getter_0);
-
-                if hot_overflow_own {
-                    self.a.jmp(ov_hit);
-                } else {
-                    // Shared own overflow slot load (`RDX` = obj_addr, `ECX` = 0x8000_0000 | ov_idx)
-                    self.a.bind_label(ov_hit);
-                    self.a.and32_ri(Reg::Rcx, 0x7FFF_FFFF); // ov_idx
-                    self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12); // obj.overflow
-                    self.a.cmp32_ri(Reg::Rax, -1); // NO_OVERFLOW guard
-                    self.a.jcc(Cc::E, slow);
-                    self.a.shl_ri(Reg::Rax, 4);
-                    self.a
-                        .mov_rm64(Reg::Rdx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
-                    self.a.add_rr(Reg::Rax, Reg::Rdx);
-                    self.a.cmp_rm64(Reg::Rcx, Reg::Rax, 8); // ov_idx < ov.len?
-                    self.a.jcc(Cc::Ae, slow);
-                    self.a.mov_rm64(Reg::Rax, Reg::Rax, 0); // ov.ptr
-                    self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
-                    self.a.jmp(done);
-                }
-
-                for (w, &plbl) in proto_hits.iter().enumerate().skip(1) {
-                    self.a.bind_label(plbl);
-                    self.a.test32_ri(Reg::Rcx, 0x4000_0000);
-                    self.a.jcc(Cc::E, ov_hit);
-                    self.a.mov_rm32(Reg::Rax, Reg::R8, (32 + w * 4) as i32); // proto_oids[w]
-                    self.a.jmp(check_proto_epoch);
-                }
-
-                // Way 0 proto/getter falls straight into `check_proto_epoch` -> `0x6000_0000` cached
-                // prototype callable `TAG_OBJ` hit with ZERO extra jump!
-                self.a.bind_label(proto_or_getter_0);
-                self.a.mov_rm32(Reg::Rax, Reg::R8, 32); // proto_oids[0]
-
-                // Shared prototype / negative-lookup / cached-callable / direct-getter check
-                // (`EAX` = oid, `ECX` = encoded, `R8` = cell_ptr)
-                self.a.bind_label(check_proto_epoch);
-                // Bit 29 == 1 ONLY for `0x6000_0000` cached callable `TAG_OBJ` (getter chunk <= 0x1FFF_FFFF)!
-                self.a.test32_ri(Reg::Rcx, 0x2000_0000);
-                self.a.jcc(Cc::E, check_proto_data_or_getter);
-                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
-                self.a.cmp_rm64(Reg::R9, Reg::R8, 56); // cell.getter_epoch
-                self.a.jcc(Cc::Ne, slow);
-                self.a.mov_r_imm64(Reg::R9, TAG_OBJ);
-                self.a.or_rr(Reg::Rax, Reg::R9);
-                self.a.jmp(done);
-
-                self.a.bind_label(check_proto_data_or_getter);
-                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
-                self.a.jcc(Cc::S, getter_hit); // bit 31 == 1 => `0xC000_0000` direct prototype getter!
-                self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.cmp_rm64(Reg::R9, Reg::R8, 48); // cell.epoch
-                self.a.jcc(Cc::Ne, slow);
-                self.a.cmp32_ri(Reg::Rax, PROP_STUB_MISSING as i32);
-                self.a.jcc(Cc::E, neg_hit);
-                self.a.shl_ri(Reg::Rax, 6);
-                self.a.add_rr(Reg::Rax, Reg::R12); // proto_addr
-                self.a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);
-                self.a.cmp32_ri(Reg::Rcx, INLINE_SLOTS as i32);
-                self.a.jcc(Cc::Ae, proto_ov);
-                self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 16);
-                self.a.jmp(done);
-
-                // Shared direct JIT-to-JIT prototype getter thunk (saves ~40 cold insns/site!)
-                self.a.bind_label(getter_hit);
-                self.a.mov_r_imm32(Reg::R9, self.max_direct_depth as u32);
-                self.a
-                    .mov_r_imm64(Reg::R11, self.thunks.get_prop_getter as u64);
+                    .mov_r_imm64(Reg::R11, self.thunks.get_prop_cold as u64);
                 self.a.call_r(Reg::R11);
                 self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
@@ -7812,28 +8168,12 @@ impl<'a> Emitter<'a> {
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
 
-                // Shared verified negative-lookup hit ("property absent -> undefined")
-                self.a.bind_label(neg_hit);
-                self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
-                self.a.jmp(done);
-
-                self.a.bind_label(proto_ov);
-                self.a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
-                self.a.mov_rm32(Reg::Rdx, Reg::Rax, 12); // proto.overflow
-                self.a.cmp32_ri(Reg::Rdx, -1); // NO_OVERFLOW guard
-                self.a.jcc(Cc::E, slow);
-                self.a.shl_ri(Reg::Rdx, 4);
-                self.a
-                    .mov_rm64(Reg::Rax, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
-                self.a.add_rr(Reg::Rdx, Reg::Rax);
-                self.a.cmp_rm64(Reg::Rcx, Reg::Rdx, 8); // ov_idx < ov.len?
-                self.a.jcc(Cc::Ae, slow);
-                self.a.mov_rm64(Reg::Rdx, Reg::Rdx, 0); // ov.ptr
-                self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 8, 0);
-                self.a.jmp(done);
-
                 // Slow miss: fill 4-way runtime IC
                 self.a.bind_label(slow);
+                if has_bb_cse {
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+                }
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 // RSI already holds obj!
                 self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
@@ -8232,6 +8572,10 @@ impl<'a> Emitter<'a> {
                 self.load_reg_val(Reg::Rdx, ins.b);
 
                 self.a.bind_label(slow);
+                if self.fast_plan.n_bb_cse > 0 {
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+                }
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 // RSI = obj, RDX = key intact!
                 self.a
@@ -8504,6 +8848,10 @@ impl<'a> Emitter<'a> {
 
                 self.a.enter_cold();
                 self.a.bind_label(slow);
+                if self.fast_plan.n_bb_cse > 0 {
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF, 0);
+                    self.a.mov_mi64_sext(Reg::Rsp, BB_CSE_OFF + 8, 0);
+                }
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 // RSI = obj intact
                 self.a

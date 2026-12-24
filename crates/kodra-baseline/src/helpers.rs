@@ -304,7 +304,7 @@ extern "C" fn baseline_str_substr_method(
     Value::from_str_id(out_sid).bits()
 }
 
-extern "C" fn baseline_str_char_at_method(vm: *mut Vm, str_bits: u64, idx_bits: u64) -> u64 {
+pub(crate) extern "C" fn baseline_str_char_at_method(vm: *mut Vm, str_bits: u64, idx_bits: u64) -> u64 {
     let idx = if idx_bits == Value::EMPTY.bits() {
         Value::UNDEFINED.bits()
     } else {
@@ -580,8 +580,43 @@ struct ArrayHofNativePtrs {
     for_each: NativeFnPtr,
 }
 
-fn orig_array_hof_ptrs() -> ArrayHofNativePtrs {
+fn orig_array_hof_ptrs(vm: &Vm) -> ArrayHofNativePtrs {
     static PTRS: OnceLock<ArrayHofNativePtrs> = OnceLock::new();
+    if let Some(&ptrs) = PTRS.get() {
+        return ptrs;
+    }
+    // Extract directly from the live VM when built-in prototypes are unmodified (`proto_epoch == 1`),
+    // avoiding a throwaway `Vm::new()` (~4M Ir) on every process startup!
+    if vm.proto_epoch == 1 && vm.heap.array_proto != INVALID_OBJ {
+        let ap = vm.heap.array_proto;
+        let grab_live = |name: &str| -> Option<NativeFnPtr> {
+            let a = vm.interner.lookup(name)?;
+            if vm.heap.accessors.contains_key(&(ap, a)) {
+                return None;
+            }
+            let oid = vm.heap.get_own_prop(ap, a)?.as_obj_id()?;
+            let obj = vm.heap.objects.get(oid as usize)?;
+            if obj.kind != ObjKind::NativeFn || obj.extra == NO_EXTRA {
+                return None;
+            }
+            vm.heap.native_fns.get(obj.extra as usize).map(|nf| nf.func)
+        };
+        if let (Some(some), Some(every), Some(find), Some(filter), Some(for_each)) = (
+            grab_live("some"),
+            grab_live("every"),
+            grab_live("find"),
+            grab_live("filter"),
+            grab_live("forEach"),
+        ) {
+            return *PTRS.get_or_init(|| ArrayHofNativePtrs {
+                some,
+                every,
+                find,
+                filter,
+                for_each,
+            });
+        }
+    }
     *PTRS.get_or_init(|| {
         let mut tmp = Vm::new();
         let mut grab = |name: &str| -> NativeFnPtr {
@@ -1071,19 +1106,19 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_arr_join_method as *const () as usize)
                 } else if let (Some(na), Some(nf)) = (native_name, native_func) {
                     match vm_ref.interner.resolve(na) {
-                        "some" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().some) => {
+                        "some" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).some) => {
                             Some(baseline_array_some1_method as *const () as usize)
                         }
-                        "every" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().every) => {
+                        "every" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).every) => {
                             Some(baseline_array_every1_method as *const () as usize)
                         }
-                        "find" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().find) => {
+                        "find" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).find) => {
                             Some(baseline_array_find1_method as *const () as usize)
                         }
-                        "filter" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().filter) => {
+                        "filter" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).filter) => {
                             Some(baseline_array_filter1_method as *const () as usize)
                         }
-                        "forEach" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().for_each) => {
+                        "forEach" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).for_each) => {
                             Some(baseline_array_for_each1_method as *const () as usize)
                         }
                         _ => None,
@@ -1163,19 +1198,19 @@ pub extern "C" fn baseline_call_ic_resolve_native(
                     Some(baseline_arr_join_method as *const () as usize)
                 } else if let (Some(na), Some(nf)) = (native_name, native_func) {
                     match vm_ref.interner.resolve(na) {
-                        "some" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().some) => {
+                        "some" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).some) => {
                             Some(baseline_array_some1_method as *const () as usize)
                         }
-                        "every" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().every) => {
+                        "every" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).every) => {
                             Some(baseline_array_every1_method as *const () as usize)
                         }
-                        "find" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().find) => {
+                        "find" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).find) => {
                             Some(baseline_array_find1_method as *const () as usize)
                         }
-                        "filter" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().filter) => {
+                        "filter" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).filter) => {
                             Some(baseline_array_filter1_method as *const () as usize)
                         }
-                        "forEach" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs().for_each) => {
+                        "forEach" if std::ptr::fn_addr_eq(nf, orig_array_hof_ptrs(vm_ref).for_each) => {
                             Some(baseline_array_for_each1_method as *const () as usize)
                         }
                         _ => None,
@@ -1615,8 +1650,26 @@ impl StrIterCleanCell {
     };
 }
 
-fn orig_str_iter_fn() -> NativeFnPtr {
+fn orig_str_iter_fn(vm: &Vm, sa: Atom) -> NativeFnPtr {
     static FN: OnceLock<NativeFnPtr> = OnceLock::new();
+    if let Some(&f) = FN.get() {
+        return f;
+    }
+    if vm.proto_epoch == 1 && vm.heap.string_proto != INVALID_OBJ {
+        let sp = vm.heap.string_proto;
+        if !vm.heap.accessors.contains_key(&(sp, sa)) {
+            if let Some(oid) = vm.heap.get_own_prop(sp, sa).and_then(Value::as_obj_id) {
+                if let Some(obj) = vm.heap.objects.get(oid as usize) {
+                    if obj.kind == ObjKind::NativeFn && obj.extra != NO_EXTRA {
+                        if let Some(nf) = vm.heap.native_fns.get(obj.extra as usize) {
+                            let f = nf.func;
+                            return *FN.get_or_init(|| f);
+                        }
+                    }
+                }
+            }
+        }
+    }
     *FN.get_or_init(|| {
         let mut tmp = Vm::new();
         let sym_id = tmp
@@ -1656,7 +1709,7 @@ fn try_warm_str_iter_clean_cell(vm: &mut Vm, cell: &mut StrIterCleanCell) {
     }
     if !std::ptr::fn_addr_eq(
         vm.heap.native_fns[iter_obj.extra as usize].func,
-        orig_str_iter_fn(),
+        orig_str_iter_fn(vm, sa),
     ) {
         return;
     }
@@ -2039,10 +2092,10 @@ const GEN_REGS_CACHE_LEN: usize = 1024;
 const GEN_REGS_CACHE_MASK: usize = GEN_REGS_CACHE_LEN - 1;
 const PARENT_GEN_MRU_LEN: usize = 8;
 const ACTIVE_GEN_STACK_LEN: usize = 64;
-const INTERNAL_YS_POOL_LEN: usize = 32;
-const INTERNAL_YS_TAG_LEN: usize = 64;
+const INTERNAL_YS_POOL_LEN: usize = 64;
+const INTERNAL_YS_TAG_LEN: usize = 256;
 const INTERNAL_YS_TAG_MASK: usize = INTERNAL_YS_TAG_LEN - 1;
-const GEN_REGS_POOL_CAP: usize = 32;
+const GEN_REGS_POOL_CAP: usize = 64;
 const GEN_REGS_MAX_RETAIN_CAP: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -2153,7 +2206,24 @@ impl InternalYsPool {
     }
 }
 
-const FAST_YS_SLOTS_LEN: usize = 4;
+const FAST_YS_SLOTS_LEN: usize = 16;
+
+/// Lock-free conservative bitmap marking chunk indices (`chunk_idx & 1023`) whose compiled
+/// sync generator contains `Op::YieldStar`. Lets non-`yield*` 1-deep generators skip
+/// `ActiveGenRootGuard` TLS writes completely while staying 100% sound across VMs.
+static GEN_HAS_YS_BITS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+#[inline(always)]
+fn mark_gen_chunk_has_yield_star(chunk_idx: usize) {
+    let idx = chunk_idx & 1023;
+    GEN_HAS_YS_BITS[idx >> 6].fetch_or(1u64 << (idx & 63), Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn gen_chunk_may_have_yield_star(chunk_idx: usize) -> bool {
+    let idx = chunk_idx & 1023;
+    (GEN_HAS_YS_BITS[idx >> 6].load(Ordering::Relaxed) & (1u64 << (idx & 63))) != 0
+}
 
 #[derive(Clone, Copy)]
 struct StampCache {
@@ -2174,10 +2244,32 @@ impl StampCache {
     };
 }
 
+/// Refresh cached VM fast-header pointers whenever ANY backing storage vector reallocated
+/// (including `overflow_headers_ptr`, `array_headers_ptr`, `upvalues_ptr`, `regs_ptr`,
+/// `closure_headers_ptr`, `global_slots_ptr` — prevents stale-pointer SIGSEGV on nested JIT /
+/// generator resume after free-list reuse grows overflow/array/closure headers).
+#[inline(always)]
+fn sync_jit_ptrs_if_stale(vm: &mut Vm) {
+    if vm.objects_ptr != vm.heap.objects.as_ptr()
+        || vm.objects_len != vm.heap.objects.len()
+        || vm.strings_ptr != vm.heap.strings.as_ptr()
+        || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
+        || vm.array_headers_ptr != vm.heap.array_headers.as_ptr()
+        || vm.upvalues_ptr as *const _ != vm.heap.upvalues.as_ptr()
+        || vm.regs_ptr as *const _ != vm.regs.as_ptr()
+        || vm.closure_headers_ptr != vm.heap.closure_headers.as_ptr()
+        || vm.global_slots_ptr != vm.global_slots.as_ptr()
+    {
+        vm.sync_jit_ptrs();
+    }
+}
+
 struct GenHotTls {
     active_root_oid: u32,
     pending_ys_bits: u64,
     stamp_cache: StampCache,
+    fast_ys_stamp: u64,
+    fast_ys_len: usize,
     fast_ys_slots: [ActiveYsTag; FAST_YS_SLOTS_LEN],
     active_ys_tags: [ActiveYsTag; INTERNAL_YS_TAG_LEN],
 }
@@ -2187,6 +2279,8 @@ impl GenHotTls {
         active_root_oid: INVALID_OBJ,
         pending_ys_bits: Value::EMPTY.bits(),
         stamp_cache: StampCache::EMPTY,
+        fast_ys_stamp: 0,
+        fast_ys_len: 0,
         fast_ys_slots: [ActiveYsTag::EMPTY; FAST_YS_SLOTS_LEN],
         active_ys_tags: [ActiveYsTag::EMPTY; INTERNAL_YS_TAG_LEN],
     };
@@ -2216,27 +2310,37 @@ impl GenHotTls {
         stamp
     }
 
+    /// O(1) LIFO pop of ANY completed non-escaping internal `yield*` child within the same
+    /// `(vm_id, ckpt_epoch, gc_gen, proto_epoch)` `stamp` (allows cross-root reuse in lockstep
+    /// multi-generator pipelines like `compose -> parse -> lex`!).
     #[inline(always)]
-    fn pop_fast_slot(&mut self, root_oid: u32, stamp: u64) -> Option<ActiveYsTag> {
-        for slot in &mut self.fast_ys_slots {
-            let f = *slot;
-            if f.oid != INVALID_OBJ && f.owner_root_oid == root_oid && f.stamp == stamp {
-                *slot = ActiveYsTag::EMPTY;
-                return Some(f);
-            }
+    fn pop_fast_slot(&mut self, stamp: u64) -> Option<ActiveYsTag> {
+        if self.fast_ys_stamp == stamp && self.fast_ys_len > 0 {
+            self.fast_ys_len -= 1;
+            let f = self.fast_ys_slots[self.fast_ys_len];
+            self.fast_ys_slots[self.fast_ys_len] = ActiveYsTag::EMPTY;
+            return Some(f);
         }
         None
     }
 
+    /// O(1) LIFO push into `fast_ys_slots` within the same `stamp`; if full (`16` slots),
+    /// ring-evicts the oldest entry (`slot 0`) so it spills cleanly to `INTERNAL_YS_POOL`.
     #[inline(always)]
-    fn push_fast_slot(&mut self, tag: ActiveYsTag, stamp: u64) -> bool {
-        for slot in &mut self.fast_ys_slots {
-            if slot.oid == INVALID_OBJ || slot.stamp != stamp {
-                *slot = tag;
-                return true;
-            }
+    fn push_fast_slot(&mut self, tag: ActiveYsTag, stamp: u64) -> Option<ActiveYsTag> {
+        if self.fast_ys_stamp != stamp {
+            self.fast_ys_stamp = stamp;
+            self.fast_ys_len = 0;
         }
-        false
+        if self.fast_ys_len < FAST_YS_SLOTS_LEN {
+            self.fast_ys_slots[self.fast_ys_len] = tag;
+            self.fast_ys_len += 1;
+            return None;
+        }
+        let evicted = self.fast_ys_slots[0];
+        self.fast_ys_slots.copy_within(1..FAST_YS_SLOTS_LEN, 0);
+        self.fast_ys_slots[FAST_YS_SLOTS_LEN - 1] = tag;
+        Some(evicted)
     }
 }
 
@@ -2409,7 +2513,7 @@ fn alloc_sync_gen_for_yield_star(
                 let r = tls.active_root_oid;
                 if r != INVALID_OBJ {
                     let st = tls.stamp_for(vm_ref);
-                    let f = tls.pop_fast_slot(r, st);
+                    let f = tls.pop_fast_slot(st);
                     (r, st, f)
                 } else {
                     (INVALID_OBJ, 0, None)
@@ -2419,11 +2523,11 @@ fn alloc_sync_gen_for_yield_star(
             (INVALID_OBJ, 0, None)
         };
 
-        // Fast path 0 & 1: zero-allocation O(1) in-place reuse of a completed internal `yield*` child!
-        // Fast path 0 checks the 4-entry `fast_ys_slots` inside `GEN_HOT_TLS` (1 TLS access!).
+        // Fast path 0 & 1: zero-allocation O(1) in-place reuse of ANY completed internal `yield*` child
+        // within the same `(vm_id, ckpt_epoch, gc_gen, proto_epoch)` `stamp`!
         if root_oid != INVALID_OBJ {
             let mut reused: Option<(u32, u32)> = None;
-            if let Some(f) = fast_slot_opt {
+            if let Some(mut f) = fast_slot_opt {
                 let oid_u = f.oid as usize;
                 let gid_u = f.gid as usize;
                 if oid_u < vm_ref.heap.objects.len() && gid_u < vm_ref.heap.generators.len() {
@@ -2437,6 +2541,7 @@ fn alloc_sync_gen_for_yield_star(
                         && g.state == GeneratorState::Completed
                         && g.saved_regs.is_empty()
                     {
+                        f.owner_root_oid = root_oid;
                         GEN_HOT_TLS.with(|cell| unsafe {
                             (*cell.get()).active_ys_tags[oid_u & INTERNAL_YS_TAG_MASK] = f;
                         });
@@ -2449,38 +2554,35 @@ fn alloc_sync_gen_for_yield_star(
                     let mut pool = cell.borrow_mut();
                     pool.sync_epoch(vm_id, ckpt_epoch, gc_gen, proto_epoch);
                     let mut found: Option<(u32, u32)> = None;
-                    for i in (0..pool.idle_len).rev() {
-                        let e = pool.idle[i];
-                        if e.owner_root_oid == root_oid {
-                            pool.idle_len -= 1;
-                            pool.idle[i] = pool.idle[pool.idle_len];
-                            let oid_u = e.oid as usize;
-                            let gid_u = e.gid as usize;
-                            if oid_u < vm_ref.heap.objects.len()
-                                && gid_u < vm_ref.heap.generators.len()
+                    while pool.idle_len > 0 {
+                        pool.idle_len -= 1;
+                        let e = pool.idle[pool.idle_len];
+                        let oid_u = e.oid as usize;
+                        let gid_u = e.gid as usize;
+                        if oid_u < vm_ref.heap.objects.len()
+                            && gid_u < vm_ref.heap.generators.len()
+                        {
+                            let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
+                            let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
+                            if obj.kind == ObjKind::Generator
+                                && obj.extra == e.gid
+                                && obj.slot_len == 0
+                                && obj.overflow == NO_OVERFLOW
+                                && obj.flags == 0
+                                && g.state == GeneratorState::Completed
+                                && g.saved_regs.is_empty()
                             {
-                                let obj = unsafe { *vm_ref.heap.objects.get_unchecked(oid_u) };
-                                let g = unsafe { vm_ref.heap.generators.get_unchecked(gid_u) };
-                                if obj.kind == ObjKind::Generator
-                                    && obj.extra == e.gid
-                                    && obj.slot_len == 0
-                                    && obj.overflow == NO_OVERFLOW
-                                    && obj.flags == 0
-                                    && g.state == GeneratorState::Completed
-                                    && g.saved_regs.is_empty()
-                                {
-                                    GEN_HOT_TLS.with(|hcell| unsafe {
-                                        (*hcell.get()).active_ys_tags[oid_u & INTERNAL_YS_TAG_MASK] =
-                                            ActiveYsTag {
-                                                oid: e.oid,
-                                                gid: e.gid,
-                                                owner_root_oid: root_oid,
-                                                stamp,
-                                            };
-                                    });
-                                    found = Some((e.oid, e.gid));
-                                    break;
-                                }
+                                GEN_HOT_TLS.with(|hcell| unsafe {
+                                    (*hcell.get()).active_ys_tags[oid_u & INTERNAL_YS_TAG_MASK] =
+                                        ActiveYsTag {
+                                            oid: e.oid,
+                                            gid: e.gid,
+                                            owner_root_oid: root_oid,
+                                            stamp,
+                                        };
+                                });
+                                found = Some((e.oid, e.gid));
+                                break;
                             }
                         }
                     }
@@ -2661,7 +2763,9 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
             && obj.overflow == NO_OVERFLOW
             && obj.flags == 0
         {
-            // Single `GEN_HOT_TLS` access for stamp + tag check + fast slot push!
+            // Single `GEN_HOT_TLS` access for stamp + tag check + O(1) LIFO fast slot push!
+            // Return 1-byte `u8` (write `evicted` only on rare 16-slot overflow) to keep hot code lean.
+            let mut evicted = ActiveYsTag::EMPTY;
             let state = GEN_HOT_TLS.with(|cell| unsafe {
                 let tls = &mut *cell.get();
                 let stamp = tls.stamp_for(vm);
@@ -2673,7 +2777,7 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
                     && s.stamp == stamp
                 {
                     tls.active_ys_tags[idx] = ActiveYsTag::EMPTY;
-                    if tls.push_fast_slot(
+                    if let Some(ev) = tls.push_fast_slot(
                         ActiveYsTag {
                             oid: child_oid,
                             gid: child_gid as u32,
@@ -2682,9 +2786,10 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
                         },
                         stamp,
                     ) {
-                        2u8
-                    } else {
+                        evicted = ev;
                         1u8
+                    } else {
+                        2u8
                     }
                 } else {
                     0u8
@@ -2694,7 +2799,12 @@ fn recycle_completed_ys_child(vm: &mut Vm, root_oid: u32, child_oid: u32, child_
                 return;
             }
             if state == 1 {
-                recycle_completed_ys_child_pool_cold(vm, root_oid, child_oid, child_gid);
+                recycle_completed_ys_child_pool_cold(
+                    vm,
+                    evicted.owner_root_oid,
+                    evicted.oid,
+                    evicted.gid as usize,
+                );
                 return;
             }
         }
@@ -2752,16 +2862,21 @@ fn flush_internal_ys_pool_for_root(vm: &mut Vm, root_oid: u32) {
     GEN_HOT_TLS.with(|cell| unsafe {
         let tls = &mut *cell.get();
         let stamp = tls.stamp_for(vm);
-        for slot in &mut tls.fast_ys_slots {
-            let f = *slot;
-            if f.oid != INVALID_OBJ {
-                if f.stamp != stamp {
-                    *slot = ActiveYsTag::EMPTY;
-                } else if f.owner_root_oid == root_oid {
-                    *slot = ActiveYsTag::EMPTY;
-                    flushed_gids[n_flushed] = f.gid as usize;
-                    n_flushed += 1;
-                }
+        if tls.fast_ys_stamp != stamp {
+            tls.fast_ys_len = 0;
+            return;
+        }
+        let mut i = 0usize;
+        while i < tls.fast_ys_len {
+            let f = tls.fast_ys_slots[i];
+            if f.owner_root_oid == root_oid {
+                tls.fast_ys_len -= 1;
+                tls.fast_ys_slots[i] = tls.fast_ys_slots[tls.fast_ys_len];
+                tls.fast_ys_slots[tls.fast_ys_len] = ActiveYsTag::EMPTY;
+                flushed_gids[n_flushed] = f.gid as usize;
+                n_flushed += 1;
+            } else {
+                i += 1;
             }
         }
     });
@@ -2943,7 +3058,11 @@ pub(crate) fn register_gen_entry(
     chunk_idx: usize,
     func: BaselineGenFn,
     num_regs: u16,
+    has_yield_star: bool,
 ) -> GenRegToken {
+    if has_yield_star {
+        mark_gen_chunk_has_yield_star(chunk_idx);
+    }
     let vm_id = vm.vm_instance_id;
     let code_key = vm.program.chunks[chunk_idx].code.as_ptr() as usize;
     let fn_addr = func as usize;
@@ -3105,8 +3224,47 @@ fn lookup_gen_entry_cold(
     Some((func, num_regs))
 }
 
-fn orig_gen_native_ptrs() -> (NativeFnPtr, NativeFnPtr) {
+fn orig_gen_native_ptrs(vm: &Vm, sa: Atom) -> (NativeFnPtr, NativeFnPtr) {
     static PTRS: OnceLock<(NativeFnPtr, NativeFnPtr)> = OnceLock::new();
+    if let Some(&ptrs) = PTRS.get() {
+        return ptrs;
+    }
+    if vm.proto_epoch == 1
+        && vm.heap.generator_proto != INVALID_OBJ
+        && vm.heap.iterator_proto != INVALID_OBJ
+    {
+        let gp = vm.heap.generator_proto;
+        let ip = vm.heap.iterator_proto;
+        if !vm.heap.accessors.contains_key(&(gp, atoms::NEXT))
+            && !vm.heap.accessors.contains_key(&(ip, sa))
+        {
+            if let (Some(next_oid), Some(iter_oid)) = (
+                vm.heap
+                    .get_own_prop(gp, atoms::NEXT)
+                    .and_then(Value::as_obj_id),
+                vm.heap.get_own_prop(ip, sa).and_then(Value::as_obj_id),
+            ) {
+                if let (Some(next_obj), Some(iter_obj)) = (
+                    vm.heap.objects.get(next_oid as usize),
+                    vm.heap.objects.get(iter_oid as usize),
+                ) {
+                    if next_obj.kind == ObjKind::NativeFn
+                        && next_obj.extra != NO_EXTRA
+                        && iter_obj.kind == ObjKind::NativeFn
+                        && iter_obj.extra != NO_EXTRA
+                    {
+                        if let (Some(nf), Some(itf)) = (
+                            vm.heap.native_fns.get(next_obj.extra as usize),
+                            vm.heap.native_fns.get(iter_obj.extra as usize),
+                        ) {
+                            let pair = (nf.func, itf.func);
+                            return *PTRS.get_or_init(|| pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
     *PTRS.get_or_init(|| {
         let mut tmp = Vm::new();
         let next_oid = tmp
@@ -3166,9 +3324,9 @@ fn check_gen_protos_clean_cold(
     if vm.heap.get_proto(gen_proto) != iter_proto {
         return None;
     }
-    let (orig_next_fn, orig_iter_fn) = orig_gen_native_ptrs();
     let sym_id = vm.well_known_symbol_id("iterator")?;
     let sa = vm.symbol_key_atom(sym_id);
+    let (orig_next_fn, orig_iter_fn) = orig_gen_native_ptrs(vm, sa);
 
     let no_gen_meta_accessors = vm.heap.accessors.is_empty()
         || !vm
@@ -3881,24 +4039,24 @@ pub extern "C" fn baseline_gen_fused_inline_yield(
     };
 
     // Single `GEN_HOT_TLS` access: drains `pending_ys_bits` AND pops a recycled `(oid, gid)` from
-    // `fast_ys_slots` (hits ~99.9% of `yield*` yields with ZERO heap alloc, ZERO `RefCell`, 1 TLS hit!).
-    let (nested_ys_bits, popped_fast) = GEN_HOT_TLS.with(|hcell| unsafe {
+    // `fast_ys_slots` (cross-root LIFO reuse within same `stamp` -> hits ~99.9% of `yield*` yields!).
+    let (nested_ys_bits, root_oid, popped_fast) = GEN_HOT_TLS.with(|hcell| unsafe {
         let tls = &mut *hcell.get();
         let nb = tls.pending_ys_bits;
         if nb != Value::EMPTY.bits() {
             tls.pending_ys_bits = Value::EMPTY.bits();
         }
+        let r = tls.active_root_oid;
         let popped = if vm_ref.heap.max_heap_bytes == 0
             && saved_upvalues.is_empty()
-            && tls.active_root_oid != INVALID_OBJ
+            && r != INVALID_OBJ
         {
-            let root_oid = tls.active_root_oid;
             let stamp = tls.stamp_for(vm_ref);
-            tls.pop_fast_slot(root_oid, stamp)
+            tls.pop_fast_slot(stamp)
         } else {
             None
         };
-        (nb, popped)
+        (nb, r, popped)
     });
     let yield_star_iter = if nested_ys_bits != Value::EMPTY.bits() {
         Some(Value::from_bits(nested_ys_bits))
@@ -3907,7 +4065,7 @@ pub extern "C" fn baseline_gen_fused_inline_yield(
     };
 
     let child_oid = 'alloc_oid: {
-        if let Some(f) = popped_fast {
+        if let Some(mut f) = popped_fast {
             let oid_u = f.oid as usize;
             let gid_u = f.gid as usize;
             if oid_u < vm_ref.heap.objects.len() && gid_u < vm_ref.heap.generators.len() {
@@ -3921,6 +4079,7 @@ pub extern "C" fn baseline_gen_fused_inline_yield(
                     && g.state == GeneratorState::Completed
                     && g.saved_regs.is_empty()
                 {
+                    f.owner_root_oid = root_oid;
                     let shape = cell.child_gen_shape;
                     unsafe {
                         vm_ref.heap.objects.get_unchecked_mut(oid_u).shape = shape;
@@ -4315,12 +4474,7 @@ fn baseline_gen_call_yield_star_inner(
 
                         match out_status {
                             GEN_STATUS_RETURN => {
-                                if vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
-                                    || vm_ref.objects_len != vm_ref.heap.objects.len()
-                                    || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
-                                {
-                                    vm_ref.sync_jit_ptrs();
-                                }
+                                sync_jit_ptrs_if_stale(vm_ref);
                                 unsafe {
                                     *status_and_argc = FUSED_YS_DONE as u64;
                                 }
@@ -4354,12 +4508,10 @@ fn baseline_gen_call_yield_star_inner(
                                     yield_star_iter,
                                     true,
                                 );
-                                if did_alloc
-                                    || vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
-                                    || vm_ref.objects_len != vm_ref.heap.objects.len()
-                                    || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
-                                {
+                                if did_alloc {
                                     vm_ref.sync_jit_ptrs();
+                                } else {
+                                    sync_jit_ptrs_if_stale(vm_ref);
                                 }
                                 let child_val = Value::from_obj_id(child_oid);
                                 let agid = vm_ref.jit_active_gen_gid as usize;
@@ -4380,12 +4532,7 @@ fn baseline_gen_call_yield_star_inner(
                                 return ret_bits;
                             }
                             GEN_STATUS_TAIL_YIELD => {
-                                if vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
-                                    || vm_ref.objects_len != vm_ref.heap.objects.len()
-                                    || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
-                                {
-                                    vm_ref.sync_jit_ptrs();
-                                }
+                                sync_jit_ptrs_if_stale(vm_ref);
                                 if pending_ys_bits != Value::EMPTY.bits() {
                                     let child_val = Value::from_bits(pending_ys_bits);
                                     let agid = vm_ref.jit_active_gen_gid as usize;
@@ -4588,12 +4735,7 @@ pub extern "C" fn baseline_gen_yield_star(
                                 match out_status {
                                     GEN_STATUS_RETURN => {
                                         vm_ref.heap.generators[child_gid].clear_state();
-                                        if vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
-                                            || vm_ref.objects_len != vm_ref.heap.objects.len()
-                                            || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
-                                        {
-                                            vm_ref.sync_jit_ptrs();
-                                        }
+                                        sync_jit_ptrs_if_stale(vm_ref);
                                         unsafe {
                                             *status_out = YS_STATUS_DONE;
                                         }
@@ -4611,12 +4753,7 @@ pub extern "C" fn baseline_gen_yield_star(
                                             parent_regs_ptr,
                                             Value::from_obj_id(child_oid),
                                         );
-                                        if vm_ref.objects_ptr != vm_ref.heap.objects.as_ptr()
-                                            || vm_ref.objects_len != vm_ref.heap.objects.len()
-                                            || vm_ref.strings_ptr != vm_ref.heap.strings.as_ptr()
-                                        {
-                                            vm_ref.sync_jit_ptrs();
-                                        }
+                                        sync_jit_ptrs_if_stale(vm_ref);
                                         unsafe {
                                             *status_out = YS_STATUS_YIELD;
                                         }
@@ -4804,6 +4941,44 @@ enum GenChainIterOut {
 /// - Multi-deep `yield*` chain stepper (`try_step_gen_chain_multi`) when `yield_star_iter.is_some()`
 ///   (e.g. `Lexer.lex -> parseNext -> parseDocument -> pushCount` in `yaml.mjs`), resuming parents
 ///   directly in `BaselineGenFn` without touching `Vm::exec_loop` or allocating `{ value, done }`!
+#[cold]
+fn finish_gen_chain_baseline_cold(
+    vm: &mut Vm,
+    root_oid: u32,
+    root_gid: usize,
+    out_status: u32,
+    out_pc: u32,
+    may_ys: bool,
+) -> Option<GenChainIterOut> {
+    match out_status {
+        GEN_STATUS_RETURN => {
+            unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
+            if may_ys {
+                flush_internal_ys_pool_for_root(vm, root_oid);
+            }
+            let buf = std::mem::take(&mut vm.heap.generators[root_gid].saved_regs);
+            INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
+            sync_jit_ptrs_if_stale(vm);
+            Some(GenChainIterOut::Done)
+        }
+        GEN_STATUS_BAILOUT => {
+            let g = unsafe { vm.heap.generators.get_unchecked_mut(root_gid) };
+            g.state = GeneratorState::SuspendedYield;
+            g.pc = out_pc as usize;
+            g.yield_dst = u16::MAX;
+            None
+        }
+        _ => {
+            unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
+            if may_ys {
+                flush_internal_ys_pool_for_root(vm, root_oid);
+            }
+            vm.sync_jit_ptrs();
+            Some(GenChainIterOut::Exception)
+        }
+    }
+}
+
 #[inline]
 fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -> Option<GenChainIterOut> {
     if root_obj.extra == NO_EXTRA
@@ -4915,7 +5090,13 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
     vm.jit_depth += 1;
     vm.jit_stats.jit_entry_calls += 1;
 
-    let _root_guard = ActiveGenRootGuard::enter(root_oid);
+    // Skip `ActiveGenRootGuard` TLS enter+drop completely for chunks with zero `Op::YieldStar`!
+    let may_ys = gen_chunk_may_have_yield_star(root_chunk);
+    let _root_guard = if may_ys {
+        Some(ActiveGenRootGuard::enter(root_oid))
+    } else {
+        None
+    };
     let mut out_pc: u32 = resume_pc;
     let mut out_dst: u16 = u16::MAX;
     let mut out_status: u32 = GEN_STATUS_BAILOUT;
@@ -4936,47 +5117,15 @@ fn try_step_gen_chain_baseline(vm: &mut Vm, root_oid: u32, root_obj: JsObject) -
     vm.jit_closure_obj = prev_cobj;
     vm.jit_closure_uv_ptr = prev_uv;
 
-    match out_status {
-        GEN_STATUS_YIELD => {
-            let g = unsafe { vm.heap.generators.get_unchecked_mut(root_gid) };
-            g.state = GeneratorState::SuspendedYield;
-            g.pc = out_pc as usize;
-            g.yield_dst = out_dst;
-            if vm.objects_ptr != vm.heap.objects.as_ptr()
-                || vm.objects_len != vm.heap.objects.len()
-                || vm.strings_ptr != vm.heap.strings.as_ptr()
-            {
-                vm.sync_jit_ptrs();
-            }
-            Some(GenChainIterOut::Yield(ret_bits))
-        }
-        GEN_STATUS_RETURN => {
-            unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
-            flush_internal_ys_pool_for_root(vm, root_oid);
-            let buf = std::mem::take(&mut vm.heap.generators[root_gid].saved_regs);
-            INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
-            if vm.objects_ptr != vm.heap.objects.as_ptr()
-                || vm.objects_len != vm.heap.objects.len()
-                || vm.strings_ptr != vm.heap.strings.as_ptr()
-            {
-                vm.sync_jit_ptrs();
-            }
-            Some(GenChainIterOut::Done)
-        }
-        GEN_STATUS_BAILOUT => {
-            let g = unsafe { vm.heap.generators.get_unchecked_mut(root_gid) };
-            g.state = GeneratorState::SuspendedYield;
-            g.pc = out_pc as usize;
-            g.yield_dst = u16::MAX;
-            None
-        }
-        _ => {
-            unsafe { vm.heap.generators.get_unchecked_mut(root_gid) }.clear_state();
-            flush_internal_ys_pool_for_root(vm, root_oid);
-            vm.sync_jit_ptrs();
-            Some(GenChainIterOut::Exception)
-        }
+    if out_status == GEN_STATUS_YIELD {
+        let g = unsafe { vm.heap.generators.get_unchecked_mut(root_gid) };
+        g.state = GeneratorState::SuspendedYield;
+        g.pc = out_pc as usize;
+        g.yield_dst = out_dst;
+        sync_jit_ptrs_if_stale(vm);
+        return Some(GenChainIterOut::Yield(ret_bits));
     }
+    finish_gen_chain_baseline_cold(vm, root_oid, root_gid, out_status, out_pc, may_ys)
 }
 
 fn try_step_gen_chain_multi(
@@ -5079,12 +5228,7 @@ fn try_step_gen_chain_multi(
                                     vm.heap.generators.get_unchecked_mut(root_gid).state =
                                         GeneratorState::SuspendedYield;
                                 }
-                                if vm.objects_ptr != vm.heap.objects.as_ptr()
-                                    || vm.objects_len != vm.heap.objects.len()
-                                    || vm.strings_ptr != vm.heap.strings.as_ptr()
-                                {
-                                    vm.sync_jit_ptrs();
-                                }
+                                sync_jit_ptrs_if_stale(vm);
                                 return Some(GenChainIterOut::Yield(ret_bits));
                             }
                             GEN_STATUS_RETURN => {
@@ -5201,12 +5345,7 @@ fn try_step_gen_chain_multi(
                                         rg.state = GeneratorState::SuspendedYield;
                                         rg.pc = r_out_pc as usize;
                                         rg.yield_dst = r_out_dst;
-                                        if vm.objects_ptr != vm.heap.objects.as_ptr()
-                                            || vm.objects_len != vm.heap.objects.len()
-                                            || vm.strings_ptr != vm.heap.strings.as_ptr()
-                                        {
-                                            vm.sync_jit_ptrs();
-                                        }
+                                        sync_jit_ptrs_if_stale(vm);
                                         return Some(GenChainIterOut::Yield(r_ret_bits));
                                     }
                                     GEN_STATUS_RETURN => {
@@ -5227,12 +5366,7 @@ fn try_step_gen_chain_multi(
                                         );
                                         INTERNAL_YS_POOL
                                             .with(|cell| cell.borrow_mut().return_regs_buf(buf));
-                                        if vm.objects_ptr != vm.heap.objects.as_ptr()
-                                            || vm.objects_len != vm.heap.objects.len()
-                                            || vm.strings_ptr != vm.heap.strings.as_ptr()
-                                        {
-                                            vm.sync_jit_ptrs();
-                                        }
+                                        sync_jit_ptrs_if_stale(vm);
                                         return Some(GenChainIterOut::Done);
                                     }
                                     GEN_STATUS_BAILOUT => {
@@ -5372,9 +5506,14 @@ fn try_step_gen_chain_multi(
     }
 
     let _root_guard = ActiveGenRootGuard::enter(root_oid);
+    let prev_cobj = vm.jit_closure_obj;
+    let prev_uv = vm.jit_closure_uv_ptr;
+    let prev_active_gid = vm.jit_active_gen_gid;
+    vm.jit_depth += 1;
+
     let mut cur_was_yield = leaf_was_yield;
     let mut sent_val = Value::UNDEFINED;
-    loop {
+    let outcome = loop {
         let cur_oid = chain_oid[depth - 1];
         let cur_gid = chain_gid[depth - 1];
 
@@ -5399,14 +5538,10 @@ fn try_step_gen_chain_multi(
         };
 
         let cid = unsafe { vm.heap.objects.get_unchecked(closure_obj as usize).extra as usize };
-        let prev_cobj = vm.jit_closure_obj;
-        let prev_uv = vm.jit_closure_uv_ptr;
-        let prev_active_gid = vm.jit_active_gen_gid;
         vm.jit_closure_obj = closure_obj;
         vm.jit_closure_uv_ptr = unsafe { vm.heap.closure_headers.get_unchecked(cid).uv_ptr };
         vm.jit_active_gen_gid = cur_gid as u32;
         vm.pending_exception_bits = 0;
-        vm.jit_depth += 1;
         vm.jit_stats.jit_entry_calls += 1;
 
         let mut out_pc: u32 = resume_pc;
@@ -5424,11 +5559,6 @@ fn try_step_gen_chain_multi(
             )
         };
 
-        vm.jit_depth -= 1;
-        vm.jit_active_gen_gid = prev_active_gid;
-        vm.jit_closure_obj = prev_cobj;
-        vm.jit_closure_uv_ptr = prev_uv;
-
         match out_status {
             GEN_STATUS_YIELD => {
                 {
@@ -5443,13 +5573,8 @@ fn try_step_gen_chain_multi(
                             GeneratorState::SuspendedYield;
                     }
                 }
-                if vm.objects_ptr != vm.heap.objects.as_ptr()
-                    || vm.objects_len != vm.heap.objects.len()
-                    || vm.strings_ptr != vm.heap.strings.as_ptr()
-                {
-                    vm.sync_jit_ptrs();
-                }
-                return Some(GenChainIterOut::Yield(ret_bits));
+                sync_jit_ptrs_if_stale(vm);
+                break Some(GenChainIterOut::Yield(ret_bits));
             }
             GEN_STATUS_RETURN => {
                 // Lean GC-exact clear (handlers/upvalues/finally/args were already verified empty!)
@@ -5467,13 +5592,8 @@ fn try_step_gen_chain_multi(
                     flush_internal_ys_pool_for_root(vm, root_oid);
                     let buf = std::mem::take(&mut vm.heap.generators[cur_gid].saved_regs);
                     INTERNAL_YS_POOL.with(|cell| cell.borrow_mut().return_regs_buf(buf));
-                    if vm.objects_ptr != vm.heap.objects.as_ptr()
-                        || vm.objects_len != vm.heap.objects.len()
-                        || vm.strings_ptr != vm.heap.strings.as_ptr()
-                    {
-                        vm.sync_jit_ptrs();
-                    }
-                    return Some(GenChainIterOut::Done);
+                    sync_jit_ptrs_if_stale(vm);
+                    break Some(GenChainIterOut::Done);
                 }
                 let parent_gid = chain_gid[depth - 1];
                 let parent_non_empty =
@@ -5501,7 +5621,7 @@ fn try_step_gen_chain_multi(
                     for &pgid in &chain_gid[..depth] {
                         vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
                     }
-                    return None;
+                    break None;
                 };
                 {
                     let pg = unsafe { vm.heap.generators.get_unchecked_mut(parent_gid) };
@@ -5523,11 +5643,11 @@ fn try_step_gen_chain_multi(
                 // if it was an internal non-escaping `yield*` child -> recycle immediately!
                 recycle_completed_ys_child(vm, root_oid, cur_oid, cur_gid);
                 let int_now = unsafe { (*vm.interrupt_word_ptr).load(Ordering::Relaxed) };
-                if should_bail_gen_for_gc(vm, 0) || int_now != 0 {
+                if should_bail_gen_for_gc(vm, 1) || int_now != 0 {
                     for &pgid in &chain_gid[..depth] {
                         vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
                     }
-                    return None;
+                    break None;
                 }
                 cur_fn = next_fn;
                 cur_num_regs = next_num_regs;
@@ -5544,7 +5664,7 @@ fn try_step_gen_chain_multi(
                 for &pgid in &chain_gid[..depth - 1] {
                     vm.heap.generators[pgid].state = GeneratorState::SuspendedYield;
                 }
-                return None;
+                break None;
             }
             _ => {
                 // GEN_STATUS_EXCEPTION: all frames in `chain[..depth]` have empty `saved_handlers`
@@ -5554,10 +5674,16 @@ fn try_step_gen_chain_multi(
                 }
                 flush_internal_ys_pool_for_root(vm, root_oid);
                 vm.sync_jit_ptrs();
-                return Some(GenChainIterOut::Exception);
+                break Some(GenChainIterOut::Exception);
             }
         }
-    }
+    };
+
+    vm.jit_depth -= 1;
+    vm.jit_active_gen_gid = prev_active_gid;
+    vm.jit_closure_obj = prev_cobj;
+    vm.jit_closure_uv_ptr = prev_uv;
+    outcome
 }
 
 #[inline(always)]
