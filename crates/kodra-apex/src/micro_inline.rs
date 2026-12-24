@@ -246,9 +246,11 @@ pub struct InlineSitePlan {
     /// hot path by fused [`InlineGuard::ReceiverShapeMethod`] dispatch (re-materialized only on
     /// the cold miss path using `fused_get_prop_ic_idx`!).
     pub fused_get_prop_pc: Option<usize>,
-    /// `PropIc` index of `fused_get_prop_pc` (for cold fallback materialization).
+    /// `PropIc` index of `fused_get_prop_pc` (or of `call_pc` itself when `is_getter` is `true`).
     pub fused_get_prop_ic_idx: Option<u16>,
     pub is_method: bool,
+    /// `true` iff `call_pc` is an `Op::GetProp` site inlining a pure prototype getter (`<= 32` ops).
+    pub is_getter: bool,
     pub dst: u16,
     pub fn_reg: u16,
     pub arg_base: u16,
@@ -1641,6 +1643,7 @@ fn plan_sites_recursive(
     max_depth2_callee_ops: usize,
     remaining_budget: &mut usize,
     inlineable_cache: &mut FxHashMap<usize, bool>,
+    getter_summary: &mut GetterSummary,
 ) -> Vec<InlineSitePlan> {
     if depth >= MAX_INLINE_DEPTH
         || *remaining_budget == 0
@@ -1651,16 +1654,36 @@ fn plan_sites_recursive(
     let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
         return Vec::new();
     };
-    // Quick bailout: skip jump-target, loop-span, & `this`-tracking allocs on leaf callees with 0 calls!
-    if !chunk
-        .code
-        .iter()
-        .any(|ins| matches!(ins.op, Op::Call | Op::CallThis))
+    // O(1) bloom-filtered bailout: ZERO jump-target, dominant-shape, or `this`-tracking allocs
+    // unless `chunk` actually has a `Call`/`CallThis` OR a cold `ic.state == 0` `GetProp` whose
+    // atom matches an active `<= 32`-op JS prototype getter in `getter_summary.js_bloom`!
+    let may_have_proto_getters = getter_summary.js_bloom != 0
+        && chunk.code.iter().any(|ins| {
+            ins.op == Op::GetProp
+                && chunk.prop_ics.get(ins.b as usize).is_some_and(|ic| {
+                    ic.state == 0 && (getter_summary.js_bloom & (1u64 << (ic.atom.0 & 63))) != 0
+                })
+        });
+    if !may_have_proto_getters
+        && !chunk
+            .code
+            .iter()
+            .any(|ins| matches!(ins.op, Op::Call | Op::CallThis))
     {
         return Vec::new();
     }
     let is_jump_target = compute_jump_targets(chunk);
-    let is_this_at_pc = if known_this_shape.is_some() {
+    let dom_this_shape = if may_have_proto_getters && known_this_shape.is_none() && !chunk.is_derived_ctor {
+        crate::bb_cse::infer_dominant_origin_shapes(vm, chunk, &is_jump_target).0
+    } else {
+        None
+    };
+    let eff_getter_this_shape = if may_have_proto_getters {
+        known_this_shape.or(dom_this_shape)
+    } else {
+        known_this_shape
+    };
+    let is_this_at_pc = if eff_getter_this_shape.is_some() {
         Some(compute_is_this_reg_at_pc(chunk, &is_jump_target))
     } else {
         None
@@ -1706,6 +1729,8 @@ fn plan_sites_recursive(
     struct PendingSite {
         pc: usize,
         is_method: bool,
+        is_getter: bool,
+        getter_ic_idx: Option<u16>,
         dst: u16,
         fn_reg: u16,
         arg_base: u16,
@@ -1719,6 +1744,62 @@ fn plan_sites_recursive(
 
     let mut pending: Vec<PendingSite> = Vec::new();
     for (pc, &ins) in chunk.code.iter().enumerate() {
+        if ins.op == Op::GetProp {
+            if !may_have_proto_getters {
+                continue;
+            }
+            let Some(ic) = chunk.prop_ics.get(ins.b as usize) else {
+                continue;
+            };
+            // Prototype getters leave `PropIc.state == 0` in the VM; skip already-resolved data ICs
+            // and any atom outside `getter_summary.js_bloom` in 1 bitwise op!
+            if ic.state != 0 || (getter_summary.js_bloom & (1u64 << (ic.atom.0 & 63))) == 0 {
+                continue;
+            }
+            let obj_reg = ins.a;
+            let known_this_for_getter = match (&is_this_at_pc, eff_getter_this_shape) {
+                (Some(tbl), Some(sh_id))
+                    if obj_reg < 64 && (tbl[pc] & (1u64 << obj_reg)) != 0 =>
+                {
+                    Some(sh_id)
+                }
+                _ => None,
+            };
+            let cands = discover_getter_candidates(
+                vm,
+                ic.atom,
+                known_this_for_getter,
+                active_chunks,
+                allow_closed_upvalues,
+                inlineable_cache,
+                getter_summary,
+            );
+            if cands.is_empty() {
+                continue;
+            }
+            let max_hits = cands.iter().map(|c| c.feedback_hits).max().unwrap_or(0);
+            let min_callee_ops = cands
+                .iter()
+                .filter_map(|c| vm.program.chunks.get(c.callee_chunk_idx).map(|ch| ch.code.len()))
+                .min()
+                .unwrap_or(usize::MAX);
+            pending.push(PendingSite {
+                pc,
+                is_method: true,
+                is_getter: true,
+                getter_ic_idx: Some(ins.b),
+                dst: ins.dst,
+                fn_reg: ins.dst,
+                arg_base: obj_reg,
+                argc: 0,
+                linked_get: None,
+                cands,
+                max_hits,
+                is_in_loop: in_loop.get(pc).copied().unwrap_or(false),
+                min_callee_ops,
+            });
+            continue;
+        }
         let is_method = match ins.op {
             Op::Call => false,
             Op::CallThis => true,
@@ -1810,6 +1891,8 @@ fn plan_sites_recursive(
         pending.push(PendingSite {
             pc,
             is_method,
+            is_getter: false,
+            getter_ic_idx: None,
             dst,
             fn_reg,
             arg_base,
@@ -1828,6 +1911,7 @@ fn plan_sites_recursive(
         b.max_hits
             .cmp(&a.max_hits)
             .then_with(|| b.is_in_loop.cmp(&a.is_in_loop))
+            .then_with(|| a.is_getter.cmp(&b.is_getter))
             .then_with(|| a.min_callee_ops.cmp(&b.min_callee_ops))
             .then_with(|| a.pc.cmp(&b.pc))
     });
@@ -1839,6 +1923,8 @@ fn plan_sites_recursive(
         let PendingSite {
             pc,
             is_method,
+            is_getter,
+            getter_ic_idx,
             dst,
             fn_reg,
             arg_base,
@@ -1848,12 +1934,25 @@ fn plan_sites_recursive(
             ..
         } = ps;
 
-        // Check whether all branches qualify for fused `GetProp` elimination.
-        let can_fuse_site = is_method
-            && linked_get.is_some_and(|lg| lg.can_fuse && !claimed_get_pcs.contains(&lg.get_pc))
-            && cands
+        if is_getter && claimed_get_pcs.contains(&pc) {
+            continue;
+        }
+
+        // Check whether all branches qualify for fused `GetProp` elimination (or prototype getter).
+        let can_fuse_site = if is_getter {
+            cands
                 .iter()
-                .all(|c| c.from_clean_proto && c.recv_shape.is_some() && c.method_atom.is_some());
+                .all(|c| c.from_clean_proto && c.recv_shape.is_some() && c.method_atom.is_some())
+        } else {
+            is_method
+                && linked_get.is_some_and(|lg| lg.can_fuse && !claimed_get_pcs.contains(&lg.get_pc))
+                && cands
+                    .iter()
+                    .all(|c| c.from_clean_proto && c.recv_shape.is_some() && c.method_atom.is_some())
+        };
+        if is_getter && !can_fuse_site {
+            continue;
+        }
 
         // Build branches tentatively, enforcing budget and `MAX_TOTAL_FRAME_REGS`.
         let mut trial_budget = *remaining_budget;
@@ -1948,6 +2047,7 @@ fn plan_sites_recursive(
                     max_depth2_callee_ops,
                     &mut trial_budget,
                     inlineable_cache,
+                    getter_summary,
                 )
             } else {
                 Vec::new()
@@ -1978,13 +2078,21 @@ fn plan_sites_recursive(
         if branches.is_empty() {
             continue;
         }
+        // Soundness for `bb_cse`: only inline pure read-only prototype getters (`<= 32` ops)!
+        if is_getter && !branches.iter().all(|b| is_pure_getter_branch(vm, b)) {
+            continue;
+        }
 
         // Only fuse `GetProp` if EVERY committed branch uses `ReceiverShapeMethod`!
-        let all_fused_guard = can_fuse_site
+        let all_fused_guard = !is_getter
+            && can_fuse_site
             && branches
                 .iter()
                 .all(|b| matches!(b.guard, InlineGuard::ReceiverShapeMethod { .. }));
-        let (fused_get_prop_pc, fused_get_prop_ic_idx) = if all_fused_guard {
+        let (fused_get_prop_pc, fused_get_prop_ic_idx) = if is_getter {
+            claimed_get_pcs.push(pc);
+            (None, getter_ic_idx)
+        } else if all_fused_guard {
             let lg = linked_get.unwrap();
             claimed_get_pcs.push(lg.get_pc);
             (Some(lg.get_pc), Some(lg.ic_idx))
@@ -1998,6 +2106,7 @@ fn plan_sites_recursive(
             fused_get_prop_pc,
             fused_get_prop_ic_idx,
             is_method,
+            is_getter,
             dst,
             fn_reg,
             arg_base,
@@ -2009,6 +2118,367 @@ fn plan_sites_recursive(
     // Restore ascending `call_pc` order expected by binary search & callers!
     sites.sort_unstable_by_key(|s| s.call_pc);
     sites
+}
+
+/// Resolve `atom` along `shape_id`'s prototype chain to a clean JS `ObjKind::Closure` getter
+/// (`!sh.has_own_accessor`, no own property shadowing `atom`, every prototype `FLAG_IS_PROTO` and
+/// neither `Proxy` nor `ModuleNamespace`).
+fn resolve_proto_getter_closure_clean(vm: &Vm, shape_id: u32, atom: Atom) -> Option<Value> {
+    if vm.heap.accessors.is_empty() {
+        return None;
+    }
+    let sh = vm.heap.shapes.shapes.get(shape_id as usize)?;
+    if sh.has_own_accessor || sh.lookup(atom).is_some() {
+        return None;
+    }
+    let mut cur = sh.proto;
+    let mut depth = 0u32;
+    while cur != INVALID_OBJ && depth < 64 {
+        let pobj = vm.heap.objects.get(cur as usize)?;
+        if (pobj.flags & FLAG_GC_FREE) != 0
+            || (pobj.flags & kodra_vm::FLAG_IS_PROTO) == 0
+            || matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+        {
+            return None;
+        }
+        if let Some(acc) = vm.heap.accessors.get(&(cur, atom)) {
+            let gval = acc.getter?;
+            let goid = gval.as_obj_id()?;
+            let gobj = vm.heap.objects.get(goid as usize)?;
+            if (gobj.flags & FLAG_GC_FREE) != 0 || gobj.kind != ObjKind::Closure {
+                return None;
+            }
+            return Some(gval);
+        }
+        if vm.heap.shapes.get(pobj.shape).lookup(atom).is_some() {
+            return None;
+        }
+        cur = vm.heap.shapes.get(pobj.shape).proto;
+        depth += 1;
+    }
+    None
+}
+
+/// Returns `true` iff `br` (and any depth-2 nested inline inside `br`) is a strictly pure,
+/// non-mutating, non-allocating prototype getter (`<= 32` ops).
+fn is_pure_getter_branch(vm: &Vm, br: &InlineBranch) -> bool {
+    if br.early_exit.is_some() {
+        return false;
+    }
+    let Some(ch) = vm.program.chunks.get(br.callee_chunk_idx) else {
+        return false;
+    };
+    if ch.code.len() > 32 {
+        return false;
+    }
+    for (pc, &ins) in ch.code.iter().enumerate() {
+        match ins.op {
+            Op::Move
+            | Op::LoadUndefined
+            | Op::LoadNull
+            | Op::LoadBool
+            | Op::LoadInt
+            | Op::LoadThis
+            | Op::GetGlobal
+            | Op::GetUpvalue
+            | Op::GetProp
+            | Op::GetElem
+            | Op::GetLength
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::AddIntImm
+            | Op::Inc
+            | Op::Dec
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Ushr
+            | Op::Neg
+            | Op::ToNumber
+            | Op::Not
+            | Op::BitNot
+            | Op::Typeof
+            | Op::Eq
+            | Op::Neq
+            | Op::StrictEq
+            | Op::StrictNeq
+            | Op::Lt
+            | Op::Lte
+            | Op::Gt
+            | Op::Gte
+            | Op::Jump
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue
+            | Op::JumpIfNullish
+            | Op::JumpIfNotNullish
+            | Op::LtJumpFalse
+            | Op::LteJumpFalse
+            | Op::GtJumpFalse
+            | Op::GteJumpFalse
+            | Op::StrictEqJumpFalse
+            | Op::StrictNeqJumpFalse
+            | Op::Return
+            | Op::ReturnUndefined => {}
+            Op::LoadConst => {
+                if !matches!(
+                    ch.consts.get(ins.get_u32() as usize),
+                    Some(Constant::Float(_) | Constant::Str(_))
+                ) {
+                    return false;
+                }
+            }
+            Op::Call | Op::CallThis => {
+                let Some(nsite) = br.nested_site_at_pc(pc) else {
+                    return false;
+                };
+                if !nsite.branches.iter().all(|nb| is_pure_getter_branch(vm, nb)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Per-compile O(1) summary of active `<= 32`-op JS prototype getters in `vm.heap.accessors`
+/// (0 allocations when no JS prototype getters exist, plus memoized shape resolution per atom).
+struct GetterSummary {
+    js_bloom: u64,
+    native_bloom: u64,
+    shape_cache: FxHashMap<Atom, Vec<(u32, Value, usize, Vec<u32>)>>,
+}
+
+impl GetterSummary {
+    fn build(vm: &Vm) -> Self {
+        let mut js_bloom = 0u64;
+        let mut native_bloom = 0u64;
+        if vm.heap.accessors.len() <= 256 {
+            for (&(poid, atom), acc) in &vm.heap.accessors {
+                let Some(gval) = acc.getter else {
+                    continue;
+                };
+                let Some(pobj) = vm.heap.objects.get(poid as usize) else {
+                    continue;
+                };
+                if (pobj.flags & FLAG_GC_FREE) != 0
+                    || (pobj.flags & kodra_vm::FLAG_IS_PROTO) == 0
+                    || matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+                {
+                    continue;
+                }
+                let Some(goid) = gval.as_obj_id() else {
+                    continue;
+                };
+                let Some(gobj) = vm.heap.objects.get(goid as usize) else {
+                    continue;
+                };
+                if (gobj.flags & FLAG_GC_FREE) != 0 {
+                    continue;
+                }
+                let bit = 1u64 << (atom.0 & 63);
+                if gobj.kind == ObjKind::NativeFn {
+                    native_bloom |= bit;
+                } else if gobj.kind == ObjKind::Closure {
+                    if let Some(cd) = vm.heap.closures.get(gobj.extra as usize) {
+                        if vm
+                            .program
+                            .chunks
+                            .get(cd.chunk_idx as usize)
+                            .is_some_and(|ch| ch.code.len() <= 32)
+                        {
+                            js_bloom |= bit;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            js_bloom,
+            native_bloom,
+            shape_cache: FxHashMap::default(),
+        }
+    }
+}
+
+/// Discover `1..=3` clean prototype-getter inline branches for `Op::GetProp` on `atom`.
+fn discover_getter_candidates(
+    vm: &Vm,
+    atom: Atom,
+    known_this_shape: Option<u32>,
+    active_chunks: &[usize],
+    allow_closed_upvalues: bool,
+    inlineable_cache: &mut FxHashMap<usize, bool>,
+    getter_summary: &mut GetterSummary,
+) -> Vec<CandidateBranch> {
+    let mut cands: Vec<CandidateBranch> = Vec::new();
+    // 1. Known / dominant `this` shape (`this.inGenerator`, `this.inAsync`, `this.canAwait`)
+    if let Some(sh_id) = known_this_shape {
+        if let Some(gval) = resolve_proto_getter_closure_clean(vm, sh_id, atom) {
+            if let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
+                vm,
+                gval,
+                active_chunks,
+                allow_closed_upvalues,
+                inlineable_cache,
+            ) {
+                if vm.program.chunks[cidx].code.len() <= 32 {
+                    push_candidate(
+                        &mut cands,
+                        CandidateBranch {
+                            callee_chunk_idx: cidx,
+                            recv_shape: Some(sh_id),
+                            expected_callee_bits: Some(gval.bits()),
+                            method_atom: Some(atom),
+                            from_clean_proto: true,
+                            closed_uv_ids,
+                            early_exit: None,
+                            feedback_hits: if active_chunks.len() > 1 { u32::MAX } else { 64 },
+                            mru_priority: u8::MAX,
+                        },
+                    );
+                    return cands;
+                }
+            }
+        }
+    }
+
+    // 2. General receiver (`pool.count`, `node.type`): NEVER hijack atoms shared with a built-in
+    //    `NativeFn` getter (`Map.prototype.size`, `Set.prototype.size`, `TypedArray.prototype.length`)
+    //    when receiver shape is unknown — `emit_get_prop` handles built-in `.size` inline in 4 insns!
+    let bit = 1u64 << (atom.0 & 63);
+    if (getter_summary.native_bloom & bit) != 0 {
+        let has_exact_native = vm.heap.accessors.iter().any(|(&(_, a_k), acc)| {
+            a_k == atom
+                && acc
+                    .getter
+                    .and_then(Value::as_obj_id)
+                    .and_then(|id| vm.heap.objects.get(id as usize))
+                    .is_some_and(|o| (o.flags & FLAG_GC_FREE) == 0 && o.kind == ObjKind::NativeFn)
+        });
+        if has_exact_native {
+            return cands;
+        }
+    }
+    if vm.heap.accessors.len() > 256 || vm.heap.shapes.shapes.len() > 8192 {
+        return cands;
+    }
+
+    let cached_entries = getter_summary
+        .shape_cache
+        .entry(atom)
+        .or_insert_with(|| {
+            let mut proto_getters: Vec<(u32, Value, usize, Vec<u32>)> = Vec::new();
+            for (&(poid, a_k), acc) in &vm.heap.accessors {
+                if a_k != atom {
+                    continue;
+                }
+                let Some(pobj) = vm.heap.objects.get(poid as usize) else {
+                    continue;
+                };
+                if (pobj.flags & FLAG_GC_FREE) != 0
+                    || (pobj.flags & kodra_vm::FLAG_IS_PROTO) == 0
+                    || matches!(pobj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
+                {
+                    continue;
+                }
+                let Some(gval) = acc.getter else {
+                    continue;
+                };
+                let Some((cidx, closed_uv_ids)) = extract_inlineable_closure(
+                    vm,
+                    gval,
+                    &[],
+                    allow_closed_upvalues,
+                    inlineable_cache,
+                ) else {
+                    continue;
+                };
+                if vm.program.chunks[cidx].code.len() <= 32 {
+                    proto_getters.push((poid, gval, cidx, closed_uv_ids));
+                    if proto_getters.len() > MAX_INLINE_WAYS {
+                        return Vec::new();
+                    }
+                }
+            }
+            if proto_getters.is_empty() {
+                return Vec::new();
+            }
+            // Fast O(shapes) direct `sh.proto` match (1 integer compare per shape, memoized per atom!).
+            let mut matching_shapes: Vec<(u32, usize, Value, usize, Vec<u32>, bool)> = Vec::new();
+            for (sh_idx, sh) in vm.heap.shapes.shapes.iter().enumerate() {
+                if sh.has_own_accessor || sh.proto == INVALID_OBJ {
+                    continue;
+                }
+                // Check direct 1-hop `sh.proto` first before walking deeper chains.
+                let direct_hit = proto_getters.iter().find(|&&(poid, _, _, _)| sh.proto == poid);
+                let resolved = if let Some(&(_, gval, cidx, ref uv_ids)) = direct_hit {
+                    if sh.lookup(atom).is_some() {
+                        None
+                    } else {
+                        Some((gval, cidx, uv_ids.clone()))
+                    }
+                } else if sh.lookup(atom).is_none() {
+                    resolve_proto_getter_closure_clean(vm, sh_idx as u32, atom).and_then(|gv| {
+                        proto_getters
+                            .iter()
+                            .find(|&&(_, pgv, _, _)| pgv == gv)
+                            .map(|&(_, _, cidx, ref uv_ids)| (gv, cidx, uv_ids.clone()))
+                    })
+                } else {
+                    None
+                };
+                if let Some((gval, cidx, uv_ids)) = resolved {
+                    matching_shapes.push((
+                        sh_idx as u32,
+                        sh.prop_order.len(),
+                        gval,
+                        cidx,
+                        uv_ids,
+                        sh.prop_order.is_empty(),
+                    ));
+                }
+            }
+            let has_non_empty = matching_shapes.iter().any(|x| !x.5);
+            if has_non_empty {
+                matching_shapes.retain(|x| !x.5);
+            }
+            if matching_shapes.is_empty() || matching_shapes.len() > MAX_INLINE_WAYS {
+                return Vec::new();
+            }
+            matching_shapes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            matching_shapes
+                .into_iter()
+                .map(|(sh_id, _, gval, cidx, uv_ids, _)| (sh_id, gval, cidx, uv_ids))
+                .collect()
+        })
+        .clone();
+
+    for (rank, (sh_id, gval, cidx, uv_ids)) in cached_entries.into_iter().enumerate() {
+        if active_chunks.contains(&cidx) {
+            continue;
+        }
+        push_candidate(
+            &mut cands,
+            CandidateBranch {
+                callee_chunk_idx: cidx,
+                recv_shape: Some(sh_id),
+                expected_callee_bits: Some(gval.bits()),
+                method_atom: Some(atom),
+                from_clean_proto: true,
+                closed_uv_ids: uv_ids,
+                early_exit: None,
+                feedback_hits: 32,
+                mru_priority: (MAX_INLINE_WAYS - rank) as u8,
+            },
+        );
+    }
+    cands
 }
 
 /// Top-level `O(N)` caller micro-inlining planner (legacy v0.10 defaults: upvalue-free callees,
@@ -2075,6 +2545,7 @@ pub fn plan_caller_inlines_with_config(
     let mut remaining_budget = cfg.max_expanded_ops;
     let active = [caller_chunk_idx];
     let mut inlineable_cache: FxHashMap<usize, bool> = FxHashMap::default();
+    let mut getter_summary = GetterSummary::build(vm);
     let sites = plan_sites_recursive(
         vm,
         caller_chunk_idx,
@@ -2087,6 +2558,7 @@ pub fn plan_caller_inlines_with_config(
         cfg.max_depth2_callee_ops,
         &mut remaining_budget,
         &mut inlineable_cache,
+        &mut getter_summary,
     );
 
     let mut peak_reg = base_frame_regs;

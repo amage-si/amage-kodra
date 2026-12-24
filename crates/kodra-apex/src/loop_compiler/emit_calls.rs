@@ -3202,6 +3202,7 @@ impl<'a> LoopEmitter<'a> {
                     };
                     let req = InlineShapeReq {
                         method_atom,
+                        is_getter: site.is_getter,
                         require_plain_kind,
                         callee_chunk_idx: br.callee_chunk_idx,
                         dynamic_uv: br.dynamic_uv,
@@ -3251,6 +3252,48 @@ impl<'a> LoopEmitter<'a> {
                     self.a.mov_r_imm64(Reg::Rdx, scell_ptr as u64);
                     self.a
                         .call_abs(loop_try_heal_inline_shape as *const () as usize);
+                }
+
+                if site.is_getter {
+                    let gic = site
+                        .fused_get_prop_ic_idx
+                        .expect("getter site must have prop_ic_idx");
+                    let atom = self.active_chunk().prop_ics[gic as usize].atom;
+                    let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
+                    self.load_reg_raw(Reg::Rsi, shifted_arg_base);
+                    if self.may_be_u48(shifted_arg_base) {
+                        self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
+                    }
+                    if self.cold_thunks.inline_miss_prop_thunk != 0 {
+                        let packed_ic = (gic as u32)
+                            | if is_special {
+                                GET_PROP_FLAG_SPECIAL
+                            } else {
+                                0
+                            };
+                        self.a.mov_r_imm32(Reg::Rdx, packed_ic);
+                        self.a.mov_r_imm64(Reg::Rcx, self.site_val(call_pc));
+                        self.a.mov_r_imm32(Reg::R9, atom.0);
+                        self.a.mov_r_imm64(
+                            Reg::R11,
+                            self.cold_thunks.inline_miss_prop_thunk as u64,
+                        );
+                        self.a.call_r(Reg::R11);
+                        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::Ne, self.exc_lbl);
+                    } else {
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_r_imm32(Reg::Rdx, gic as u32);
+                        self.a.mov_r_imm64(Reg::Rcx, self.site_val(call_pc));
+                        self.a.xor32_rr(Reg::R8, Reg::R8);
+                        self.a
+                            .call_abs(loop_get_prop_fill_ic as *const () as usize);
+                        self.reload_objs_ptr();
+                        self.check_exc(Reg::Rax);
+                    }
+                    self.a.jmp(after_inline);
+                    self.a.leave_cold();
+                    return;
                 }
 
                 if let (Some(gpc), Some(gic)) = (site.fused_get_prop_pc, site.fused_get_prop_ic_idx)
@@ -3731,6 +3774,13 @@ impl<'a> LoopEmitter<'a> {
             } else {
                 0
             };
+            let vkeys_off = if !plan.virtual_obj_keys.is_empty() {
+                let off = align_up(cursor, 8);
+                cursor = off + plan.virtual_obj_keys.len() * 32;
+                off
+            } else {
+                0
+            };
             let regs_off = align_up(cursor, 16);
             let frame_bytes = align_frame_8mod16(regs_off + plan.total_frame_regs.max(1) * 8);
             let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
@@ -3779,6 +3829,7 @@ impl<'a> LoopEmitter<'a> {
                 inline_this_off: inline_this_off as i32,
                 split_recv_ptr_off: 0,
                 vmatch_off: 0,
+                vkeys_off: vkeys_off as i32,
                 entry_nt_off: 0,
                 regs_off: regs_off as i32,
                 frame_bytes: frame_bytes as i32,
@@ -3840,6 +3891,9 @@ impl<'a> LoopEmitter<'a> {
                 fused_cca_arena_ptr: std::ptr::null_mut(),
                 fused_cca_arena_idx: 0,
                 fused_cca_arena_len: 0,
+                fused_ms_arena_ptr: std::ptr::null_mut(),
+                fused_ms_arena_idx: 0,
+                fused_ms_arena_len: 0,
                 cse_group_arena_ptr: cse_group_arena.as_mut_ptr(),
                 cse_group_arena_idx: 0,
                 cse_group_arena_len: 32,
@@ -3853,6 +3907,9 @@ impl<'a> LoopEmitter<'a> {
                 str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
                 str_switch_arena_idx: 0,
                 str_switch_arena_len: 0,
+                prop_switch_arena_ptr: std::ptr::null_mut(),
+                prop_switch_arena_idx: 0,
+                prop_switch_arena_len: 0,
                 cold_thunks,
                 callee_hints_cache: &mut state.callee_hints_cache,
                 vm,
