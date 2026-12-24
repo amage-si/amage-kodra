@@ -3180,6 +3180,27 @@ fn owned_prim_to_string(vm: &mut Vm, p: OwnedPrim) -> Result<String, Value> {
 pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
     let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        let (a_neg, b_neg, a_len, b_len) = {
+            let ba = &vm.heap.bigints[aid as usize];
+            let bb = &vm.heap.bigints[bid as usize];
+            (ba.neg, bb.neg, ba.limbs.len(), bb.limbs.len())
+        };
+        if b_len == 0 {
+            return Ok(Value::from_bigint_id(aid));
+        }
+        if a_len == 0 {
+            return Ok(Value::from_bigint_id(bid));
+        }
+        if a_len <= 2 && b_len <= 2 && max_bits >= 128 {
+            let aw = read_u64_limb(&vm.heap.bigints[aid as usize].limbs, 0) as i128;
+            let bw = read_u64_limb(&vm.heap.bigints[bid as usize].limbs, 0) as i128;
+            let sa = if a_neg { -aw } else { aw };
+            let sb = if b_neg { -bw } else { bw };
+            let sum = sa + sb;
+            let neg = sum < 0;
+            let mag = sum.unsigned_abs();
+            return Ok(alloc_u64_result(vm, neg, &[mag as u64, (mag >> 64) as u64]));
+        }
         let res = vm.heap.bigints[aid as usize]
             .add_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
@@ -3232,6 +3253,27 @@ pub(crate) fn bigint_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
 pub(crate) fn bigint_sub(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
     let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        if aid == bid {
+            return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+        }
+        let (a_neg, b_neg, a_len, b_len) = {
+            let ba = &vm.heap.bigints[aid as usize];
+            let bb = &vm.heap.bigints[bid as usize];
+            (ba.neg, bb.neg, ba.limbs.len(), bb.limbs.len())
+        };
+        if b_len == 0 {
+            return Ok(Value::from_bigint_id(aid));
+        }
+        if a_len <= 2 && b_len <= 2 && max_bits >= 128 {
+            let aw = read_u64_limb(&vm.heap.bigints[aid as usize].limbs, 0) as i128;
+            let bw = read_u64_limb(&vm.heap.bigints[bid as usize].limbs, 0) as i128;
+            let sa = if a_neg { -aw } else { aw };
+            let sb = if b_neg { -bw } else { bw };
+            let diff = sa - sb;
+            let neg = diff < 0;
+            let mag = diff.unsigned_abs();
+            return Ok(alloc_u64_result(vm, neg, &[mag as u64, (mag >> 64) as u64]));
+        }
         let res = vm.heap.bigints[aid as usize]
             .sub_checked_limit(&vm.heap.bigints[bid as usize], max_bits);
         return match res {
@@ -3627,6 +3669,16 @@ pub(crate) fn bigint_mul_mod_ids(
     if a_len == 0 || b_len == 0 {
         return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
     }
+    if bid == vm.heap.bigint_one_id
+        || (!b_neg && b_len == 1 && vm.heap.bigints[bid as usize].limbs[0] == 1)
+    {
+        return Ok(Value::from_bigint_id(aid));
+    }
+    if aid == vm.heap.bigint_one_id
+        || (!a_neg && a_len == 1 && vm.heap.bigints[aid as usize].limbs[0] == 1)
+    {
+        return Ok(Value::from_bigint_id(bid));
+    }
     if a_len <= 8
         && b_len <= 8
         && m_len <= 16
@@ -3796,6 +3848,16 @@ pub(crate) fn bigint_mul_ids(vm: &mut Vm, aid: u32, bid: u32) -> Result<Value, V
     };
     if a_len == 0 || b_len == 0 {
         return Ok(Value::from_bigint_id(vm.heap.bigint_zero_id));
+    }
+    if bid == vm.heap.bigint_one_id
+        || (!b_neg && b_len == 1 && vm.heap.bigints[bid as usize].limbs[0] == 1)
+    {
+        return Ok(Value::from_bigint_id(aid));
+    }
+    if aid == vm.heap.bigint_one_id
+        || (!a_neg && a_len == 1 && vm.heap.bigints[aid as usize].limbs[0] == 1)
+    {
+        return Ok(Value::from_bigint_id(bid));
     }
     if a_len <= 8
         && b_len <= 8
@@ -4152,8 +4214,50 @@ pub(crate) fn bigint_mod(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value
 
 #[inline(never)]
 pub(crate) fn bigint_pow(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
+    const POW10_U64: [u64; 20] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
+        100_000_000_000_000,
+        1_000_000_000_000_000,
+        10_000_000_000_000_000,
+        100_000_000_000_000_000,
+        1_000_000_000_000_000_000,
+        10_000_000_000_000_000_000,
+    ];
     let (max_bits, enforced) = effective_max_bigint_bits(vm);
     if let (Some(aid), Some(bid)) = (a.as_bigint_id(), b.as_bigint_id()) {
+        {
+            let ba = &vm.heap.bigints[aid as usize];
+            let bb = &vm.heap.bigints[bid as usize];
+            if bb.is_zero() {
+                return Ok(Value::from_bigint_id(vm.heap.bigint_one_id));
+            }
+            if !bb.neg && bb.limbs.len() == 1 {
+                let exp = bb.limbs[0];
+                if exp == 1 {
+                    return Ok(Value::from_bigint_id(aid));
+                }
+                if !ba.neg && ba.limbs.len() == 1 && ba.limbs[0] == 10 && exp <= 19 {
+                    let v = POW10_U64[exp as usize];
+                    let bits = (64 - v.leading_zeros()) as usize;
+                    if bits <= max_bits {
+                        return Ok(alloc_u64_result(vm, false, &[v]));
+                    }
+                }
+            }
+        }
         if vm.heap.max_heap_bytes != 0 {
             let ba = &vm.heap.bigints[aid as usize];
             let bb = &vm.heap.bigints[bid as usize];

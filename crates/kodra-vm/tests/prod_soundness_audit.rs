@@ -729,3 +729,96 @@ fn test_regexp_jit_self_backref_and_timeout_without_step_cap() {
         );
     }
 }
+
+// ============================================================================
+// P0-10: Local Variable Self-Assignment Clobber (`args = { ...args, k: v }`,
+//        `arr = [...arr, x]`, `x = (o.p += x)`, `x = x++`, `C = class { static x = C.k }`)
+// ============================================================================
+
+#[test]
+fn test_local_self_assign_spread_array_object_class_update_no_clobber() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval(
+            r#"
+            function patchArgs(args, liveWorkspaces) {
+                args = { ...args, workspaces: liveWorkspaces };
+                return args;
+            }
+            function patchObjComputed(obj) {
+                obj = { a: obj.a + 1, [obj.k]: obj.v, ...obj, tag: obj.a };
+                return obj;
+            }
+            function patchArr(arr, extra) {
+                arr = [...arr, extra, ...arr];
+                return arr;
+            }
+            function patchArrHole(arr) {
+                arr = [arr[0], , ...arr];
+                return arr;
+            }
+            function compoundSelf() {
+                let x = 10;
+                const o = { p: 1, q: null };
+                x = (o.p += x);
+                let y = 7;
+                y = (o.q ??= y);
+                let z = 3;
+                z = z++;
+                let s = "5";
+                s = s++;
+                return [x, o.p, y, o.q, z, s];
+            }
+            function classSelf() {
+                let C = { k: "ok", m: "greet" };
+                C = class {
+                    static val = C.k;
+                    [C.m]() { return 42; }
+                };
+                return [C.val, new C().greet()];
+            }
+
+            // Exercise both cold interpreter and hot JIT tiers
+            let ok = true;
+            for (let i = 0; i < 150; i++) {
+                const r = patchArgs({ revision: i, full: true, origin: "core", workspaces: [] }, ["ws1"]);
+                if (r.revision !== i || r.full !== true || r.origin !== "core" || r.workspaces.length !== 1 || r.workspaces[0] !== "ws1") {
+                    ok = false;
+                    break;
+                }
+                const o = patchObjComputed({ a: i, k: "dyn", v: "val" });
+                if (o.a !== i || o.dyn !== "val" || o.tag !== i) {
+                    ok = false;
+                    break;
+                }
+                const a = patchArr([1, 2], i);
+                if (a.length !== 5 || a[0] !== 1 || a[1] !== 2 || a[2] !== i || a[3] !== 1 || a[4] !== 2) {
+                    ok = false;
+                    break;
+                }
+                const h = patchArrHole([9, 8]);
+                if (h.length !== 4 || h[0] !== 9 || (1 in h) || h[2] !== 9 || h[3] !== 8) {
+                    ok = false;
+                    break;
+                }
+                const cs = compoundSelf();
+                if (JSON.stringify(cs) !== "[11,11,7,7,3,5]") {
+                    ok = false;
+                    break;
+                }
+                const cl = classSelf();
+                if (cl[0] !== "ok" || cl[1] !== 42) {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+            "#,
+        )
+        .expect("self-assign eval failed");
+    assert_eq!(
+        res.as_bool(),
+        Some(true),
+        "local self-assignment must never clobber dst before reading RHS subexpressions"
+    );
+}

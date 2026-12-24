@@ -3303,6 +3303,10 @@ fn format_hour_value(hour24: i64, hc: &str) -> (i64, Option<&'static str>) {
     }
 }
 
+fn is_iso_ymd_locale(lang: &str, reg: Option<&str>) -> bool {
+    matches!((lang, reg), ("en" | "fr", Some("CA")) | ("sv" | "lt", _))
+}
+
 fn push_date_parts(
     parts: &mut Vec<FormatPart>,
     dt: &LocalDateTime,
@@ -3378,6 +3382,36 @@ fn push_date_parts(
                 "weekday",
                 weekday_name(locale, dt.dow as usize, wd),
             ));
+        }
+    } else if !month_is_text && is_iso_ymd_locale(lang, reg) && (year.is_some() || lang != "sv") {
+        // ISO-8601 numeric YMD order (en-CA, fr-CA, sv, sv-SE, lt): YYYY-MM-DD
+        let mut need_sep = false;
+        if let Some(y) = year {
+            parts.push(FormatPart::new("year", format_year_str(dt.year, y, nu)));
+            need_sep = true;
+        }
+        if let Some(m) = month {
+            if need_sep {
+                parts.push(FormatPart::new("literal", "-"));
+            }
+            let style = if year.is_some() && m == "numeric" {
+                "2-digit"
+            } else {
+                m
+            };
+            parts.push(FormatPart::new("month", format_num_field(dt.month, style, nu)));
+            need_sep = true;
+        }
+        if let Some(d) = day {
+            if need_sep {
+                parts.push(FormatPart::new("literal", "-"));
+            }
+            let style = if year.is_some() && d == "numeric" {
+                "2-digit"
+            } else {
+                d
+            };
+            parts.push(FormatPart::new("day", format_num_field(dt.day, style, nu)));
         }
     } else if lang == "en" && !matches!(reg, Some("GB" | "AU")) {
         // US English: MDY
@@ -3632,7 +3666,9 @@ fn format_datetime_parts(ms: f64, cfg: &DateTimeFormatConfig) -> Result<Vec<Form
                 }
                 // "short"
                 _ => {
-                    if lang == "en" && !matches!(reg, Some("GB" | "AU")) {
+                    if is_iso_ymd_locale(lang, reg) {
+                        (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
+                    } else if lang == "en" && !matches!(reg, Some("GB" | "AU")) {
                         (None, Some("2-digit"), Some("numeric"), Some("numeric"))
                     } else if lang == "pt" || lang == "fr" || lang == "it" || lang == "de" || (lang == "en" && matches!(reg, Some("GB" | "AU"))) {
                         (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
@@ -6711,9 +6747,11 @@ fn parse_dtf_config(
         match default_mode {
             "all" => {
                 if !has_date_fields && !has_time_fields {
+                    let pad2 = lang_of(&base_locale) == "pt"
+                        || is_iso_ymd_locale(lang_of(&base_locale), region_of(&base_locale));
                     eff_year = Some("numeric".to_owned());
-                    eff_month = Some(if lang_of(&base_locale) == "pt" { "2-digit" } else { "numeric" }.to_owned());
-                    eff_day = Some(if lang_of(&base_locale) == "pt" { "2-digit" } else { "numeric" }.to_owned());
+                    eff_month = Some(if pad2 { "2-digit" } else { "numeric" }.to_owned());
+                    eff_day = Some(if pad2 { "2-digit" } else { "numeric" }.to_owned());
                     eff_hour = Some("numeric".to_owned());
                     eff_minute = Some("2-digit".to_owned());
                     eff_second = Some("2-digit".to_owned());
@@ -6729,7 +6767,8 @@ fn parse_dtf_config(
             // "date" or constructor default
             _ => {
                 if !has_date_fields && !has_time_fields {
-                    let pt_or_dmy2 = matches!(lang_of(&base_locale), "pt" | "fr" | "de" | "it" | "ru");
+                    let pt_or_dmy2 = matches!(lang_of(&base_locale), "pt" | "fr" | "de" | "it" | "ru")
+                        || is_iso_ymd_locale(lang_of(&base_locale), region_of(&base_locale));
                     eff_year = Some("numeric".to_owned());
                     eff_month = Some(if pt_or_dmy2 { "2-digit" } else { "numeric" }.to_owned());
                     eff_day = Some(if pt_or_dmy2 { "2-digit" } else { "numeric" }.to_owned());

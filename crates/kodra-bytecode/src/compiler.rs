@@ -3178,6 +3178,13 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Returns true if `reg` holds an active local variable (parameter or `let`/`var`/`const`
+    /// binding) that may still be read while compiling subexpressions targeting `dst`.
+    #[inline]
+    fn is_local_reg(&self, reg: u16) -> bool {
+        reg < self.cur().max_local_end && self.cur().locals.iter().any(|l| l.reg == reg)
+    }
+
     /// Compile an expression returning its register without copying if it's already a local!
     fn compile_expr_ref(&mut self, expr: &Expr) -> Result<u16, CompileError> {
         if let ExprKind::Ident(atom) = expr.kind {
@@ -3349,25 +3356,35 @@ impl<'a> Compiler<'a> {
                     }
                     self.cur_mut().emit(Instr::new(Op::NewArray, dst, base, elems.len() as u16));
                 } else {
-                    self.cur_mut().emit(Instr::new(Op::NewArray, dst, 0, 0));
+                    // Guard against clobbering `dst` when it is a live local read inside an
+                    // element or spread expression (e.g. `arr = [...arr, x]`).
+                    let out = if self.is_local_reg(dst) {
+                        self.cur_mut().alloc_reg()
+                    } else {
+                        dst
+                    };
+                    self.cur_mut().emit(Instr::new(Op::NewArray, out, 0, 0));
                     for e in elems {
                         match e {
                             ArrayElem::Hole => {
                                 let u = self.cur_mut().alloc_reg();
                                 self.cur_mut().chunk.skip_jit = true;
                                 self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 5, u, 0, 0));
-                                self.cur_mut().emit(Instr::new(Op::ArrayPush, dst, u, 0));
+                                self.cur_mut().emit(Instr::new(Op::ArrayPush, out, u, 0));
                                 self.cur_mut().free_temps_to(u);
                             }
                             ArrayElem::Expr(ex) => {
                                 let v = self.compile_expr_ref(ex)?;
-                                self.cur_mut().emit(Instr::new(Op::ArrayPush, dst, v, 0));
+                                self.cur_mut().emit(Instr::new(Op::ArrayPush, out, v, 0));
                             }
                             ArrayElem::Spread(ex, _) => {
                                 let v = self.compile_expr_ref(ex)?;
-                                self.cur_mut().emit(Instr::new(Op::ArraySpread, dst, v, 0));
+                                self.cur_mut().emit(Instr::new(Op::ArraySpread, out, v, 0));
                             }
                         }
+                    }
+                    if out != dst {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
                     }
                 }
             }
@@ -3463,7 +3480,14 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 } else {
-                    self.cur_mut().emit(Instr::new(Op::NewObject, dst, 0, 0));
+                    // Guard against clobbering `dst` when it is a live local read inside a
+                    // spread, computed key, or property value (e.g. `args = { ...args, k: v }`).
+                    let out = if self.is_local_reg(dst) {
+                        self.cur_mut().alloc_reg()
+                    } else {
+                        dst
+                    };
+                    self.cur_mut().emit(Instr::new(Op::NewObject, out, 0, 0));
                     for p in props {
                         match p {
                             ObjProp::KeyValue { key, value, shorthand } => {
@@ -3487,9 +3511,9 @@ impl<'a> Compiler<'a> {
                                 };
                                 if is_proto_setter {
                                     let ic = self.cur_mut().add_prop_ic(atoms::PROTO);
-                                    self.cur_mut().emit(Instr::new(Op::SetProp, dst, v, ic));
+                                    self.cur_mut().emit(Instr::new(Op::SetProp, out, v, ic));
                                 } else {
-                                    self.emit_define_prop(dst, key, v)?;
+                                    self.emit_define_prop(out, key, v)?;
                                 }
                             }
                             ObjProp::CoverInit { span, .. } => {
@@ -3512,7 +3536,7 @@ impl<'a> Compiler<'a> {
                                     self.cur_mut().emit(Instr::with_flags(
                                         Op::DefineMethod,
                                         kind_bits,
-                                        dst,
+                                        out,
                                         f,
                                         ic,
                                     ));
@@ -3521,7 +3545,7 @@ impl<'a> Compiler<'a> {
                                     self.cur_mut().emit(Instr::with_flags(
                                         Op::DefineComputedProp,
                                         kind_bits | 8,
-                                        dst,
+                                        out,
                                         k,
                                         f,
                                     ));
@@ -3529,9 +3553,12 @@ impl<'a> Compiler<'a> {
                             }
                             ObjProp::Spread(ex, _) => {
                                 let s = self.compile_expr_ref(ex)?;
-                                self.cur_mut().emit(Instr::new(Op::ObjectSpread, dst, s, 0));
+                                self.cur_mut().emit(Instr::new(Op::ObjectSpread, out, s, 0));
                             }
                         }
+                    }
+                    if out != dst {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
                     }
                 }
             }
@@ -3894,9 +3921,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Logical { op, lhs, rhs } => {
                 // Guard against register clobber when `dst` is a local variable read inside `rhs`
                 // (e.g. `t = h ?? t`, `t = cond || t`, `t = flag && t`).
-                let dst_is_local =
-                    dst < self.cur().max_local_end && self.cur().locals.iter().any(|l| l.reg == dst);
-                let out = if dst_is_local {
+                let out = if self.is_local_reg(dst) {
                     self.cur_mut().alloc_reg()
                 } else {
                     dst
@@ -4352,6 +4377,15 @@ impl<'a> Compiler<'a> {
                 return;
             }
             let loc_reg = loc.reg;
+            if !prefix && dst == loc_reg {
+                // `x = x++`: preserve numeric old value across increment before assigning back.
+                let old = self.cur_mut().alloc_reg();
+                self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, old, loc_reg, 0));
+                self.cur_mut().emit(Instr::new(delta_op, loc_reg, 0, 0));
+                self.cur_mut().emit(Instr::new(Op::Move, dst, old, 0));
+                self.cur_mut().free_temps_to(old);
+                return;
+            }
             if !prefix && dst != loc_reg {
                 self.cur_mut().emit(Instr::with_flags(Op::ToNumber, 1, dst, loc_reg, 0));
             }
@@ -4537,7 +4571,14 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // General compound / logical assignment (evaluate receiver/index once!)
+        // General compound / logical assignment (evaluate receiver/index once!).
+        // Guard against clobbering `dst` when `dst` is a live local read inside `rhs`
+        // (e.g. `x = (obj.p += x)`, `x = (obj.p ??= x)`, `x = (globalVar += x)`).
+        let out = if self.is_local_reg(dst) {
+            self.cur_mut().alloc_reg()
+        } else {
+            dst
+        };
         match &lhs.kind {
             ExprKind::Ident(atom) => {
                 if self.cur().should_check_with(*atom) {
@@ -4551,41 +4592,41 @@ impl<'a> Compiler<'a> {
                     let j_normal = self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, found, 0));
                     let get_ic = self.cur_mut().add_prop_ic(*atom);
                     let set_ic = self.cur_mut().add_prop_ic(*atom);
-                    self.cur_mut().emit(Instr::new(Op::GetProp, dst, wobj, get_ic));
+                    self.cur_mut().emit(Instr::new(Op::GetProp, out, wobj, get_ic));
                     let mut j_short = None;
                     if let Some(bop) = bin_op {
                         let r = self.compile_expr_ref(rhs)?;
-                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, dst, set_ic));
+                        self.cur_mut().emit(Instr::new(bop, out, out, r));
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, out, set_ic));
                     } else {
                         let j = match op {
-                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                             _ => unreachable!(),
                         };
                         j_short = Some(j);
-                        self.compile_expr_with_name(rhs, dst, Some(*atom))?;
-                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, dst, set_ic));
+                        self.compile_expr_with_name(rhs, out, Some(*atom))?;
+                        self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 15, wobj, out, set_ic));
                     }
                     let j_done = self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, 0));
                     let normal_pc = self.cur().current_pc();
                     self.cur_mut().patch_jump(j_normal, normal_pc);
                     // Normal ident compound/logical path (no with lookup needed since not in with!)
-                    self.compile_read_ident_normal(*atom, dst);
+                    self.compile_read_ident_normal(*atom, out);
                     if let Some(bop) = bin_op {
                         let r = self.compile_expr_ref(rhs)?;
-                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                        self.compile_assign_ident(*atom, dst);
+                        self.cur_mut().emit(Instr::new(bop, out, out, r));
+                        self.compile_assign_ident(*atom, out);
                     } else {
                         let j2 = match op {
-                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                             _ => unreachable!(),
                         };
-                        self.compile_expr_with_name(rhs, dst, Some(*atom))?;
-                        self.compile_assign_ident(*atom, dst);
+                        self.compile_expr_with_name(rhs, out, Some(*atom))?;
+                        self.compile_assign_ident(*atom, out);
                         let end2 = self.cur().current_pc();
                         self.cur_mut().patch_jump(j2, end2);
                     }
@@ -4594,22 +4635,25 @@ impl<'a> Compiler<'a> {
                     if let Some(js) = j_short {
                         self.cur_mut().patch_jump(js, done_pc);
                     }
+                    if out != dst {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
+                    }
                     return Ok(());
                 }
-                self.compile_expr_into(lhs, dst)?;
+                self.compile_expr_into(lhs, out)?;
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
-                    self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                    self.compile_assign_ident(*atom, dst);
+                    self.cur_mut().emit(Instr::new(bop, out, out, r));
+                    self.compile_assign_ident(*atom, out);
                 } else {
                     let j = match op {
-                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                         _ => unreachable!(),
                     };
-                    self.compile_expr_with_name(rhs, dst, Some(*atom))?;
-                    self.compile_assign_ident(*atom, dst);
+                    self.compile_expr_with_name(rhs, out, Some(*atom))?;
+                    self.compile_assign_ident(*atom, out);
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
                 }
@@ -4633,24 +4677,24 @@ impl<'a> Compiler<'a> {
                 let obj = self.compile_expr_ref(object)?;
                 let get_ic = self.cur_mut().add_prop_ic(*prop);
                 let set_ic = self.cur_mut().add_prop_ic(*prop);
-                self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, get_ic));
+                self.cur_mut().emit(Instr::new(Op::GetProp, out, obj, get_ic));
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
-                    self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    self.cur_mut().emit(Instr::new(bop, out, out, r));
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                 } else {
                     let j = match op {
-                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                         _ => unreachable!(),
                     };
                     if let Some(name) = esm_inferred {
-                        self.compile_expr_with_name(rhs, dst, Some(name))?;
+                        self.compile_expr_with_name(rhs, out, Some(name))?;
                     } else {
-                        self.compile_expr_into(rhs, dst)?;
+                        self.compile_expr_into(rhs, out)?;
                     }
-                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
                 }
@@ -4660,20 +4704,20 @@ impl<'a> Compiler<'a> {
                 let obj = self.compile_expr_ref(object)?;
                 let get_ic = self.cur_mut().add_prop_ic(mangled);
                 let set_ic = self.cur_mut().add_prop_ic(mangled);
-                self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, get_ic));
+                self.cur_mut().emit(Instr::new(Op::GetProp, out, obj, get_ic));
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
-                    self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    self.cur_mut().emit(Instr::new(bop, out, out, r));
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                 } else {
                     let j = match op {
-                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                         _ => unreachable!(),
                     };
-                    self.compile_expr_into(rhs, dst)?;
-                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                    self.compile_expr_into(rhs, out)?;
+                    self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
                 }
@@ -4683,22 +4727,25 @@ impl<'a> Compiler<'a> {
                     let obj = self.compile_expr_ref(object)?;
                     let get_ic = self.cur_mut().add_prop_ic(prop);
                     let set_ic = self.cur_mut().add_prop_ic(prop);
-                    self.cur_mut().emit(Instr::new(Op::GetProp, dst, obj, get_ic));
+                    self.cur_mut().emit(Instr::new(Op::GetProp, out, obj, get_ic));
                     if let Some(bop) = bin_op {
                         let r = self.compile_expr_ref(rhs)?;
-                        self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                        self.cur_mut().emit(Instr::new(bop, out, out, r));
+                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                     } else {
                         let j = match op {
-                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                            AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                            AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                            AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                             _ => unreachable!(),
                         };
-                        self.compile_expr_into(rhs, dst)?;
-                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, dst, set_ic));
+                        self.compile_expr_into(rhs, out)?;
+                        self.cur_mut().emit(Instr::new(Op::SetProp, obj, out, set_ic));
                         let end = self.cur().current_pc();
                         self.cur_mut().patch_jump(j, end);
+                    }
+                    if out != dst {
+                        self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
                     }
                     return Ok(());
                 }
@@ -4713,20 +4760,20 @@ impl<'a> Compiler<'a> {
                     self.cur_mut().emit(Instr::with_flags(Op::LoadSuperCtor, 21, pk, raw, 0));
                     pk
                 };
-                self.cur_mut().emit(Instr::new(Op::GetElem, dst, obj, idx));
+                self.cur_mut().emit(Instr::new(Op::GetElem, out, obj, idx));
                 if let Some(bop) = bin_op {
                     let r = self.compile_expr_ref(rhs)?;
-                    self.cur_mut().emit(Instr::new(bop, dst, dst, r));
-                    self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, dst));
+                    self.cur_mut().emit(Instr::new(bop, out, out, r));
+                    self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, out));
                 } else {
                     let j = match op {
-                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, dst, 0)),
-                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, dst, 0)),
-                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, dst, 0)),
+                        AssignOp::AndAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfFalse, out, 0)),
+                        AssignOp::OrAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfTrue, out, 0)),
+                        AssignOp::NullishAssign => self.cur_mut().emit(Instr::imm_u32(Op::JumpIfNotNullish, out, 0)),
                         _ => unreachable!(),
                     };
-                    self.compile_expr_into(rhs, dst)?;
-                    self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, dst));
+                    self.compile_expr_into(rhs, out)?;
+                    self.cur_mut().emit(Instr::new(Op::SetElem, obj, idx, out));
                     let end = self.cur().current_pc();
                     self.cur_mut().patch_jump(j, end);
                 }
@@ -4737,6 +4784,9 @@ impl<'a> Compiler<'a> {
                     lhs.span,
                 ));
             }
+        }
+        if out != dst {
+            self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
         }
         Ok(())
     }
@@ -5676,6 +5726,13 @@ impl<'a> Compiler<'a> {
         dst: u16,
         name_override: Option<Atom>,
     ) -> Result<(), CompileError> {
+        // Guard against clobbering `dst` when `dst` is a live local read inside
+        // computed keys, static field initializers, or static blocks (e.g. `C = class { static x = C.k }`).
+        let out = if self.is_local_reg(dst) {
+            self.cur_mut().alloc_reg()
+        } else {
+            dst
+        };
         let has_inst_fields = cls.fields.iter().any(|f| !f.is_static);
         let has_computed_field = cls.fields.iter().any(|f| matches!(f.key, PropKey::Computed(_)));
         let is_derived = cls.super_class.is_some();
@@ -5812,9 +5869,9 @@ impl<'a> Compiler<'a> {
         } else {
             0xFFFF
         };
-        self.cur_mut().emit(Instr::new(Op::CreateClass, dst, ctor_reg, super_reg));
+        self.cur_mut().emit(Instr::new(Op::CreateClass, out, ctor_reg, super_reg));
         if let Some(ir) = inner_cls_reg {
-            self.cur_mut().emit(Instr::new(Op::Move, ir, dst, 0));
+            self.cur_mut().emit(Instr::new(Op::Move, ir, out, 0));
             // `ir` is now initialized before any class method, static field initializer,
             // or static block closure is created or reachable — clear `is_tdz_checked` so
             // methods referencing the class name (e.g. `Lexer.lex`, `new Marked()`) stay
@@ -5826,14 +5883,14 @@ impl<'a> Compiler<'a> {
 
         let proto_reg = self.cur_mut().alloc_reg();
         let proto_ic = self.cur_mut().add_prop_ic(atoms::PROTOTYPE);
-        self.cur_mut().emit(Instr::new(Op::GetProp, proto_reg, dst, proto_ic));
+        self.cur_mut().emit(Instr::new(Op::GetProp, proto_reg, out, proto_ic));
 
         for m in &cls.methods {
             let m_saved = self.cur().next_reg;
             let ci = self.compile_function_ex(&m.func, !m.func.is_generator)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
-            let target = if m.is_static { dst } else { proto_reg };
+            let target = if m.is_static { out } else { proto_reg };
             let kind_bits: u8 = match m.kind {
                 MethodKind::Method => 0,
                 MethodKind::Getter => 1,
@@ -5894,15 +5951,15 @@ impl<'a> Compiler<'a> {
                     let fn_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
                     let this_reg = self.cur_mut().alloc_reg();
-                    self.cur_mut().emit(Instr::new(Op::Move, this_reg, dst, 0));
+                    self.cur_mut().emit(Instr::new(Op::Move, this_reg, out, 0));
                     self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, v, fn_reg, this_reg));
                 } else {
                     self.cur_mut().emit(Instr::new(Op::LoadUndefined, v, 0, 0));
                 }
                 if let Some(fk_reg) = field_key_regs[i] {
-                    self.cur_mut().emit(Instr::new(Op::DefineComputedProp, dst, fk_reg, v));
+                    self.cur_mut().emit(Instr::new(Op::DefineComputedProp, out, fk_reg, v));
                 } else {
-                    self.emit_define_class_field(dst, &f.key, v)?;
+                    self.emit_define_class_field(out, &f.key, v)?;
                 }
             }
         }
@@ -5921,13 +5978,17 @@ impl<'a> Compiler<'a> {
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
             let this_reg = self.cur_mut().alloc_reg();
-            self.cur_mut().emit(Instr::new(Op::Move, this_reg, dst, 0));
+            self.cur_mut().emit(Instr::new(Op::Move, this_reg, out, 0));
             let res_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, res_reg, fn_reg, this_reg));
             self.cur_mut().free_temps_to(fn_reg);
         }
         if has_inner_scope {
             self.cur_mut().end_scope();
+        }
+        if out != dst {
+            self.cur_mut().emit(Instr::new(Op::Move, dst, out, 0));
+            self.cur_mut().free_temps_to(out);
         }
         Ok(())
     }

@@ -551,6 +551,14 @@ const res = {
     dtfNyWin: new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "long", timeStyle: "long" }).format(dWinter),
     dtfEnDef: new Intl.DateTimeFormat("en-US", { timeZone: "UTC" }).format(dSummer),
     dtfPtDef: new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo" }).format(dSummer),
+    dtfEnCaIso: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(dSummer),
+    dtfEnCaDef: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(dWinter),
+    dtfEnCaShort: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", dateStyle: "short" }).format(dWinter),
+    dtfEnCaMed: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", dateStyle: "medium" }).format(dWinter),
+    dtfFrCaIso: new Intl.DateTimeFormat("fr-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(dWinter),
+    dtfFrCaShort: new Intl.DateTimeFormat("fr-CA", { timeZone: "America/Sao_Paulo", dateStyle: "short" }).format(dWinter),
+    dtfSvSeIso: new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(dWinter),
+    dtfSvSeShort: new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short" }).format(dWinter),
     dtfEtcPlus: new Intl.DateTimeFormat("en-US", { timeZone: "Etc/GMT+3", hour: "2-digit", minute: "2-digit", hour12: false }).format(dSummer),
     dtfEtcMinus: new Intl.DateTimeFormat("en-US", { timeZone: "Etc/GMT-3", hour: "2-digit", minute: "2-digit", hour12: false }).format(dSummer),
     dtfLocales: ["es-ES", "fr-FR", "de-DE", "it-IT", "ja-JP", "zh-CN"].map(loc =>
@@ -600,4 +608,50 @@ const res = {
         kodra_out, node_out,
         "Kodra Intl output diverged from Node v26.15.0!"
     );
+}
+
+#[test]
+fn intl_datetime_iso_ymd_locales_en_ca_fr_ca_sv_se() {
+    let out = eval_js(
+        r#"
+        const d1 = new Date("2026-12-24T20:00:00Z");
+        const d2 = new Date("2026-01-05T15:30:00Z");
+        const ymd = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "America/Sao_Paulo",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+        }).format(d1);
+        const parsed = new Date(ymd + "T12:00:00Z").toISOString();
+        JSON.stringify({
+            ymd,
+            parsed,
+            enCaDef: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(d2),
+            enCaShort: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", dateStyle: "short" }).format(d2),
+            enCaMed: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", dateStyle: "medium" }).format(d2),
+            enCaNum: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "numeric", day: "numeric" }).format(d2),
+            enCaMd: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", month: "2-digit", day: "2-digit" }).format(d2),
+            enCaParts: new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(d2),
+            frCaIso: new Intl.DateTimeFormat("fr-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(d2),
+            frCaMed: new Intl.DateTimeFormat("fr-CA", { timeZone: "America/Sao_Paulo", dateStyle: "medium" }).format(d2),
+            svSeIso: new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(d2),
+            svShort: new Intl.DateTimeFormat("sv", { timeZone: "America/Sao_Paulo", dateStyle: "short" }).format(d2),
+        });
+        "#,
+    );
+    assert!(out.contains(r#""ymd":"2026-12-24""#), "got: {out}");
+    assert!(out.contains(r#""parsed":"2026-12-24T12:00:00.000Z""#), "got: {out}");
+    assert!(out.contains(r#""enCaDef":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""enCaShort":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""enCaMed":"Jan 5, 2026""#), "got: {out}");
+    assert!(out.contains(r#""enCaNum":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""enCaMd":"01-05""#), "got: {out}");
+    assert!(
+        out.contains(r#""enCaParts":[{"type":"year","value":"2026"},{"type":"literal","value":"-"},{"type":"month","value":"01"},{"type":"literal","value":"-"},{"type":"day","value":"05"}]"#),
+        "got: {out}"
+    );
+    assert!(out.contains(r#""frCaIso":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""frCaMed":"5 janv. 2026""#), "got: {out}");
+    assert!(out.contains(r#""svSeIso":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""svShort":"2026-01-05""#), "got: {out}");
 }
