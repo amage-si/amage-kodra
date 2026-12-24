@@ -114,31 +114,171 @@ pub enum Cc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
 
-/// Fast linear x86-64 code buffer with label fixups and zero-cost hot/cold section splitting.
+const LABEL_UNBOUND: u32 = u32::MAX;
+const LABEL_COLD_BIT: u32 = 1u32 << 31;
+const LABEL_OFF_MASK: u32 = !LABEL_COLD_BIT;
+
+/// Maximum per-Vec byte capacity retained in the thread-local scratch recycler (128 KiB).
+const ASM_SCRATCH_MAX_BYTES: usize = 128 * 1024;
+const ASM_SCRATCH_SLOTS: usize = 2;
+
+struct AsmScratchBufs {
+    buf: Vec<u8>,
+    cold_buf: Vec<u8>,
+    labels: Vec<u32>,
+    fixups: Vec<(u32, u32)>,
+    cold_fixups: Vec<(u32, u32)>,
+}
+
+thread_local! {
+    static ASM_SCRATCH_POOL: std::cell::RefCell<Vec<AsmScratchBufs>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn recycle_asm_scratch(
+    mut buf: Vec<u8>,
+    mut cold_buf: Vec<u8>,
+    mut labels: Vec<u32>,
+    mut fixups: Vec<(u32, u32)>,
+    mut cold_fixups: Vec<(u32, u32)>,
+) {
+    let _ = ASM_SCRATCH_POOL.try_with(|pool| {
+        if let Ok(mut guard) = pool.try_borrow_mut() {
+            if guard.len() < ASM_SCRATCH_SLOTS {
+                if buf.capacity() > ASM_SCRATCH_MAX_BYTES {
+                    buf = Vec::new();
+                } else {
+                    buf.clear();
+                }
+                if cold_buf.capacity() > ASM_SCRATCH_MAX_BYTES {
+                    cold_buf = Vec::new();
+                } else {
+                    cold_buf.clear();
+                }
+                if labels.capacity() * std::mem::size_of::<u32>() > ASM_SCRATCH_MAX_BYTES {
+                    labels = Vec::new();
+                } else {
+                    labels.clear();
+                }
+                if fixups.capacity() * std::mem::size_of::<(u32, u32)>() > ASM_SCRATCH_MAX_BYTES {
+                    fixups = Vec::new();
+                } else {
+                    fixups.clear();
+                }
+                if cold_fixups.capacity() * std::mem::size_of::<(u32, u32)>()
+                    > ASM_SCRATCH_MAX_BYTES
+                {
+                    cold_fixups = Vec::new();
+                } else {
+                    cold_fixups.clear();
+                }
+                guard.push(AsmScratchBufs {
+                    buf,
+                    cold_buf,
+                    labels,
+                    fixups,
+                    cold_fixups,
+                });
+            }
+        }
+    });
+}
+
+/// Fast linear x86-64 code buffer with compact `u32` label fixups, thread-local scratch buffer
+/// recycling (eliminating per-chunk `malloc`/`free` across all JIT tiers), and zero-cost hot/cold
+/// section splitting.
 ///
 /// Cold stubs emitted between `enter_cold()` and `leave_cold()` are accumulated in `cold_buf`
-/// and appended cleanly after the hot body in `finish()`, keeping hot loops densely packed inside
-/// L1i cache with straight-line fallthrough (zero `jmp done` on hot paths!).
+/// and appended cleanly after the hot body in `finish()` (or copied directly via
+/// [`Assembler::finish_into_exec_mem`]), keeping hot loops densely packed inside L1i cache with
+/// straight-line fallthrough (zero `jmp done` on hot paths!).
 pub struct Assembler {
     buf: Vec<u8>,
     cold_buf: Vec<u8>,
     in_cold: bool,
-    labels: Vec<Option<(bool, usize)>>,
-    fixups: Vec<(usize, Label)>,
-    cold_fixups: Vec<(usize, Label)>,
+    /// Packed label target: `LABEL_UNBOUND` (`u32::MAX`) if unbound, else `(in_cold << 31) | off`.
+    labels: Vec<u32>,
+    /// Hot-section `rel32` fixups: `(patch_pos_u32, label_id_u32)`.
+    fixups: Vec<(u32, u32)>,
+    /// Cold-section `rel32` fixups: `(cold_patch_pos_u32, label_id_u32)`.
+    cold_fixups: Vec<(u32, u32)>,
+}
+
+impl Drop for Assembler {
+    fn drop(&mut self) {
+        if self.cold_buf.capacity() == 0
+            && self.labels.capacity() == 0
+            && self.fixups.capacity() == 0
+            && self.cold_fixups.capacity() == 0
+            && self.buf.capacity() == 0
+        {
+            return;
+        }
+        recycle_asm_scratch(
+            std::mem::take(&mut self.buf),
+            std::mem::take(&mut self.cold_buf),
+            std::mem::take(&mut self.labels),
+            std::mem::take(&mut self.fixups),
+            std::mem::take(&mut self.cold_fixups),
+        );
+    }
 }
 
 impl Assembler {
     pub fn with_capacity(cap: usize) -> Self {
         let est_labels = (cap / 24).max(64);
+        let hot_cap = cap / 2 + 64;
+        let cold_cap = cap + 64;
+        let recycled = ASM_SCRATCH_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut g| g.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut s) = recycled {
+            if s.buf.capacity() < hot_cap {
+                s.buf.reserve(hot_cap);
+            }
+            if s.cold_buf.capacity() < cold_cap {
+                s.cold_buf.reserve(cold_cap);
+            }
+            if s.labels.capacity() < est_labels {
+                s.labels.reserve(est_labels);
+            }
+            if s.fixups.capacity() < est_labels {
+                s.fixups.reserve(est_labels);
+            }
+            if s.cold_fixups.capacity() < est_labels {
+                s.cold_fixups.reserve(est_labels);
+            }
+            return Self {
+                buf: s.buf,
+                cold_buf: s.cold_buf,
+                in_cold: false,
+                labels: s.labels,
+                fixups: s.fixups,
+                cold_fixups: s.cold_fixups,
+            };
+        }
         Self {
-            buf: Vec::with_capacity(cap / 2 + 64),
-            cold_buf: Vec::with_capacity(cap + 64),
+            buf: Vec::with_capacity(hot_cap),
+            cold_buf: Vec::with_capacity(cold_cap),
             in_cold: false,
             labels: Vec::with_capacity(est_labels),
             fixups: Vec::with_capacity(est_labels),
             cold_fixups: Vec::with_capacity(est_labels),
         }
+    }
+
+    /// Clear all emitted bytes, labels, and fixups while retaining allocated buffer capacities
+    /// for zero-`malloc` reuse across consecutive function compilations.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.cold_buf.clear();
+        self.in_cold = false;
+        self.labels.clear();
+        self.fixups.clear();
+        self.cold_fixups.clear();
     }
 
     #[inline(always)]
@@ -166,52 +306,99 @@ impl Assembler {
     #[inline(always)]
     pub fn create_label(&mut self) -> Label {
         let id = self.labels.len();
-        self.labels.push(None);
+        self.labels.push(LABEL_UNBOUND);
         Label(id)
     }
 
     #[inline(always)]
     pub fn bind_label(&mut self, lbl: Label) {
-        debug_assert!(self.labels[lbl.0].is_none(), "label bound twice");
+        debug_assert_eq!(self.labels[lbl.0], LABEL_UNBOUND, "label bound twice");
         let off = if self.in_cold {
-            self.cold_buf.len()
+            (self.cold_buf.len() as u32) | LABEL_COLD_BIT
         } else {
-            self.buf.len()
+            self.buf.len() as u32
         };
-        self.labels[lbl.0] = Some((self.in_cold, off));
+        self.labels[lbl.0] = off;
+    }
+
+    /// Resolve all `rel32` jump and RIP-relative `lea` fixups in-place across `buf` and `cold_buf`
+    /// assuming the final layout `[buf || cold_buf]` where `cold_buf` starts at `cold_base = buf.len()`.
+    #[inline]
+    fn patch_fixups_in_place(&mut self) -> Result<(), String> {
+        debug_assert!(!self.in_cold, "unclosed enter_cold() before finish()");
+        let cold_base = self.buf.len();
+        let labels = self.labels.as_slice();
+        let hot_ptr = self.buf.as_mut_ptr();
+        for &(patch_pos, lbl_id) in &self.fixups {
+            let encoded = unsafe { *labels.get_unchecked(lbl_id as usize) };
+            if encoded == LABEL_UNBOUND {
+                return Err(format!("unbound baseline JIT label {lbl_id}"));
+            }
+            let target = if (encoded & LABEL_COLD_BIT) != 0 {
+                cold_base + (encoded & LABEL_OFF_MASK) as usize
+            } else {
+                encoded as usize
+            };
+            let rel = (target as isize) - ((patch_pos as usize + 4) as isize);
+            let rel32 = i32::try_from(rel)
+                .map_err(|_| format!("baseline JIT branch displacement out of rel32 range: {rel}"))?;
+            unsafe {
+                std::ptr::write_unaligned(hot_ptr.add(patch_pos as usize) as *mut i32, rel32.to_le());
+            }
+        }
+        if !self.cold_fixups.is_empty() {
+            let cold_ptr = self.cold_buf.as_mut_ptr();
+            for &(cold_pos, lbl_id) in &self.cold_fixups {
+                let encoded = unsafe { *labels.get_unchecked(lbl_id as usize) };
+                if encoded == LABEL_UNBOUND {
+                    return Err(format!("unbound baseline JIT label {lbl_id}"));
+                }
+                let target = if (encoded & LABEL_COLD_BIT) != 0 {
+                    cold_base + (encoded & LABEL_OFF_MASK) as usize
+                } else {
+                    encoded as usize
+                };
+                let patch_pos = cold_base + cold_pos as usize;
+                let rel = (target as isize) - ((patch_pos + 4) as isize);
+                let rel32 = i32::try_from(rel).map_err(|_| {
+                    format!("baseline JIT branch displacement out of rel32 range: {rel}")
+                })?;
+                unsafe {
+                    std::ptr::write_unaligned(
+                        cold_ptr.add(cold_pos as usize) as *mut i32,
+                        rel32.to_le(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve all `rel32` jump and RIP-relative `lea` fixups directly in-place and copy
+    /// `[hot_buf || cold_buf]` straight into `exec_mem` without merging `cold_buf` into `buf`
+    /// or allocating an output `Vec<u8>`. Resets `self` on return for immediate scratch reuse!
+    pub fn finish_into_exec_mem(
+        &mut self,
+        exec_mem: &mut crate::exec_mem::ExecMem,
+    ) -> Result<(*const u8, usize), String> {
+        self.patch_fixups_in_place()?;
+        let total = self.buf.len() + self.cold_buf.len();
+        let entry = exec_mem.emit_two_slices(&self.buf, &self.cold_buf)?;
+        self.reset();
+        Ok((entry, total))
     }
 
     /// Resolve all `rel32` jump and RIP-relative `lea` fixups across hot & cold sections and
     /// return the finished code buffer (`[hot_buf || cold_buf]`).
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
-        debug_assert!(!self.in_cold, "unclosed enter_cold() before finish()");
-        let cold_base = self.buf.len();
-        self.buf.extend_from_slice(&self.cold_buf);
-
-        let resolve = |lbl: Label, labels: &[Option<(bool, usize)>]| -> Result<usize, String> {
-            match labels[lbl.0] {
-                Some((false, off)) => Ok(off),
-                Some((true, off)) => Ok(cold_base + off),
-                None => Err(format!("unbound baseline JIT label {}", lbl.0)),
-            }
-        };
-
-        for (patch_pos, lbl) in self.fixups {
-            let target = resolve(lbl, &self.labels)?;
-            let rel = (target as isize) - ((patch_pos + 4) as isize);
-            let rel32 = i32::try_from(rel)
-                .map_err(|_| format!("baseline JIT branch displacement out of rel32 range: {rel}"))?;
-            self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel32.to_le_bytes());
+        self.patch_fixups_in_place()?;
+        if !self.cold_buf.is_empty() {
+            self.buf.reserve_exact(self.cold_buf.len());
+            self.buf.extend_from_slice(&self.cold_buf);
         }
-        for (cold_pos, lbl) in self.cold_fixups {
-            let patch_pos = cold_base + cold_pos;
-            let target = resolve(lbl, &self.labels)?;
-            let rel = (target as isize) - ((patch_pos + 4) as isize);
-            let rel32 = i32::try_from(rel)
-                .map_err(|_| format!("baseline JIT branch displacement out of rel32 range: {rel}"))?;
-            self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel32.to_le_bytes());
-        }
-        Ok(self.buf)
+        // Extract finished `buf`; `Drop` automatically recycles `cold_buf`, `labels`, `fixups`,
+        // and `cold_fixups` into the thread-local scratch pool!
+        Ok(std::mem::take(&mut self.buf))
     }
 
     #[inline(always)]
@@ -316,11 +503,11 @@ impl Assembler {
     #[inline(always)]
     fn record_rel32(&mut self, lbl: Label) {
         if self.in_cold {
-            let pos = self.cold_buf.len();
-            self.cold_fixups.push((pos, lbl));
+            let pos = self.cold_buf.len() as u32;
+            self.cold_fixups.push((pos, lbl.0 as u32));
         } else {
-            let pos = self.buf.len();
-            self.fixups.push((pos, lbl));
+            let pos = self.buf.len() as u32;
+            self.fixups.push((pos, lbl.0 as u32));
         }
         self.emit_i32(0);
     }
@@ -1921,5 +2108,33 @@ mod tests {
         let f_mod: extern "C" fn(i32, i32) -> i64 = unsafe { std::mem::transmute(ptr) };
         assert_eq!(f_mod(100, 17), 15);
         assert_eq!(f_mod(-100, 17), -15);
+
+        // 6. Test `finish_into_exec_mem` + `reset` + hot/cold cross-section label fixups
+        let mut scratch = Assembler::with_capacity(64);
+        for bias in [10i32, 42i32] {
+            let cold = scratch.create_label();
+            let done = scratch.create_label();
+            scratch.mov32_rr(Reg::Rax, Reg::Rdi);
+            scratch.cmp32_ri(Reg::Rax, 0);
+            scratch.jcc(Cc::L, cold);
+            scratch.add32_ri(Reg::Rax, bias);
+            scratch.bind_label(done);
+            scratch.ret();
+            scratch.enter_cold();
+            scratch.bind_label(cold);
+            scratch.mov_r_imm32(Reg::Rax, (bias * 10) as u32);
+            scratch.jmp(done);
+            scratch.leave_cold();
+            let (entry, sz) = scratch.finish_into_exec_mem(&mut mem).unwrap();
+            assert!(sz > 0);
+            let f_hc: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(entry) };
+            assert_eq!(f_hc(5), 5 + bias);
+            assert_eq!(f_hc(-1), bias * 10);
+        }
+        // Unbound label must still return Err cleanly without panicking.
+        let mut bad = Assembler::with_capacity(32);
+        let missing = bad.create_label();
+        bad.jmp(missing);
+        assert!(bad.finish().is_err());
     }
 }

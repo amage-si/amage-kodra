@@ -84,13 +84,27 @@ impl ExecMem {
 
     /// Copy `code` into 16-byte aligned executable memory and return its entry pointer.
     pub fn emit_code(&mut self, code: &[u8]) -> Result<*const u8, String> {
-        let len = code.len().max(1);
+        self.emit_two_slices(code, &[])
+    }
+
+    /// Copy `hot` followed immediately by `cold` into a single 16-byte aligned executable region
+    /// without allocating or merging an intermediate `Vec<u8>`.
+    pub fn emit_two_slices(&mut self, hot: &[u8], cold: &[u8]) -> Result<*const u8, String> {
+        let total = hot.len().checked_add(cold.len()).ok_or_else(|| {
+            "ExecMem slice length overflow".to_string()
+        })?;
+        let len = total.max(1);
         if let Some(last) = self.slabs.last_mut() {
             let aligned = align_up(last.used, FN_ALIGN);
             if aligned.checked_add(len).is_some_and(|end| end <= last.len) {
                 let dst = unsafe { last.ptr.add(aligned) };
                 unsafe {
-                    ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+                    if !hot.is_empty() {
+                        ptr::copy_nonoverlapping(hot.as_ptr(), dst, hot.len());
+                    }
+                    if !cold.is_empty() {
+                        ptr::copy_nonoverlapping(cold.as_ptr(), dst.add(hot.len()), cold.len());
+                    }
                 }
                 last.used = aligned + len;
                 return Ok(dst as *const u8);
@@ -121,7 +135,12 @@ impl ExecMem {
             return Err(format!("mmap({slab_len}) failed for baseline JIT code"));
         }
         unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), mapped, code.len());
+            if !hot.is_empty() {
+                ptr::copy_nonoverlapping(hot.as_ptr(), mapped, hot.len());
+            }
+            if !cold.is_empty() {
+                ptr::copy_nonoverlapping(cold.as_ptr(), mapped.add(hot.len()), cold.len());
+            }
         }
         self.slabs.push(Slab {
             ptr: mapped,

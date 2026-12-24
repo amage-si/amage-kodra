@@ -433,8 +433,11 @@ pub(crate) struct GcScratch {
     pub(crate) match_array_pool: Vec<Vec<Value>>,
     pub(crate) match_array_pool_warmed: bool,
     /// Stash of small cleared `Vec<Value>` buffers displaced when `alloc_array(owned_vec)` reuses a
-    /// `free_arrays` slot, avoiding `libc::free` + subsequent `libc::malloc` on `alloc_array_from_slice`.
+    /// `free_arrays` slot or on `RequestCheckpoint` truncate, avoiding `libc::free` + `libc::malloc`.
     pub(crate) pooled_array_vecs: Vec<Vec<Value>>,
+    /// Stash of small cleared `Vec<Value>` overflow property slot buffers displaced on
+    /// `alloc_overflow` overwrite or `RequestCheckpoint` truncate.
+    pub(crate) pooled_overflow_vecs: Vec<Vec<Value>>,
     /// Stash of small cleared `Vec<u32>` upvalue buffers displaced by `alloc_closure`.
     pub(crate) pooled_uv_vecs: Vec<Vec<u32>>,
     /// 2048-bit (`[u64; 32]`, 256 B) L1-resident extended accessor-atom bloom filter synchronized with `accessors_gen`.
@@ -530,6 +533,7 @@ impl Default for GcScratch {
             match_array_pool: Vec::new(),
             match_array_pool_warmed: false,
             pooled_array_vecs: Vec::new(),
+            pooled_overflow_vecs: Vec::new(),
             pooled_uv_vecs: Vec::new(),
             accessor_atoms_bloom_ext: [0u64; 32],
             accessor_bloom_ext_gen: u64::MAX,
@@ -3713,6 +3717,8 @@ impl Vm {
             ms.match_array_pool_warmed = false;
             ms.pooled_array_vecs.clear();
             ms.pooled_array_vecs.shrink_to_fit();
+            ms.pooled_overflow_vecs.clear();
+            ms.pooled_overflow_vecs.shrink_to_fit();
             ms.pooled_uv_vecs.clear();
             ms.pooled_uv_vecs.shrink_to_fit();
         }
@@ -4123,21 +4129,26 @@ impl Vm {
         }
         let unconstrained_high_churn =
             self.heap.max_heap_bytes == 0 && ms.churn_streak >= 4 && flat_live && total_live >= 6_000;
+        // Low object survival rate (`< 10%`): cap nursery to 262,144 objects (16 MiB = 50% of AMD
+        // EPYC's 32 MiB CCD L3 cache) so high-churn AST/tree/validator working sets stay 100%
+        // L3-resident instead of thrashing 64–128 MiB of `ObjectsArena` across DRAM!
+        let low_obj_survival = live_objects.saturating_mul(10) < freed_objects;
         // Sustained mixed object+string churn (e.g. template/markdown rendering) OR long-running
-        // steady-state churn (`churn_streak >= 24`, e.g. 500k JSON HTTP requests): even with
-        // compact live sets (`< 6_000`), ramping the nursery to 524k cuts GC frequency 3-4x while
-        // keeping short pure-object/pure-string stress micro-loops strictly bounded!
+        // steady-state churn (`churn_streak >= 24`, e.g. 500k JSON HTTP requests): ramp nursery
+        // while staying L3-resident (`<= 327,680` objects ≈ 20 MiB) so GC count stays low without
+        // evicting L3!
         let sustained_mixed_churn = self.heap.max_heap_bytes == 0
             && flat_live
             && ((ms.churn_streak >= 6 && freed_objects >= 16_384 && freed_strings >= 16_384)
                 || ms.churn_streak >= 24);
+        let l3_high_churn_cap = if low_obj_survival { 262_144 } else { 393_216 };
         let churn_nursery = if ms.churn_streak >= 2 {
             if unconstrained_high_churn {
-                let shift = (ms.churn_streak - 1).min(4);
-                (INITIAL_GC_THRESHOLD << shift).min(1_048_576)
+                let shift = (ms.churn_streak - 1).min(3);
+                (INITIAL_GC_THRESHOLD << shift).min(l3_high_churn_cap)
             } else if sustained_mixed_churn {
                 let shift = (ms.churn_streak - 3).min(3);
-                (INITIAL_GC_THRESHOLD << shift).min(524_288)
+                (INITIAL_GC_THRESHOLD << shift).min(327_680)
             } else if total_live >= 6_000 {
                 let shift = (ms.churn_streak - 1).min(2);
                 (INITIAL_GC_THRESHOLD << shift).min(262_144)
@@ -4187,14 +4198,30 @@ impl Vm {
         self.heap.total_freed_strings += freed_strings;
         let growth_mult = if total_freed * 4 < total_live { 4 } else { 3 };
         let free_reuse_cap = if unconstrained_high_churn {
-            1_048_576
+            l3_high_churn_cap
         } else if sustained_mixed_churn {
-            524_288
+            327_680
         } else {
             262_144
         };
         let free_reuse_budget = (self.heap.total_free_objects() * 7 / 8).min(free_reuse_cap);
-        self.gc_threshold = (total_live * growth_mult)
+        let next_expected_minor = self.heap.max_heap_bytes == 0
+            && self.heap.gc_scratch.minor_gc_streak < effective_major_interval
+            && self.heap.str_intern.len()
+                <= self.heap.gc_scratch.last_major_intern_len.saturating_add(8_192);
+        let live_growth_budget = if next_expected_minor
+            && flat_live
+            && total_freed >= total_live
+            && live_objects >= 32_768
+        {
+            // Sticky-mark Minor GC scans O(young) rather than O(total_live): cap the steady-state
+            // Minor nursery so large live sets (e.g. AST/DOM pools) stay L3-resident instead of
+            // multiplying `3 * total_live` into a 64-128 MiB DRAM working set.
+            (total_live * growth_mult).min(l3_high_churn_cap)
+        } else {
+            total_live * growth_mult
+        };
+        self.gc_threshold = live_growth_budget
             .max(churn_nursery)
             .max(free_reuse_budget)
             .max(INITIAL_GC_THRESHOLD);
