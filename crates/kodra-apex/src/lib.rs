@@ -1272,8 +1272,18 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
             }
             kodra_bytecode::Op::GetProp => {
                 let obj_i = ins.a as usize;
-                if !(obj_i < upvalue_regs.len() && upvalue_regs[obj_i]) {
+                let is_uv_obj = obj_i < upvalue_regs.len() && upvalue_regs[obj_i];
+                if !is_uv_obj {
                     non_upvalue_prop_ics += 1;
+                } else if let Some(name) = self_name {
+                    // ESM `.mjs` module-scoped self-recursion reads `mod_env[self_name]` via `GetUpvalue + GetProp`!
+                    if ch
+                        .prop_ics
+                        .get(ins.b as usize)
+                        .is_some_and(|ic| ic.atom == name)
+                    {
+                        calls_self_name = true;
+                    }
                 }
                 if dst_i < upvalue_regs.len() {
                     upvalue_regs[dst_i] = false;
@@ -1548,8 +1558,17 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
             }
             kodra_bytecode::Op::GetProp => {
                 let obj_i = ins.a as usize;
-                if !(obj_i < upvalue_regs.len() && upvalue_regs[obj_i]) {
+                let is_uv_obj = obj_i < upvalue_regs.len() && upvalue_regs[obj_i];
+                if !is_uv_obj {
                     non_upvalue_prop_ics += 1;
+                } else if let Some(name) = self_name {
+                    if ch
+                        .prop_ics
+                        .get(ins.b as usize)
+                        .is_some_and(|ic| ic.atom == name)
+                    {
+                        calls_self_name = true;
+                    }
                 }
                 if dst_i < local_alloc_regs.len() {
                     local_alloc_regs[dst_i] = false;
@@ -1668,7 +1687,7 @@ fn should_upgrade_to_turbo_steady(vm: &Vm, chunk_idx: usize) -> bool {
         && !entry_handler
         && has_alloc_call_arg
         && non_upvalue_prop_ics >= 4;
-    rule1 || rule2
+    (rule1 || rule2) && kodra_turbo::builder::is_chunk_eligible(vm, chunk_idx).is_ok()
 }
 
 #[cfg(test)]

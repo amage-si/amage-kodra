@@ -2156,6 +2156,13 @@ pub struct Accessor {
     pub setter: Option<Value>,
 }
 
+/// Result of a single-pass prototype-chain lookup for either a data property or an accessor.
+pub(crate) enum PropChainLookup {
+    Value(Value),
+    Accessor(Accessor),
+    Missing,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ArrayBufferData {
     pub data: Vec<u8>,
@@ -4216,7 +4223,16 @@ impl Heap {
                     ptr: ov.as_mut_ptr(),
                     len: ov.len(),
                 };
-                self.overflow_slots[idx] = ov;
+                let old = std::mem::replace(&mut self.overflow_slots[idx], ov);
+                if old.capacity() >= 4
+                    && old.capacity() <= 64
+                    && self.gc_scratch.pooled_overflow_vecs.len() < 512
+                    && !(self.max_heap_bytes != 0 && self.oom_triggered)
+                {
+                    let mut recycled = old;
+                    recycled.clear();
+                    self.gc_scratch.pooled_overflow_vecs.push(recycled);
+                }
                 self.overflow_headers[idx] = hdr;
             }
             ov_id
@@ -4260,7 +4276,28 @@ impl Heap {
             }
             ov_id
         } else {
-            let mut ov = elems.to_vec();
+            let mut ov = if let Some(mut pooled) = self.gc_scratch.pooled_overflow_vecs.pop() {
+                pooled.clear();
+                if pooled.capacity() < n {
+                    pooled.reserve(n.max(8));
+                }
+                unsafe {
+                    if n > 0 {
+                        std::ptr::copy_nonoverlapping(elems.as_ptr(), pooled.as_mut_ptr(), n);
+                    }
+                    pooled.set_len(n);
+                }
+                pooled
+            } else {
+                let mut v = Vec::with_capacity(n.max(8));
+                unsafe {
+                    if n > 0 {
+                        std::ptr::copy_nonoverlapping(elems.as_ptr(), v.as_mut_ptr(), n);
+                    }
+                    v.set_len(n);
+                }
+                v
+            };
             let hdr = ArrayHeader {
                 ptr: ov.as_mut_ptr(),
                 len: ov.len(),
@@ -4287,7 +4324,7 @@ impl Heap {
             let dst_cap = self.overflow_slots[dst_idx].capacity();
             if dst_cap < len {
                 self.overflow_slots[dst_idx].clear();
-                self.overflow_slots[dst_idx].reserve(len);
+                self.overflow_slots[dst_idx].reserve(len.max(8));
             }
             unsafe {
                 let base = self.overflow_slots.as_mut_ptr();
@@ -4304,7 +4341,36 @@ impl Heap {
             }
             dst_ov_id
         } else {
-            let mut ov = self.overflow_slots[src_idx].clone();
+            let mut ov = if let Some(mut pooled) = self.gc_scratch.pooled_overflow_vecs.pop() {
+                pooled.clear();
+                if pooled.capacity() < len {
+                    pooled.reserve(len.max(8));
+                }
+                if len > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.overflow_slots[src_idx].as_ptr(),
+                            pooled.as_mut_ptr(),
+                            len,
+                        );
+                        pooled.set_len(len);
+                    }
+                }
+                pooled
+            } else {
+                let mut v = Vec::with_capacity(len.max(8));
+                if len > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            self.overflow_slots[src_idx].as_ptr(),
+                            v.as_mut_ptr(),
+                            len,
+                        );
+                        v.set_len(len);
+                    }
+                }
+                v
+            };
             let hdr = ArrayHeader {
                 ptr: ov.as_mut_ptr(),
                 len: ov.len(),
@@ -4318,6 +4384,7 @@ impl Heap {
 
     #[inline]
     fn alloc_overflow_with_cap(&mut self, cap: usize) -> u32 {
+        let cap = cap.max(8);
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
         }
@@ -4334,7 +4401,15 @@ impl Heap {
             };
             ov_id
         } else {
-            let mut ov = Vec::with_capacity(cap);
+            let mut ov = if let Some(mut pooled) = self.gc_scratch.pooled_overflow_vecs.pop() {
+                pooled.clear();
+                if pooled.capacity() < cap {
+                    pooled.reserve(cap);
+                }
+                pooled
+            } else {
+                Vec::with_capacity(cap)
+            };
             let hdr = ArrayHeader {
                 ptr: ov.as_mut_ptr(),
                 len: 0,
@@ -4834,9 +4909,23 @@ impl Heap {
             id
         } else {
             let mut v = if cap == 0 {
-                Vec::new()
+                if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
+                    pooled.clear();
+                    pooled
+                } else {
+                    Vec::new()
+                }
             } else {
-                Vec::with_capacity(cap)
+                let min_c = cap.max(4);
+                if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop() {
+                    pooled.clear();
+                    if pooled.capacity() < min_c {
+                        pooled.reserve(min_c);
+                    }
+                    pooled
+                } else {
+                    Vec::with_capacity(min_c)
+                }
             };
             let hdr = ArrayHeader {
                 ptr: v.as_mut_ptr(),
@@ -4899,7 +4988,7 @@ impl Heap {
         first_val: Value,
         min_cap: usize,
     ) -> u32 {
-        let cap = min_cap.max(1);
+        let cap = min_cap.max(4);
         if self.max_heap_bytes != 0 {
             self.charge_bytes_cold(40 + cap.saturating_mul(std::mem::size_of::<Value>()));
         }
@@ -4924,7 +5013,16 @@ impl Heap {
             }
             id
         } else {
-            let mut v: Vec<Value> = Vec::with_capacity(cap);
+            let mut v: Vec<Value> = if let Some(mut pooled) = self.gc_scratch.pooled_array_vecs.pop()
+            {
+                pooled.clear();
+                if pooled.capacity() < cap {
+                    pooled.reserve(cap);
+                }
+                pooled
+            } else {
+                Vec::with_capacity(cap)
+            };
             unsafe {
                 v.as_mut_ptr().write(first_val);
                 v.set_len(1);
@@ -4987,7 +5085,7 @@ impl Heap {
                 let old = std::mem::replace(&mut self.arrays[idx], elems);
                 if old.capacity() >= 4
                     && old.capacity() <= 64
-                    && self.gc_scratch.pooled_array_vecs.len() < 256
+                    && self.gc_scratch.pooled_array_vecs.len() < 1024
                     && !(self.max_heap_bytes != 0 && self.oom_triggered)
                 {
                     let mut recycled = old;
@@ -6472,6 +6570,9 @@ impl Heap {
             if ov_idx >= ov.len() {
                 let old_len = ov.len();
                 let new_len = ov_idx + 1;
+                if ov.capacity() < new_len {
+                    ov.reserve(new_len.max(8) - old_len);
+                }
                 ov.resize(new_len, Value::UNDEFINED);
                 self.overflow_headers[ov_id as usize] = ArrayHeader {
                     ptr: ov.as_mut_ptr(),
@@ -6640,6 +6741,36 @@ impl Heap {
         None
     }
 
+    /// Single-pass prototype-chain lookup returning the first matching own accessor or data slot.
+    /// Eliminates double prototype walks (`find_accessor_slow` + `get_prop_chain`) in `Vm::get_elem`
+    /// when a global accessor bloom bit matches a prototype elsewhere in the heap (e.g. `Symbol.toStringTag`).
+    #[inline]
+    pub(crate) fn get_prop_or_accessor_chain(
+        &self,
+        obj_id: u32,
+        key: Atom,
+        check_accessors: bool,
+        check_all_accessors: bool,
+    ) -> PropChainLookup {
+        let mut cur = obj_id;
+        let mut depth = 0;
+        while cur != INVALID_OBJ && depth < 64 {
+            let shape_id = self.objects[cur as usize].shape;
+            let shape = self.shapes.get(shape_id);
+            if check_accessors && (check_all_accessors || shape.may_have_own_accessor(key)) {
+                if let Some(acc) = self.accessors.get(&(cur, key)) {
+                    return PropChainLookup::Accessor(acc.clone());
+                }
+            }
+            if let Some(slot) = shape.lookup(key) {
+                return PropChainLookup::Value(self.get_slot(cur, slot));
+            }
+            cur = shape.proto;
+            depth += 1;
+        }
+        PropChainLookup::Missing
+    }
+
     #[inline]
     pub fn set_proto(&mut self, obj_id: u32, new_proto: u32) {
         self.mark_as_proto(new_proto);
@@ -6740,10 +6871,14 @@ impl Heap {
             self.gc_scratch.match_array_pool.truncate(32);
         }
         shrink_vec(&mut self.gc_scratch.match_array_pool, 32);
-        if self.gc_scratch.pooled_array_vecs.len() > 32 {
-            self.gc_scratch.pooled_array_vecs.truncate(32);
+        if self.gc_scratch.pooled_array_vecs.len() > 128 {
+            self.gc_scratch.pooled_array_vecs.truncate(128);
         }
-        shrink_vec(&mut self.gc_scratch.pooled_array_vecs, 32);
+        shrink_vec(&mut self.gc_scratch.pooled_array_vecs, 128);
+        if self.gc_scratch.pooled_overflow_vecs.len() > 64 {
+            self.gc_scratch.pooled_overflow_vecs.truncate(64);
+        }
+        shrink_vec(&mut self.gc_scratch.pooled_overflow_vecs, 64);
         if self.gc_scratch.pooled_uv_vecs.len() > 32 {
             self.gc_scratch.pooled_uv_vecs.truncate(32);
         }

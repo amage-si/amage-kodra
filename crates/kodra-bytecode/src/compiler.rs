@@ -70,10 +70,22 @@ struct FnCompileOpts<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct InnerArrowUses {
+    uses_arguments: bool,
     uses_this: bool,
     uses_new_target: bool,
     uses_super_prop: bool,
     uses_super_call: bool,
+}
+
+impl InnerArrowUses {
+    #[inline(always)]
+    fn is_saturated(&self, check_args: bool) -> bool {
+        (!check_args || self.uses_arguments)
+            && self.uses_this
+            && self.uses_new_target
+            && self.uses_super_prop
+            && self.uses_super_call
+    }
 }
 
 #[allow(dead_code)]
@@ -928,7 +940,7 @@ impl<'a> Compiler<'a> {
             self.cur_mut().chunk.span = first.span.merge(last.span);
         }
         // If any top-level arrow function captures `this`, capture script `this` into a synthetic local.
-        let arrow_uses = stmts_inner_arrow_uses(stmts, &[]);
+        let arrow_uses = scan_fn_non_arrow_meta(stmts, &[], false);
         if arrow_uses.uses_this {
             let this_atom = self.interner.intern("\x01this");
             let r = self.cur_mut().declare_local(this_atom, false);
@@ -1355,20 +1367,16 @@ impl<'a> Compiler<'a> {
         fc.chunk.param_count = non_rest_count;
         fc.chunk.fn_length = fn_length;
 
-        // Implicit `arguments` binding for non-arrow functions that reference `arguments`
-        // (and don't explicitly bind a parameter named `arguments`).
-        if !func.is_arrow
-            && !params_bind_atom(&func.params, atoms::ARGUMENTS)
-            && uses_arguments_ident(&func.body, &func.params)
-        {
-            fc.chunk.uses_arguments = true;
-            let args_reg = fc.declare_local(atoms::ARGUMENTS, false);
-            fc.emit(Instr::new(Op::LoadArguments, args_reg, 0, 0));
-        }
-
-        // Lexical captures for inner arrow functions (and mutable `this` slot for derived ctors)
+        // Single-pass AST scan for both implicit `arguments` binding and lexical captures of
+        // inner arrow functions (eliminates walking every non-arrow function body twice!).
         if !func.is_arrow {
-            let arrow_uses = stmts_inner_arrow_uses(&func.body, &func.params);
+            let check_args = !params_bind_atom(&func.params, atoms::ARGUMENTS);
+            let arrow_uses = scan_fn_non_arrow_meta(&func.body, &func.params, check_args);
+            if check_args && arrow_uses.uses_arguments {
+                fc.chunk.uses_arguments = true;
+                let args_reg = fc.declare_local(atoms::ARGUMENTS, false);
+                fc.emit(Instr::new(Op::LoadArguments, args_reg, 0, 0));
+            }
             if opts.is_derived_ctor
                 || arrow_uses.uses_this
                 || arrow_uses.uses_super_prop
@@ -6213,223 +6221,37 @@ fn params_bind_atom(params: &[Param], target: Atom) -> bool {
     params.iter().any(|p| pattern_binds_atom(&p.pattern, target))
 }
 
-fn uses_arguments_ident(body: &[Stmt], params: &[Param]) -> bool {
-    for p in params {
-        if let Some(def) = &p.default {
-            if expr_uses_arguments(def) {
-                return true;
-            }
-        }
-        if pattern_exprs_use_arguments(&p.pattern) {
-            return true;
-        }
-    }
-    stmts_use_arguments(body)
-}
-
-fn stmts_use_arguments(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_uses_arguments)
-}
-
-fn stmt_uses_arguments(stmt: &Stmt) -> bool {
-    match &stmt.kind {
-        StmtKind::Empty
-        | StmtKind::Import(_)
-        | StmtKind::ExportNamed(_)
-        | StmtKind::ExportAll(_)
-        | StmtKind::Break(_)
-        | StmtKind::Continue(_) => false,
-        StmtKind::FnDecl(_) => false, // Nested non-arrow function has its own `arguments`
-        StmtKind::Block(ss) => stmts_use_arguments(ss),
-        StmtKind::Expr(e) | StmtKind::Throw(e) => expr_uses_arguments(e),
-        StmtKind::ExportDefault(kind) => match kind {
-            ExportDefaultKind::Expr(e) => expr_uses_arguments(e),
-            ExportDefaultKind::FnDecl(_) => false,
-            ExportDefaultKind::ClassDecl(cls) => class_outer_uses_arguments(cls),
-        },
-        StmtKind::ExportDecl(inner) => stmt_uses_arguments(inner),
-        StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_uses_arguments),
-        StmtKind::VarDecl { decls, .. } => decls.iter().any(|d| {
-            pattern_exprs_use_arguments(&d.pattern)
-                || d.init.as_ref().is_some_and(expr_uses_arguments)
-        }),
-        StmtKind::If { test, consequent, alternate } => {
-            expr_uses_arguments(test)
-                || stmt_uses_arguments(consequent)
-                || alternate.as_deref().is_some_and(stmt_uses_arguments)
-        }
-        StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
-            expr_uses_arguments(test) || stmt_uses_arguments(body)
-        }
-        StmtKind::For { init, test, update, body } => {
-            let init_uses = match init {
-                Some(ForInit::VarDecl(_, decls)) => decls.iter().any(|d| {
-                    pattern_exprs_use_arguments(&d.pattern)
-                        || d.init.as_ref().is_some_and(expr_uses_arguments)
-                }),
-                Some(ForInit::Expr(e)) => expr_uses_arguments(e),
-                None => false,
-            };
-            init_uses
-                || test.as_ref().is_some_and(expr_uses_arguments)
-                || update.as_ref().is_some_and(expr_uses_arguments)
-                || stmt_uses_arguments(body)
-        }
-        StmtKind::ForIn { lhs, rhs, body } | StmtKind::ForOf { lhs, rhs, body, .. } => {
-            let lhs_uses = match lhs {
-                ForLhs::VarDecl(_, pat) => pattern_exprs_use_arguments(pat),
-                ForLhs::Target(e) => expr_uses_arguments(e),
-            };
-            lhs_uses || expr_uses_arguments(rhs) || stmt_uses_arguments(body)
-        }
-        StmtKind::Switch { discriminant, cases } => {
-            expr_uses_arguments(discriminant)
-                || cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_uses_arguments)
-                        || stmts_use_arguments(&c.consequent)
-                })
-        }
-        StmtKind::Try { block, catch, finally } => {
-            stmts_use_arguments(block)
-                || catch.as_ref().is_some_and(|c| {
-                    c.param.as_ref().is_some_and(pattern_exprs_use_arguments)
-                        || stmts_use_arguments(&c.body)
-                })
-                || finally.as_deref().is_some_and(stmts_use_arguments)
-        }
-        StmtKind::Labeled { body, .. } => stmt_uses_arguments(body),
-        StmtKind::With { obj, body } => expr_uses_arguments(obj) || stmt_uses_arguments(body),
-        StmtKind::ClassDecl(cls) => class_outer_uses_arguments(cls),
-    }
-}
-
-fn class_outer_uses_arguments(cls: &Class) -> bool {
-    if cls.super_class.as_deref().is_some_and(expr_uses_arguments) {
-        return true;
-    }
-    for m in &cls.methods {
-        if prop_key_uses_arguments(&m.key) {
-            return true;
-        }
-    }
-    for f in &cls.fields {
-        if prop_key_uses_arguments(&f.key) {
-            return true;
-        }
-        if f.is_static && f.init.as_ref().is_some_and(expr_uses_arguments) {
-            return true;
-        }
-    }
-    false
-}
-
-fn prop_key_uses_arguments(key: &PropKey) -> bool {
-    match key {
-        PropKey::Computed(e) => expr_uses_arguments(e),
-        _ => false,
-    }
-}
-
-fn pattern_exprs_use_arguments(pat: &BindingPattern) -> bool {
-    match pat {
-        BindingPattern::Ident(_, _) => false,
-        BindingPattern::Array { elems, rest, .. } => {
-            elems.iter().flatten().any(|e| {
-                pattern_exprs_use_arguments(&e.pattern)
-                    || e.default.as_ref().is_some_and(expr_uses_arguments)
-            }) || rest.as_deref().is_some_and(pattern_exprs_use_arguments)
-        }
-        BindingPattern::Object { props, .. } => props.iter().any(|p| {
-            prop_key_uses_arguments(&p.key)
-                || pattern_exprs_use_arguments(&p.pattern)
-                || p.default.as_ref().is_some_and(expr_uses_arguments)
-        }),
-    }
-}
-
-fn expr_uses_arguments(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Ident(atom) => *atom == atoms::ARGUMENTS,
-        ExprKind::Null
-        | ExprKind::Bool(_)
-        | ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::BigInt(_)
-        | ExprKind::Str(_)
-        | ExprKind::RegExp { .. }
-        | ExprKind::This
-        | ExprKind::Super
-        | ExprKind::NewTarget
-        | ExprKind::ImportMeta
-        | ExprKind::FnExpr(_) => false, // Nested non-arrow function has its own `arguments`
-        ExprKind::DynamicImport { specifier, options, .. } => {
-            expr_uses_arguments(specifier)
-                || options.as_deref().is_some_and(expr_uses_arguments)
-        }
-        ExprKind::Paren(inner) => expr_uses_arguments(inner),
-        ExprKind::Arrow(func) => {
-            // Arrow functions capture enclosing `arguments` lexically unless their own params bind it
-            !params_bind_atom(&func.params, atoms::ARGUMENTS)
-                && uses_arguments_ident(&func.body, &func.params)
-        }
-        ExprKind::ClassExpr(cls) => class_outer_uses_arguments(cls),
-        ExprKind::Array(elems) => elems.iter().any(|e| match e {
-            ArrayElem::Hole => false,
-            ArrayElem::Expr(ex) | ArrayElem::Spread(ex, _) => expr_uses_arguments(ex),
-        }),
-        ExprKind::Object(props) => props.iter().any(|p| match p {
-            ObjProp::KeyValue { key, value, .. } => {
-                prop_key_uses_arguments(key) || expr_uses_arguments(value)
-            }
-            ObjProp::CoverInit { default, .. } => expr_uses_arguments(default),
-            ObjProp::Method { key, .. } => prop_key_uses_arguments(key),
-            ObjProp::Spread(ex, _) => expr_uses_arguments(ex),
-        }),
-        ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
-            exprs.iter().any(expr_uses_arguments)
-        }
-        ExprKind::Unary { arg, .. }
-        | ExprKind::Update { arg, .. }
-        | ExprKind::Await(arg)
-        | ExprKind::Member { object: arg, .. }
-        | ExprKind::PrivateMember { object: arg, .. }
-        | ExprKind::PrivateIn { rhs: arg, .. } => expr_uses_arguments(arg),
-        ExprKind::Yield { arg, .. } => arg.as_deref().is_some_and(expr_uses_arguments),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Logical { lhs, rhs, .. }
-        | ExprKind::Assign { lhs, rhs, .. }
-        | ExprKind::Index { object: lhs, index: rhs, .. } => {
-            expr_uses_arguments(lhs) || expr_uses_arguments(rhs)
-        }
-        ExprKind::Conditional { test, consequent, alternate } => {
-            expr_uses_arguments(test)
-                || expr_uses_arguments(consequent)
-                || expr_uses_arguments(alternate)
-        }
-        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
-            expr_uses_arguments(callee)
-                || args.iter().any(|a| match a {
-                    CallArg::Expr(e) | CallArg::Spread(e) => expr_uses_arguments(e),
-                })
-        }
-    }
-}
-
-fn stmts_inner_arrow_uses(stmts: &[Stmt], params: &[Param]) -> InnerArrowUses {
+/// Single-pass AST scan for a non-arrow function body & parameters, simultaneously detecting
+/// implicit `arguments` usage (including inside lexically nested arrow functions that don't
+/// shadow `arguments`) and inner-arrow captures (`this`, `new.target`, `super.prop`, `super()`),
+/// with immediate early exit once all needed flags are found.
+fn scan_fn_non_arrow_meta(stmts: &[Stmt], params: &[Param], check_args: bool) -> InnerArrowUses {
     let mut out = InnerArrowUses::default();
     for p in params {
-        scan_pat_arrow_uses(&p.pattern, false, &mut out);
+        scan_pat_meta(&p.pattern, false, check_args, &mut out);
+        if out.is_saturated(check_args) {
+            return out;
+        }
         if let Some(d) = &p.default {
-            scan_expr_arrow_uses(d, false, &mut out);
+            scan_expr_meta(d, false, check_args, &mut out);
+            if out.is_saturated(check_args) {
+                return out;
+            }
         }
     }
     for s in stmts {
-        scan_stmt_arrow_uses(s, false, &mut out);
+        scan_stmt_meta(s, false, check_args, &mut out);
+        if out.is_saturated(check_args) {
+            return out;
+        }
     }
     out
 }
 
-fn scan_stmt_arrow_uses(stmt: &Stmt, in_arrow: bool, out: &mut InnerArrowUses) {
+fn scan_stmt_meta(stmt: &Stmt, in_arrow: bool, check_args: bool, out: &mut InnerArrowUses) {
+    if out.is_saturated(check_args) {
+        return;
+    }
     match &stmt.kind {
         StmtKind::Empty
         | StmtKind::Break(_)
@@ -6438,160 +6260,186 @@ fn scan_stmt_arrow_uses(stmt: &Stmt, in_arrow: bool, out: &mut InnerArrowUses) {
         | StmtKind::ExportNamed(_)
         | StmtKind::ExportAll(_)
         | StmtKind::FnDecl(_) => {}
-        StmtKind::ExportDecl(inner) => scan_stmt_arrow_uses(inner, in_arrow, out),
+        StmtKind::ExportDecl(inner) => scan_stmt_meta(inner, in_arrow, check_args, out),
         StmtKind::ExportDefault(k) => match k {
-            ExportDefaultKind::Expr(e) => scan_expr_arrow_uses(e, in_arrow, out),
-            ExportDefaultKind::ClassDecl(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+            ExportDefaultKind::Expr(e) => scan_expr_meta(e, in_arrow, check_args, out),
+            ExportDefaultKind::ClassDecl(c) => scan_class_outer_meta(c, in_arrow, check_args, out),
             ExportDefaultKind::FnDecl(_) => {}
         },
-        StmtKind::Expr(e) | StmtKind::Throw(e) => scan_expr_arrow_uses(e, in_arrow, out),
+        StmtKind::Expr(e) | StmtKind::Throw(e) => scan_expr_meta(e, in_arrow, check_args, out),
         StmtKind::Return(opt) => {
             if let Some(e) = opt {
-                scan_expr_arrow_uses(e, in_arrow, out);
+                scan_expr_meta(e, in_arrow, check_args, out);
             }
         }
         StmtKind::Block(ss) => {
             for s in ss {
-                scan_stmt_arrow_uses(s, in_arrow, out);
+                scan_stmt_meta(s, in_arrow, check_args, out);
+                if out.is_saturated(check_args) {
+                    return;
+                }
             }
         }
         StmtKind::VarDecl { decls, .. } => {
             for d in decls {
-                scan_pat_arrow_uses(&d.pattern, in_arrow, out);
+                scan_pat_meta(&d.pattern, in_arrow, check_args, out);
                 if let Some(i) = &d.init {
-                    scan_expr_arrow_uses(i, in_arrow, out);
+                    scan_expr_meta(i, in_arrow, check_args, out);
+                }
+                if out.is_saturated(check_args) {
+                    return;
                 }
             }
         }
         StmtKind::If { test, consequent, alternate } => {
-            scan_expr_arrow_uses(test, in_arrow, out);
-            scan_stmt_arrow_uses(consequent, in_arrow, out);
+            scan_expr_meta(test, in_arrow, check_args, out);
+            scan_stmt_meta(consequent, in_arrow, check_args, out);
             if let Some(a) = alternate {
-                scan_stmt_arrow_uses(a, in_arrow, out);
+                scan_stmt_meta(a, in_arrow, check_args, out);
             }
         }
         StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
-            scan_expr_arrow_uses(test, in_arrow, out);
-            scan_stmt_arrow_uses(body, in_arrow, out);
+            scan_expr_meta(test, in_arrow, check_args, out);
+            scan_stmt_meta(body, in_arrow, check_args, out);
         }
         StmtKind::For { init, test, update, body } => {
             match init {
                 Some(ForInit::VarDecl(_, ds)) => {
                     for d in ds {
-                        scan_pat_arrow_uses(&d.pattern, in_arrow, out);
+                        scan_pat_meta(&d.pattern, in_arrow, check_args, out);
                         if let Some(i) = &d.init {
-                            scan_expr_arrow_uses(i, in_arrow, out);
+                            scan_expr_meta(i, in_arrow, check_args, out);
                         }
                     }
                 }
-                Some(ForInit::Expr(e)) => scan_expr_arrow_uses(e, in_arrow, out),
+                Some(ForInit::Expr(e)) => scan_expr_meta(e, in_arrow, check_args, out),
                 None => {}
             }
             if let Some(t) = test {
-                scan_expr_arrow_uses(t, in_arrow, out);
+                scan_expr_meta(t, in_arrow, check_args, out);
             }
             if let Some(u) = update {
-                scan_expr_arrow_uses(u, in_arrow, out);
+                scan_expr_meta(u, in_arrow, check_args, out);
             }
-            scan_stmt_arrow_uses(body, in_arrow, out);
+            scan_stmt_meta(body, in_arrow, check_args, out);
         }
         StmtKind::ForIn { lhs, rhs, body } | StmtKind::ForOf { lhs, rhs, body, .. } => {
             match lhs {
-                ForLhs::VarDecl(_, p) => scan_pat_arrow_uses(p, in_arrow, out),
-                ForLhs::Target(e) => scan_expr_arrow_uses(e, in_arrow, out),
+                ForLhs::VarDecl(_, p) => scan_pat_meta(p, in_arrow, check_args, out),
+                ForLhs::Target(e) => scan_expr_meta(e, in_arrow, check_args, out),
             }
-            scan_expr_arrow_uses(rhs, in_arrow, out);
-            scan_stmt_arrow_uses(body, in_arrow, out);
+            scan_expr_meta(rhs, in_arrow, check_args, out);
+            scan_stmt_meta(body, in_arrow, check_args, out);
         }
         StmtKind::Switch { discriminant, cases } => {
-            scan_expr_arrow_uses(discriminant, in_arrow, out);
+            scan_expr_meta(discriminant, in_arrow, check_args, out);
             for c in cases {
                 if let Some(t) = &c.test {
-                    scan_expr_arrow_uses(t, in_arrow, out);
+                    scan_expr_meta(t, in_arrow, check_args, out);
                 }
                 for s in &c.consequent {
-                    scan_stmt_arrow_uses(s, in_arrow, out);
+                    scan_stmt_meta(s, in_arrow, check_args, out);
+                    if out.is_saturated(check_args) {
+                        return;
+                    }
                 }
             }
         }
         StmtKind::Try { block, catch, finally } => {
             for s in block {
-                scan_stmt_arrow_uses(s, in_arrow, out);
+                scan_stmt_meta(s, in_arrow, check_args, out);
+                if out.is_saturated(check_args) {
+                    return;
+                }
             }
             if let Some(c) = catch {
                 if let Some(p) = &c.param {
-                    scan_pat_arrow_uses(p, in_arrow, out);
+                    scan_pat_meta(p, in_arrow, check_args, out);
                 }
                 for s in &c.body {
-                    scan_stmt_arrow_uses(s, in_arrow, out);
+                    scan_stmt_meta(s, in_arrow, check_args, out);
+                    if out.is_saturated(check_args) {
+                        return;
+                    }
                 }
             }
             if let Some(f) = finally {
                 for s in f {
-                    scan_stmt_arrow_uses(s, in_arrow, out);
+                    scan_stmt_meta(s, in_arrow, check_args, out);
+                    if out.is_saturated(check_args) {
+                        return;
+                    }
                 }
             }
         }
-        StmtKind::Labeled { body, .. } => scan_stmt_arrow_uses(body, in_arrow, out),
+        StmtKind::Labeled { body, .. } => scan_stmt_meta(body, in_arrow, check_args, out),
         StmtKind::With { obj, body } => {
-            scan_expr_arrow_uses(obj, in_arrow, out);
-            scan_stmt_arrow_uses(body, in_arrow, out);
+            scan_expr_meta(obj, in_arrow, check_args, out);
+            scan_stmt_meta(body, in_arrow, check_args, out);
         }
-        StmtKind::ClassDecl(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+        StmtKind::ClassDecl(c) => scan_class_outer_meta(c, in_arrow, check_args, out),
     }
 }
 
-fn scan_class_outer_arrow_uses(c: &Class, in_arrow: bool, out: &mut InnerArrowUses) {
+fn scan_class_outer_meta(c: &Class, in_arrow: bool, check_args: bool, out: &mut InnerArrowUses) {
     if let Some(sc) = &c.super_class {
-        scan_expr_arrow_uses(sc, in_arrow, out);
+        scan_expr_meta(sc, in_arrow, check_args, out);
     }
     for m in &c.methods {
         if let PropKey::Computed(e) = &m.key {
-            scan_expr_arrow_uses(e, in_arrow, out);
+            scan_expr_meta(e, in_arrow, check_args, out);
         }
     }
     for f in &c.fields {
         if let PropKey::Computed(e) = &f.key {
-            scan_expr_arrow_uses(e, in_arrow, out);
+            scan_expr_meta(e, in_arrow, check_args, out);
         }
         if f.is_static {
             if let Some(i) = &f.init {
-                scan_expr_arrow_uses(i, in_arrow, out);
+                scan_expr_meta(i, in_arrow, check_args, out);
             }
         }
     }
 }
 
-fn scan_pat_arrow_uses(pat: &BindingPattern, in_arrow: bool, out: &mut InnerArrowUses) {
+fn scan_pat_meta(pat: &BindingPattern, in_arrow: bool, check_args: bool, out: &mut InnerArrowUses) {
     match pat {
         BindingPattern::Ident(_, _) => {}
         BindingPattern::Array { elems, rest, .. } => {
             for e in elems.iter().flatten() {
-                scan_pat_arrow_uses(&e.pattern, in_arrow, out);
+                scan_pat_meta(&e.pattern, in_arrow, check_args, out);
                 if let Some(d) = &e.default {
-                    scan_expr_arrow_uses(d, in_arrow, out);
+                    scan_expr_meta(d, in_arrow, check_args, out);
                 }
             }
             if let Some(r) = rest {
-                scan_pat_arrow_uses(r, in_arrow, out);
+                scan_pat_meta(r, in_arrow, check_args, out);
             }
         }
         BindingPattern::Object { props, .. } => {
             for p in props {
                 if let PropKey::Computed(e) = &p.key {
-                    scan_expr_arrow_uses(e, in_arrow, out);
+                    scan_expr_meta(e, in_arrow, check_args, out);
                 }
-                scan_pat_arrow_uses(&p.pattern, in_arrow, out);
+                scan_pat_meta(&p.pattern, in_arrow, check_args, out);
                 if let Some(d) = &p.default {
-                    scan_expr_arrow_uses(d, in_arrow, out);
+                    scan_expr_meta(d, in_arrow, check_args, out);
                 }
             }
         }
     }
 }
 
-fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
+fn scan_expr_meta(expr: &Expr, in_arrow: bool, check_args: bool, out: &mut InnerArrowUses) {
+    if out.is_saturated(check_args) {
+        return;
+    }
     match &expr.kind {
+        ExprKind::Ident(atom) => {
+            if check_args && *atom == atoms::ARGUMENTS {
+                out.uses_arguments = true;
+            }
+        }
         ExprKind::This => {
             if in_arrow {
                 out.uses_this = true;
@@ -6609,18 +6457,26 @@ fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
             }
         }
         ExprKind::Arrow(func) => {
+            let sub_check_args =
+                check_args && !out.uses_arguments && !params_bind_atom(&func.params, atoms::ARGUMENTS);
             for p in &func.params {
-                scan_pat_arrow_uses(&p.pattern, true, out);
+                scan_pat_meta(&p.pattern, true, sub_check_args, out);
                 if let Some(d) = &p.default {
-                    scan_expr_arrow_uses(d, true, out);
+                    scan_expr_meta(d, true, sub_check_args, out);
+                }
+                if out.is_saturated(check_args) {
+                    return;
                 }
             }
             for s in &func.body {
-                scan_stmt_arrow_uses(s, true, out);
+                scan_stmt_meta(s, true, sub_check_args, out);
+                if out.is_saturated(check_args) {
+                    return;
+                }
             }
         }
         ExprKind::FnExpr(_) => {}
-        ExprKind::ClassExpr(c) => scan_class_outer_arrow_uses(c, in_arrow, out),
+        ExprKind::ClassExpr(c) => scan_class_outer_meta(c, in_arrow, check_args, out),
         ExprKind::Null
         | ExprKind::Bool(_)
         | ExprKind::Int(_)
@@ -6628,31 +6484,30 @@ fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
         | ExprKind::BigInt(_)
         | ExprKind::Str(_)
         | ExprKind::RegExp { .. }
-        | ExprKind::Ident(_)
         | ExprKind::ImportMeta => {}
         ExprKind::Paren(e)
         | ExprKind::Unary { arg: e, .. }
         | ExprKind::Update { arg: e, .. }
         | ExprKind::Await(e)
         | ExprKind::PrivateMember { object: e, .. }
-        | ExprKind::PrivateIn { rhs: e, .. } => scan_expr_arrow_uses(e, in_arrow, out),
+        | ExprKind::PrivateIn { rhs: e, .. } => scan_expr_meta(e, in_arrow, check_args, out),
         ExprKind::Member { object, .. } => {
             if in_arrow && matches!(object.kind, ExprKind::Super) {
                 out.uses_super_prop = true;
                 out.uses_this = true;
             } else {
-                scan_expr_arrow_uses(object, in_arrow, out);
+                scan_expr_meta(object, in_arrow, check_args, out);
             }
         }
         ExprKind::Yield { arg, .. } => {
             if let Some(e) = arg {
-                scan_expr_arrow_uses(e, in_arrow, out);
+                scan_expr_meta(e, in_arrow, check_args, out);
             }
         }
         ExprKind::DynamicImport { specifier, options, .. } => {
-            scan_expr_arrow_uses(specifier, in_arrow, out);
+            scan_expr_meta(specifier, in_arrow, check_args, out);
             if let Some(o) = options {
-                scan_expr_arrow_uses(o, in_arrow, out);
+                scan_expr_meta(o, in_arrow, check_args, out);
             }
         }
         ExprKind::Array(elems) => {
@@ -6660,7 +6515,10 @@ fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
                 match e {
                     ArrayElem::Hole => {}
                     ArrayElem::Expr(ex) | ArrayElem::Spread(ex, _) => {
-                        scan_expr_arrow_uses(ex, in_arrow, out);
+                        scan_expr_meta(ex, in_arrow, check_args, out);
+                        if out.is_saturated(check_args) {
+                            return;
+                        }
                     }
                 }
             }
@@ -6670,38 +6528,44 @@ fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
                 match p {
                     ObjProp::KeyValue { key, value, .. } => {
                         if let PropKey::Computed(e) = key {
-                            scan_expr_arrow_uses(e, in_arrow, out);
+                            scan_expr_meta(e, in_arrow, check_args, out);
                         }
-                        scan_expr_arrow_uses(value, in_arrow, out);
+                        scan_expr_meta(value, in_arrow, check_args, out);
                     }
                     ObjProp::CoverInit { default, .. } => {
-                        scan_expr_arrow_uses(default, in_arrow, out);
+                        scan_expr_meta(default, in_arrow, check_args, out);
                     }
                     ObjProp::Method { key, .. } => {
                         if let PropKey::Computed(e) = key {
-                            scan_expr_arrow_uses(e, in_arrow, out);
+                            scan_expr_meta(e, in_arrow, check_args, out);
                         }
                     }
-                    ObjProp::Spread(ex, _) => scan_expr_arrow_uses(ex, in_arrow, out),
+                    ObjProp::Spread(ex, _) => scan_expr_meta(ex, in_arrow, check_args, out),
+                }
+                if out.is_saturated(check_args) {
+                    return;
                 }
             }
         }
         ExprKind::Template { exprs, .. } | ExprKind::Sequence(exprs) => {
             for e in exprs {
-                scan_expr_arrow_uses(e, in_arrow, out);
+                scan_expr_meta(e, in_arrow, check_args, out);
+                if out.is_saturated(check_args) {
+                    return;
+                }
             }
         }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Logical { lhs, rhs, .. }
         | ExprKind::Assign { lhs, rhs, .. }
         | ExprKind::Index { object: lhs, index: rhs, .. } => {
-            scan_expr_arrow_uses(lhs, in_arrow, out);
-            scan_expr_arrow_uses(rhs, in_arrow, out);
+            scan_expr_meta(lhs, in_arrow, check_args, out);
+            scan_expr_meta(rhs, in_arrow, check_args, out);
         }
         ExprKind::Conditional { test, consequent, alternate } => {
-            scan_expr_arrow_uses(test, in_arrow, out);
-            scan_expr_arrow_uses(consequent, in_arrow, out);
-            scan_expr_arrow_uses(alternate, in_arrow, out);
+            scan_expr_meta(test, in_arrow, check_args, out);
+            scan_expr_meta(consequent, in_arrow, check_args, out);
+            scan_expr_meta(alternate, in_arrow, check_args, out);
         }
         ExprKind::Call { callee, args, .. } => {
             if in_arrow && matches!(callee.kind, ExprKind::Super) {
@@ -6709,22 +6573,28 @@ fn scan_expr_arrow_uses(expr: &Expr, in_arrow: bool, out: &mut InnerArrowUses) {
                 out.uses_this = true;
                 out.uses_new_target = true;
             } else {
-                scan_expr_arrow_uses(callee, in_arrow, out);
+                scan_expr_meta(callee, in_arrow, check_args, out);
             }
             for a in args {
                 match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => {
-                        scan_expr_arrow_uses(e, in_arrow, out);
+                        scan_expr_meta(e, in_arrow, check_args, out);
+                        if out.is_saturated(check_args) {
+                            return;
+                        }
                     }
                 }
             }
         }
         ExprKind::New { callee, args } => {
-            scan_expr_arrow_uses(callee, in_arrow, out);
+            scan_expr_meta(callee, in_arrow, check_args, out);
             for a in args {
                 match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => {
-                        scan_expr_arrow_uses(e, in_arrow, out);
+                        scan_expr_meta(e, in_arrow, check_args, out);
+                        if out.is_saturated(check_args) {
+                            return;
+                        }
                     }
                 }
             }

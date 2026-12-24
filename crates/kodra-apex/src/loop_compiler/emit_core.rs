@@ -541,6 +541,29 @@ impl<'a> LoopEmitter<'a> {
             }
         }
 
+        #[inline]
+        fn has_any_slow_clear(&self, pc: usize, extra_cse_mask: u8) -> bool {
+            if (extra_cse_mask | self.active_slow_clear_mask(pc)) != 0 {
+                return true;
+            }
+            if !self.plan.ta_hoist_slots.is_empty() {
+                return true;
+            }
+            if self
+                .inline_stack
+                .iter()
+                .any(|f| f.known_this_shape.is_some() || f.this_ov_ptr_off.is_some())
+            {
+                return true;
+            }
+            if self.active_split_recv.is_some() {
+                return true;
+            }
+            self.self_entry_lbl.is_some()
+                && (!self.plan.pure_self_call_pcs.is_empty()
+                    || self.plan.hoisted_self_binding.is_some())
+        }
+
         /// Clear active CSE pointer slots, ALL loop-hoisted `Array`/`TypedArray` data pointers
         /// (`ta_hoist_slots`), AND any enclosing inline frames' `this_ptr_off` on a cold C-ABI
         /// slow path that may invoke user JS (`valueOf`, getters, Proxy, `ab.transfer()`,
@@ -838,6 +861,16 @@ impl<'a> LoopEmitter<'a> {
             }
         }
 
+        /// Cold-stream-safe variant of `load_reg_canon` (never toggles `enter_cold`/`leave_cold`
+        /// and never consumes stale hot `last_rax_vreg`).
+        fn load_reg_canon_cold(&mut self, dst: Reg, reg: u16, scratch: Reg) {
+            self.last_rax_vreg = None;
+            self.load_reg_raw(dst, reg);
+            if self.may_be_u48(reg) {
+                self.emit_canon_u48_inline(dst, scratch);
+            }
+        }
+
         /// Store boxed `src` into virtual register `reg` (for non-`UnboxedI32` destinations).
         /// Clobbers `R10`/`R11` ONLY when `self.is_captured(reg)`.
         fn store_reg_raw(&mut self, reg: u16, src: Reg) {
@@ -894,6 +927,42 @@ impl<'a> LoopEmitter<'a> {
                         if self.may_be_u48(r) {
                             self.a.mov_rm64(Reg::Rax, Reg::R13, (r as i32) * 8);
                             self.emit_canon_u48_hot(Reg::Rax, Reg::Rcx);
+                            self.a.mov_mr64(Reg::R13, (r as i32) * 8, Reg::Rax);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Cold-stream-safe variant of `prepare_contiguous_range` (never toggles `enter_cold`/`leave_cold`).
+        fn prepare_contiguous_range_cold(&mut self, base: u16, count: usize) {
+            self.last_rax_vreg = None;
+            for i in 0..count {
+                let r = base + i as u16;
+                if self.is_captured(r) {
+                    self.load_reg_raw(Reg::Rax, r);
+                    self.a.mov_mr64(Reg::R13, (r as i32) * 8, Reg::Rax);
+                    continue;
+                }
+                match self.pin_of(r) {
+                    Some((hw, PinRepr::Boxed)) => {
+                        if self.may_be_u48(r) {
+                            self.a.mov_rr(Reg::Rax, hw);
+                            self.emit_canon_u48_inline(Reg::Rax, Reg::Rcx);
+                            self.a.mov_mr64(Reg::R13, (r as i32) * 8, Reg::Rax);
+                        } else {
+                            self.a.mov_mr64(Reg::R13, (r as i32) * 8, hw);
+                        }
+                    }
+                    Some((hw, PinRepr::UnboxedI32)) => {
+                        self.a.mov_r_imm64(Reg::Rax, TAG_INT);
+                        self.a.or_rr(Reg::Rax, hw);
+                        self.a.mov_mr64(Reg::R13, (r as i32) * 8, Reg::Rax);
+                    }
+                    None => {
+                        if self.may_be_u48(r) {
+                            self.a.mov_rm64(Reg::Rax, Reg::R13, (r as i32) * 8);
+                            self.emit_canon_u48_inline(Reg::Rax, Reg::Rcx);
                             self.a.mov_mr64(Reg::R13, (r as i32) * 8, Reg::Rax);
                         }
                     }
@@ -977,9 +1046,15 @@ impl<'a> LoopEmitter<'a> {
             if !self.plan.virtual_matches.is_empty() {
                 self.a.mov_mi32(Reg::Rsp, self.vmatch_off + 264, -2);
             }
-            // Note: CSE slots (`self.cse_off`) do NOT need prologue zeroing — every `UseGroup`,
-            // `UsePolyGroup`, `UseCachedProp`, and `CallRecvCse` is strictly dominated by its
-            // `StartGroup`/`StartPolyGroup`, which unconditionally writes either `rdx` or `0`!
+            for i in 0..self.plan.virtual_obj_keys.len() {
+                self.a
+                    .mov_mi64_sext(Reg::Rsp, self.vkeys_off + (i as i32) * 32, 0);
+            }
+            for s in 0..self.plan.cse_plan.num_slots {
+                let off = self.cse_off + (s as i32) * 16;
+                self.a.mov_mi64_sext(Reg::Rsp, off, 0);
+                self.a.mov_mi64_sext(Reg::Rsp, off + 8, 0);
+            }
         }
 
         // ---- SelfIntKernel: Raw x86-64 Register-to-Register Self-Recursion Kernel ----
@@ -2819,7 +2894,9 @@ impl<'a> LoopEmitter<'a> {
             self.a.leave_cold();
 
             // 2. Transient GC safepoint exit (cold stub out-of-line!)
-            if self.plan.has_captured_locals {
+            if self.plan.has_captured_locals
+                || self.plan.no_gc_safepoint_hdrs.contains(&target_pc)
+            {
                 return;
             }
             let do_gc = self.a.create_label();
@@ -3346,6 +3423,39 @@ impl<'a> LoopEmitter<'a> {
                     }
                 }
 
+                // Zero-alloc `Object.keys(obj)` stack cursor + `obj[k]` direct slot load!
+                if let Some(vk_plan) = self
+                    .plan
+                    .virtual_obj_keys
+                    .iter()
+                    .find(|v| v.call_pc == pc || v.skip_pcs[pc] || v.uses_at_pc[pc].is_some())
+                    .cloned()
+                {
+                    if vk_plan.skip_pcs[pc] {
+                        self.last_rax_vreg = None;
+                        pc += 1;
+                        continue;
+                    }
+                    if vk_plan.call_pc == pc {
+                        self.last_rax_vreg = None;
+                        self.emit_vkeys_call(&vk_plan);
+                        pc += 1;
+                        continue;
+                    }
+                    if let Some(use_kind) = vk_plan.uses_at_pc[pc] {
+                        self.last_rax_vreg = None;
+                        self.emit_vkeys_use(pc, &vk_plan, use_kind);
+                        pc += 1;
+                        continue;
+                    }
+                }
+                if let Some(vl) = self.plan.vkeys_val_loads.get(pc).copied().flatten() {
+                    self.last_rax_vreg = None;
+                    self.emit_vkeys_val_load(pc, vl);
+                    pc += 1;
+                    continue;
+                }
+
                 // Unboxed `Math.floor(x / C)` & `Math.floor(x * C)` Fusion (`20_typescript_real_service`)
                 if let Some(fused_mf) = self.plan.fused_math_floor.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
@@ -3382,6 +3492,20 @@ impl<'a> LoopEmitter<'a> {
                     continue;
                 }
 
+                // Self-healing O(1) Constant-Property / Enum `switch` Table
+                if let Some(psw) = self
+                    .plan
+                    .prop_switches
+                    .iter()
+                    .find(|s| s.start_pc == pc)
+                    .cloned()
+                {
+                    self.last_rax_vreg = None;
+                    self.emit_prop_switch(&psw);
+                    pc += 1;
+                    continue;
+                }
+
                 // Fused non-`/g,/y` `LoadConst(RegExp)` + `.test(s)` (0 allocs!)
                 if let Some(fre) = self.plan.fused_regexp_tests.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
@@ -3402,6 +3526,14 @@ impl<'a> LoopEmitter<'a> {
                 if let Some(fca) = self.plan.fused_char_code_at.get(pc).copied().flatten() {
                     self.last_rax_vreg = None;
                     self.emit_fused_char_code_at(pc, fca);
+                    pc += 1;
+                    continue;
+                }
+
+                // Fused `Map.{get,has,set}` & `Set.{has,add}` (0 `GetProp`, 0 `LoopCallIcCell`, CSE-preserving!)
+                if let Some(fms) = self.plan.fused_map_set.get(pc).copied().flatten() {
+                    self.last_rax_vreg = None;
+                    self.emit_fused_map_set(pc, fms);
                     pc += 1;
                     continue;
                 }
@@ -4568,8 +4700,14 @@ impl<'a> LoopEmitter<'a> {
         fn emit_int_switch(&mut self, isw: &IntSwitchPlan) {
             let default_lbl = self.active_pc_label(isw.default_pc);
             let check_range = self.a.create_label();
+            let check_outliers = self.a.create_label();
             let tbl_lbl = self.a.create_label();
             let span = (isw.max_val as i64 - isw.min_val as i64) as u32;
+            let oor_lbl = if isw.outliers.is_empty() {
+                default_lbl
+            } else {
+                check_outliers
+            };
 
             if let Some(hw) = self.is_unboxed_i32(isw.disc_reg) {
                 self.a.mov32_rr(Reg::Rax, hw);
@@ -4604,7 +4742,7 @@ impl<'a> LoopEmitter<'a> {
                 self.a.mov32_rr(Reg::Rax, Reg::Rax); // zero-extend low 32 bits to 64
             }
             self.a.cmp32_ri(Reg::Rax, span as i32);
-            self.a.jcc(Cc::A, default_lbl);
+            self.a.jcc(Cc::A, oor_lbl);
 
             // 5-byte `jmp rel32` jump table: `rcx = &tbl + idx * 5; jmp rcx`
             self.a.lea_rip_label(Reg::Rcx, tbl_lbl);
@@ -4616,6 +4754,17 @@ impl<'a> LoopEmitter<'a> {
             for &tgt_pc in &isw.targets {
                 let lbl = self.active_pc_label(tgt_pc);
                 self.a.jmp(lbl);
+            }
+
+            if !isw.outliers.is_empty() {
+                self.a.bind_label(check_outliers);
+                for &(k, tgt_pc) in &isw.outliers {
+                    let shifted_k = k.wrapping_sub(isw.min_val);
+                    let lbl = self.active_pc_label(tgt_pc);
+                    self.a.cmp32_ri(Reg::Rax, shifted_k);
+                    self.a.jcc(Cc::E, lbl);
+                }
+                self.a.jmp(default_lbl);
             }
         }
 
@@ -5016,22 +5165,23 @@ impl<'a> LoopEmitter<'a> {
                 .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
             self.a.jcc(Cc::Ne, fallback_iter);
 
-            // Load `ArrayHeader { ptr: R10, len: R11 }`
+            // Load `ArrayHeader { ptr: Rdi, len: Rsi }` (using `Rdi`/`Rsi` so `store_reg_raw`
+            // on `captured_locals` — which clobbers `R10`/`R11` — never corrupts `ptr`/`len`!)
             self.a.mov_rm32(Reg::R8, Reg::Rdx, 8);
             self.a.shl_ri(Reg::R8, 4);
             self.a
                 .mov_rm64(Reg::R9, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
             self.a.add_rr(Reg::R8, Reg::R9);
-            self.a.mov_rm64(Reg::R10, Reg::R8, 0); // ptr
-            self.a.mov_rm64(Reg::R11, Reg::R8, 8); // len
+            self.a.mov_rm64(Reg::Rdi, Reg::R8, 0); // ptr
+            self.a.mov_rm64(Reg::Rsi, Reg::R8, 8); // len
 
             // Phase 1: verify NO `Value::EMPTY` holes in `0..min(k, len)` BEFORE writing any `dst`!
             self.a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
             let hole_check_done = self.a.create_label();
             for j in 0..k {
-                self.a.cmp_ri(Reg::R11, j as i32);
+                self.a.cmp_ri(Reg::Rsi, j as i32);
                 self.a.jcc(Cc::Be, hole_check_done);
-                self.a.cmp_rm64(Reg::R9, Reg::R10, (j * 8) as i32);
+                self.a.cmp_rm64(Reg::R9, Reg::Rdi, (j * 8) as i32);
                 self.a.jcc(Cc::E, fallback_iter);
             }
             self.a.bind_label(hole_check_done);
@@ -5040,9 +5190,9 @@ impl<'a> LoopEmitter<'a> {
             for j in 0..k {
                 let use_undef = self.a.create_label();
                 let store_j = self.a.create_label();
-                self.a.cmp_ri(Reg::R11, j as i32);
+                self.a.cmp_ri(Reg::Rsi, j as i32);
                 self.a.jcc(Cc::Be, use_undef);
-                self.a.mov_rm64(Reg::Rax, Reg::R10, (j * 8) as i32);
+                self.a.mov_rm64(Reg::Rax, Reg::Rdi, (j * 8) as i32);
                 self.a.jmp(store_j);
                 self.a.bind_label(use_undef);
                 self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
@@ -5053,6 +5203,589 @@ impl<'a> LoopEmitter<'a> {
 
             self.a.bind_label(fallback_iter);
             self.last_rax_vreg = None;
+        }
+
+        /// Zero-`GetProp`, zero-`LoopCallIcCell`, CSE-preserving fused `Map.{get,has,set}` &
+        /// `Set.{has,add}` fast path!
+        fn emit_fused_map_set(&mut self, call_pc: usize, fms: FusedMapSet) {
+            debug_assert!(self.fused_ms_arena_idx < self.fused_ms_arena_len);
+            let cell_ptr =
+                unsafe { self.fused_ms_arena_ptr.add(self.fused_ms_arena_idx) } as usize;
+            self.fused_ms_arena_idx += 1;
+
+            let epoch_miss = self.a.create_label();
+            let epoch_ok = self.a.create_label();
+            let slow = self.a.create_label();
+            let done = self.a.create_label();
+
+            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+            self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+            self.a.jcc(Cc::Ne, epoch_miss);
+            self.a.bind_label(epoch_ok);
+
+            self.load_reg_canon(Reg::Rsi, fms.recv_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rcx, Reg::Rsi);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+            self.a.jcc(Cc::Ne, slow);
+
+            self.a.mov32_rr(Reg::R9, Reg::Rsi);
+            self.a.shl_ri(Reg::R9, 6);
+            self.a.add_rr(Reg::R9, Reg::R12);
+            self.a.test_m8_i(Reg::R9, 5, FLAG_HAS_OWN_META);
+            self.a.jcc(Cc::Ne, slow);
+
+            match fms.kind {
+                FusedMapSetKind::Get => {
+                    self.a.test_m8_i(Reg::R8, 8, 1);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Map as u8);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a
+                        .cmp_m32_i(Reg::R9, 0, self.vm.heap.map_root_shape as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.load_reg_canon(Reg::Rdx, fms.arg0_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_map_get_fast as *const () as usize);
+                }
+                FusedMapSetKind::MapSet => {
+                    self.a.test_m8_i(Reg::R8, 8, 1);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Map as u8);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a
+                        .cmp_m32_i(Reg::R9, 0, self.vm.heap.map_root_shape as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.load_reg_canon(Reg::Rdx, fms.arg0_reg, Reg::Rcx);
+                    self.load_reg_canon(Reg::Rcx, fms.arg1_reg, Reg::Rax);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_map_set_fast as *const () as usize);
+                    self.reload_objs_ptr();
+                }
+                FusedMapSetKind::SetAdd => {
+                    self.a.test_m8_i(Reg::R8, 8, 2);
+                    self.a.jcc(Cc::E, slow);
+                    self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Set as u8);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a
+                        .cmp_m32_i(Reg::R9, 0, self.vm.heap.set_root_shape as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.load_reg_canon(Reg::Rdx, fms.arg0_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_set_add_fast as *const () as usize);
+                    self.reload_objs_ptr();
+                }
+                FusedMapSetKind::Has => {
+                    let try_set = self.a.create_label();
+                    let check_res = self.a.create_label();
+                    self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Map as u8);
+                    self.a.jcc(Cc::Ne, try_set);
+                    self.a.test_m8_i(Reg::R8, 8, 1);
+                    self.a.jcc(Cc::E, slow);
+                    self.a
+                        .cmp_m32_i(Reg::R9, 0, self.vm.heap.map_root_shape as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.load_reg_canon(Reg::Rdx, fms.arg0_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_map_has_fast as *const () as usize);
+                    self.a.jmp(check_res);
+
+                    self.a.bind_label(try_set);
+                    self.a.cmp_m8_i(Reg::R9, 4, ObjKind::Set as u8);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.a.test_m8_i(Reg::R8, 8, 2);
+                    self.a.jcc(Cc::E, slow);
+                    self.a
+                        .cmp_m32_i(Reg::R9, 0, self.vm.heap.set_root_shape as i32);
+                    self.a.jcc(Cc::Ne, slow);
+                    self.load_reg_canon(Reg::Rdx, fms.arg0_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_set_has_fast as *const () as usize);
+
+                    self.a.bind_label(check_res);
+                }
+            }
+            self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::E, slow);
+
+            self.a.bind_label(done);
+            self.store_reg_raw(fms.dst, Reg::Rax);
+            self.set_last_rax_if_unpinned(fms.dst);
+
+            self.a.enter_cold();
+            self.last_rax_vreg = None;
+            self.a.bind_label(epoch_miss);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_rr(Reg::Rsi, Reg::R8);
+            self.a
+                .call_abs(loop_refresh_fused_map_set as *const () as usize);
+            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, epoch_ok);
+            self.a.jmp(slow);
+
+            self.a.bind_label(slow);
+            self.emit_clear_cse_and_inline_on_slow(call_pc);
+            self.load_reg_canon_cold(Reg::Rsi, fms.recv_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_r_imm32(Reg::Rdx, fms.ic_idx as u32);
+            self.a.mov_r_imm64(Reg::Rcx, self.site_val(fms.get_pc));
+            self.a
+                .call_abs(jit_helpers::jit_get_prop_at as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.store_reg_raw(fms.fn_reg, Reg::Rax);
+
+            let argc = if fms.kind == FusedMapSetKind::MapSet { 2usize } else { 1usize };
+            self.prepare_contiguous_range_cold(fms.arg0_reg, argc);
+            self.load_reg_canon_cold(Reg::Rsi, fms.fn_reg, Reg::Rcx);
+            self.load_reg_canon_cold(Reg::Rdx, fms.recv_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rcx, Reg::R13, (fms.arg0_reg as i32) * 8);
+            self.a.mov_r_imm32(Reg::R8, argc as u32);
+            self.a.mov_r_imm64(Reg::R9, self.site_val(call_pc));
+            self.a
+                .call_abs(jit_helpers::jit_call_at as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.jmp(done);
+            self.a.leave_cold();
+        }
+
+        /// Zero-alloc `Object.keys(obj)` stack-cursor initialization (`VirtualKeysSlot` @ `vkeys_off`).
+        fn emit_vkeys_call(&mut self, vk: &VirtualObjKeysPlan) {
+            let slot_off = self.vkeys_off + (vk.slot_idx as i32) * 32;
+            let slow_call = self.a.create_label();
+            let done = self.a.create_label();
+
+            // Guard `fn_reg == TAG_OBJ | expected_fn_oid`
+            self.load_reg_canon(Reg::Rax, vk.fn_reg, Reg::Rcx);
+            self.a
+                .mov_r_imm64(Reg::Rcx, TAG_OBJ | (vk.expected_fn_oid as u64));
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::Ne, slow_call);
+
+            self.load_reg_canon(Reg::Rsi, vk.arg_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rdx, Reg::Rsp, slot_off);
+            self.a.mov_r_imm64(Reg::Rcx, self.site_val(vk.call_pc));
+            self.a
+                .call_abs(loop_virtual_object_keys as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::E, slow_call);
+            self.check_exc(Reg::Rax);
+
+            self.a.bind_label(done);
+            self.store_reg_raw(vk.keys_reg, Reg::Rax);
+            self.set_last_rax_if_unpinned(vk.keys_reg);
+
+            self.a.enter_cold();
+            self.last_rax_vreg = None;
+            self.a.bind_label(slow_call);
+            self.emit_clear_cse_and_inline_on_slow(vk.call_pc);
+            self.a.mov_mi64_sext(Reg::Rsp, slot_off, 0);
+            self.a.mov_mi64_sext(Reg::Rsp, slot_off + 16, -1);
+            self.prepare_contiguous_range_cold(vk.arg_reg, 1);
+            self.load_reg_canon_cold(Reg::Rsi, vk.fn_reg, Reg::Rcx);
+            self.load_reg_canon_cold(Reg::Rdx, vk.base_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.lea(Reg::Rcx, Reg::R13, (vk.arg_reg as i32) * 8);
+            self.a.mov_r_imm32(Reg::R8, 1);
+            self.a.mov_r_imm64(Reg::R9, self.site_val(vk.call_pc));
+            self.a
+                .call_abs(jit_helpers::jit_call_at as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.jmp(done);
+            self.a.leave_cold();
+        }
+
+        /// Zero-alloc `keys.length` & `keys[i]` reads from `VirtualKeysSlot` (with seamless
+        /// fallback to the materialized JS `Array` in `keys_reg` when `sids_ptr == null`).
+        fn emit_vkeys_use(
+            &mut self,
+            pc: usize,
+            vk: &VirtualObjKeysPlan,
+            use_kind: VKeysUseKind,
+        ) {
+            let slot_off = self.vkeys_off + (vk.slot_idx as i32) * 32;
+            match use_kind {
+                VKeysUseKind::Length { dst, ic_idx } => {
+                    let fallback = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.a.cmp_m64_i(Reg::Rsp, slot_off, 0);
+                    self.a.jcc(Cc::E, fallback);
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, slot_off + 8);
+                    self.box_int_zext(Reg::Rax, Reg::Rcx);
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+
+                    self.a.enter_cold();
+                    self.last_rax_vreg = None;
+                    self.a.bind_label(fallback);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_canon_cold(Reg::Rsi, vk.keys_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    if let Some(ic) = ic_idx {
+                        self.a.mov_r_imm32(Reg::Rdx, ic as u32);
+                        self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
+                        self.a
+                            .call_abs(jit_helpers::jit_get_prop_at as *const () as usize);
+                    } else {
+                        self.a
+                            .call_abs(jit_helpers::jit_get_length as *const () as usize);
+                    }
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                }
+                VKeysUseKind::KeyAt { dst, idx_reg } => {
+                    let fallback = self.a.create_label();
+                    let oor_undef = self.a.create_label();
+                    let done = self.a.create_label();
+                    self.a.mov_rm64(Reg::R8, Reg::Rsp, slot_off);
+                    self.a.test_rr(Reg::R8, Reg::R8);
+                    self.a.jcc(Cc::E, fallback);
+
+                    if let Some(hw) = self.is_unboxed_i32(idx_reg) {
+                        self.a.mov32_rr(Reg::Rdx, hw);
+                    } else {
+                        self.load_reg_raw(Reg::Rdx, idx_reg);
+                        self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                        self.a.shr_ri(Reg::Rcx, 48);
+                        self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                        self.a.jcc(Cc::Ne, fallback);
+                    }
+                    self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                    self.a.jcc(Cc::S, oor_undef);
+                    self.a.mov32_rr(Reg::Rdx, Reg::Rdx);
+                    self.a.cmp_rm64(Reg::Rdx, Reg::Rsp, slot_off + 8);
+                    self.a.jcc(Cc::Ae, oor_undef);
+
+                    self.a.mov_rm32_sib(Reg::Rax, Reg::R8, Reg::Rdx, 4, 0);
+                    self.a.mov_r_imm64(Reg::Rcx, TAG_STR);
+                    self.a.or_rr(Reg::Rax, Reg::Rcx);
+                    self.a.bind_label(done);
+                    self.store_reg_raw(dst, Reg::Rax);
+                    self.set_last_rax_if_unpinned(dst);
+
+                    self.a.enter_cold();
+                    self.last_rax_vreg = None;
+                    self.a.bind_label(oor_undef);
+                    self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+                    self.a.jmp(done);
+
+                    self.a.bind_label(fallback);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_canon_cold(Reg::Rsi, vk.keys_reg, Reg::Rcx);
+                    self.load_reg_canon_cold(Reg::Rdx, idx_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a
+                        .call_abs(jit_helpers::jit_get_elem as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.a.jmp(done);
+                    self.a.leave_cold();
+                }
+            }
+        }
+
+        /// Direct `O(1)` slot load for `obj[k]` paired with `k = keys[i]` of `VirtualObjKeysPlan`
+        /// (0 `StrElemStubEntry` hash lookup, 0 shape table lookup!).
+        fn emit_vkeys_val_load(&mut self, pc: usize, vl: VKeysValLoad) {
+            let slot_off = self.vkeys_off + (vl.slot_idx as i32) * 32;
+            let ov_load = self.a.create_label();
+            let slow = self.a.create_label();
+            let done = self.a.create_label();
+
+            // 1. Check `sids_ptr != null`
+            self.a.mov_rm64(Reg::R8, Reg::Rsp, slot_off);
+            self.a.test_rr(Reg::R8, Reg::R8);
+            self.a.jcc(Cc::E, slow);
+
+            // 2. Check `obj_reg == TAG_OBJ | origin_oid` & `obj.shape == origin_shape` & `!FLAG_HAS_OWN_META`
+            self.load_reg_canon(Reg::Rsi, vl.obj_reg, Reg::Rcx);
+            self.a.mov_rm32(Reg::Rax, Reg::Rsp, slot_off + 16);
+            self.a.mov_r_imm64(Reg::Rcx, TAG_OBJ);
+            self.a.or_rr(Reg::Rax, Reg::Rcx);
+            self.a.cmp_rr(Reg::Rsi, Reg::Rax);
+            self.a.jcc(Cc::Ne, slow);
+
+            self.a.mov32_rr(Reg::R9, Reg::Rsi);
+            self.a.shl_ri(Reg::R9, 6);
+            self.a.add_rr(Reg::R9, Reg::R12);
+            self.a.mov_rm32(Reg::Rax, Reg::R9, 0);
+            self.a.cmp_rm32(Reg::Rax, Reg::Rsp, slot_off + 20);
+            self.a.jcc(Cc::Ne, slow);
+            self.a.test_m8_i(Reg::R9, 5, FLAG_HAS_OWN_META);
+            self.a.jcc(Cc::Ne, slow);
+
+            // 3. Verify `0 <= idx < len` and `k_reg == TAG_STR | sids_ptr[idx]`
+            if let Some(hw) = self.is_unboxed_i32(vl.idx_reg) {
+                self.a.mov32_rr(Reg::Rdx, hw);
+            } else {
+                self.load_reg_raw(Reg::Rdx, vl.idx_reg);
+                self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, slow);
+            }
+            self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+            self.a.jcc(Cc::S, slow);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rdx);
+            self.a.cmp_rm64(Reg::Rdx, Reg::Rsp, slot_off + 8);
+            self.a.jcc(Cc::Ae, slow);
+
+            self.load_reg_raw(Reg::R10, vl.k_reg);
+            self.a.mov_rm32_sib(Reg::Rax, Reg::R8, Reg::Rdx, 4, 0);
+            self.a.mov_r_imm64(Reg::Rcx, TAG_STR);
+            self.a.or_rr(Reg::Rax, Reg::Rcx);
+            self.a.cmp_rr(Reg::R10, Reg::Rax);
+            self.a.jcc(Cc::Ne, slow);
+
+            // 4. Direct slot load (`idx < INLINE_SLOTS` inline, else overflow)!
+            self.a.cmp32_ri(Reg::Rdx, INLINE_SLOTS as i32);
+            self.a.jcc(Cc::Ae, ov_load);
+            self.a.mov_rm64_sib(Reg::Rax, Reg::R9, Reg::Rdx, 8, 16);
+            self.a.bind_label(done);
+            self.store_reg_raw(vl.dst, Reg::Rax);
+            self.set_last_rax_if_unpinned(vl.dst);
+
+            self.a.enter_cold();
+            self.last_rax_vreg = None;
+            self.a.bind_label(ov_load);
+            self.a.sub32_ri(Reg::Rdx, INLINE_SLOTS as i32);
+            self.a.mov_rm32(Reg::Rax, Reg::R9, 12);
+            self.a.cmp32_ri(Reg::Rax, -1);
+            self.a.jcc(Cc::E, slow);
+            self.a.shl_ri(Reg::Rax, 4);
+            self.a
+                .mov_rm64(Reg::Rcx, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+            self.a.add_rr(Reg::Rax, Reg::Rcx);
+            self.a.cmp_rm64(Reg::Rdx, Reg::Rax, 8);
+            self.a.jcc(Cc::Ae, slow);
+            self.a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+            self.a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rdx, 8, 0);
+            self.a.jmp(done);
+
+            self.a.bind_label(slow);
+            self.emit_clear_cse_and_inline_on_slow(pc);
+            self.load_reg_canon_cold(Reg::Rsi, vl.obj_reg, Reg::Rcx);
+            self.load_reg_canon_cold(Reg::Rdx, vl.k_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a
+                .call_abs(jit_helpers::jit_get_elem as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.jmp(done);
+            self.a.leave_cold();
+        }
+
+        /// Self-healing O(1) Constant-Property / Enum `switch` dispatch (`DenseObj`, `DenseInt`,
+        /// `HashBits`, + 100%-spec cold getter/Proxy fallback).
+        fn emit_prop_switch(&mut self, psw: &PropSwitchPlan) {
+            debug_assert!(self.prop_switch_arena_idx < self.prop_switch_arena_len);
+            let cell_ptr =
+                unsafe { self.prop_switch_arena_ptr.add(self.prop_switch_arena_idx) } as usize;
+            self.prop_switch_arena_idx += 1;
+
+            let default_lbl = self.active_pc_label(psw.default_pc);
+            let cold_init = self.a.create_label();
+            let dispatch_ready = self.a.create_label();
+            let try_mode2 = self.a.create_label();
+            let mode2_range = self.a.create_label();
+            let mode2_f64 = self.a.create_label();
+            let try_mode3 = self.a.create_label();
+            let hash_loop = self.a.create_label();
+            let jump_arm = self.a.create_label();
+            let cold_fallback = self.a.create_label();
+            let tbl_lbl = self.a.create_label();
+
+            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+
+            // 1. Validate live root binding (`expected_root_bits` at `[r8 + 8]`)
+            if psw.root_is_global {
+                self.a
+                    .cmp_m64_i(Reg::Rbx, VM_GLOBAL_SLOTS_LEN_OFF, psw.root_atom as i32);
+                self.a.jcc(Cc::Be, cold_init);
+                self.a
+                    .mov_rm64(Reg::Rcx, Reg::Rbx, VM_GLOBAL_SLOTS_PTR_OFF);
+                if let Some(disp) = (psw.root_atom as usize)
+                    .checked_mul(8)
+                    .and_then(|o| i32::try_from(o).ok())
+                {
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rcx, disp);
+                } else {
+                    self.a.mov_r_imm32(Reg::Rax, psw.root_atom);
+                    self.a.mov_rm64_sib(Reg::Rdx, Reg::Rcx, Reg::Rax, 8, 0);
+                }
+            } else {
+                self.a
+                    .mov_rm64(Reg::Rax, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+                self.a
+                    .mov_rm32(Reg::Rax, Reg::Rax, (psw.root_uv_idx as i32) * 4);
+                self.a.shl_ri(Reg::Rax, 4);
+                self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_UPVALUES_PTR_OFF);
+                self.a.add_rr(Reg::Rax, Reg::Rcx);
+                self.a.cmp_m8_i(Reg::Rax, 0, 0);
+                self.a.jcc(Cc::E, cold_fallback);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rax, 8);
+            }
+            self.a.cmp_rm64(Reg::Rdx, Reg::R8, 8);
+            self.a.jcc(Cc::Ne, cold_init);
+
+            // 2. Validate `combined_epoch == (total_gc_runs << 32) + proto_epoch` (`[r8 + 0]`)
+            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
+            self.a.shl_ri(Reg::Rcx, 32);
+            self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+            self.a.add_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
+            self.a.jcc(Cc::Ne, cold_init);
+
+            self.a.bind_label(dispatch_ready);
+            // Mode 1 (`DenseObj`, predicted taken on `tokTypes` / object token singletons!)
+            self.a.cmp_m8_i(Reg::R8, 40, 1);
+            self.a.jcc(Cc::Ne, try_mode2);
+            self.load_reg_canon(Reg::Rax, psw.disc_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+            self.a.jcc(Cc::Ne, default_lbl);
+            self.a.mov32_rr(Reg::Rax, Reg::Rax);
+            self.a.mov_rm32(Reg::R9, Reg::R8, 32);
+            self.a.sub32_rr(Reg::Rax, Reg::R9); // eax -= min_key
+            self.a.cmp_rm32(Reg::Rax, Reg::R8, 36); // eax <= span?
+            self.a.jcc(Cc::A, default_lbl);
+            self.a.mov_rm64(Reg::R9, Reg::R8, 16); // dense_buf.as_ptr()
+            self.a.movzx_rm16_sib(Reg::Rax, Reg::R9, Reg::Rax, 2, 0);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, default_lbl);
+
+            // Jump to `tbl_lbl + (eax - 1) * 5`
+            self.a.bind_label(jump_arm);
+            self.a.sub32_ri(Reg::Rax, 1);
+            self.a.lea_rip_label(Reg::Rcx, tbl_lbl);
+            self.a.lea_sib(Reg::Rax, Reg::Rax, Reg::Rax, 4, 0);
+            self.a.add_rr(Reg::Rcx, Reg::Rax);
+            self.a.jmp_r(Reg::Rcx);
+
+            // Mode 2 (`DenseInt`, TypeScript integer enums / numeric token tables)
+            self.a.bind_label(try_mode2);
+            self.a.cmp_m8_i(Reg::R8, 40, 2);
+            self.a.jcc(Cc::Ne, try_mode3);
+            if let Some(hw) = self.is_unboxed_i32(psw.disc_reg) {
+                self.a.mov32_rr(Reg::Rax, hw);
+            } else {
+                self.load_reg_canon(Reg::Rax, psw.disc_reg, Reg::Rcx);
+                self.a.mov_rr(Reg::Rcx, Reg::Rax);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ne, mode2_f64);
+            }
+            self.a.bind_label(mode2_range);
+            self.a.mov32_rr(Reg::Rax, Reg::Rax);
+            self.a.mov_rm32(Reg::R9, Reg::R8, 32);
+            self.a.sub32_rr(Reg::Rax, Reg::R9);
+            self.a.cmp_rm32(Reg::Rax, Reg::R8, 36);
+            self.a.jcc(Cc::A, default_lbl);
+            self.a.mov_rm64(Reg::R9, Reg::R8, 16);
+            self.a.movzx_rm16_sib(Reg::Rax, Reg::R9, Reg::Rax, 2, 0);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, default_lbl);
+            self.a.jmp(jump_arm);
+
+            // Mode 3 (`HashBits`, sparse object / primitive enum values)
+            self.a.bind_label(try_mode3);
+            self.a.cmp_m8_i(Reg::R8, 40, 3);
+            self.a.jcc(Cc::Ne, cold_fallback);
+            self.load_reg_canon(Reg::Rsi, psw.disc_reg, Reg::Rcx);
+            self.a.mov_rm64(Reg::R9, Reg::R8, 16); // hash_keys.as_ptr()
+            self.a.mov_rm32(Reg::R10, Reg::R8, 36); // mask
+            self.a.mov_rr(Reg::Rax, Reg::Rsi);
+            self.a.shr_ri(Reg::Rax, 32);
+            self.a.xor32_rr(Reg::Rax, Reg::Rsi);
+            self.a.imul32_rri(Reg::Rax, Reg::Rax, 0x9E37_79B9);
+            self.a.shr32_ri(Reg::Rax, 16);
+            self.a.and32_rr(Reg::Rax, Reg::R10);
+            self.a.bind_label(hash_loop);
+            self.a.mov_rm64_sib(Reg::Rcx, Reg::R9, Reg::Rax, 8, 0);
+            self.a.cmp_ri(Reg::Rcx, -1);
+            self.a.jcc(Cc::E, default_lbl);
+            self.a.cmp_rr(Reg::Rcx, Reg::Rsi);
+            let hash_hit = self.a.create_label();
+            self.a.jcc(Cc::E, hash_hit);
+            self.a.add32_ri(Reg::Rax, 1);
+            self.a.and32_rr(Reg::Rax, Reg::R10);
+            self.a.jmp(hash_loop);
+            self.a.bind_label(hash_hit);
+            self.a.mov_rm64(Reg::R9, Reg::R8, 24); // hash_vals.as_ptr()
+            self.a.movzx_rm16_sib(Reg::Rax, Reg::R9, Reg::Rax, 2, 0);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, default_lbl);
+            self.a.jmp(jump_arm);
+
+            self.a.bind_label(tbl_lbl);
+            for &tgt_pc in &psw.targets {
+                let lbl = self.active_pc_label(tgt_pc);
+                self.a.jmp(lbl);
+            }
+
+            self.a.enter_cold();
+            if self.is_unboxed_i32(psw.disc_reg).is_none() {
+                self.a.bind_label(mode2_f64);
+                self.a.cmp32_ri(Reg::Rcx, TAG_INT_HI);
+                self.a.jcc(Cc::Ae, default_lbl);
+                self.a.movq_xmm_r64(Xmm::Xmm0, Reg::Rax);
+                self.a.cvttsd2si_r32_xmm(Reg::Rax, Xmm::Xmm0);
+                self.a.cvtsi2sd_xmm_r32(Xmm::Xmm1, Reg::Rax);
+                self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                self.a.jp(default_lbl);
+                self.a.jcc(Cc::Ne, default_lbl);
+                self.a.jmp(mode2_range);
+            }
+
+            self.a.bind_label(cold_init);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
+            self.a
+                .call_abs(loop_prop_switch_init as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.a.cmp_m8_i(Reg::R8, 40, 0);
+            self.a.jcc(Cc::Ne, dispatch_ready);
+
+            self.a.bind_label(cold_fallback);
+            for s in 0..self.plan.cse_plan.num_slots {
+                let off = self.cse_off + (s as i32) * 16;
+                self.a.mov_mi64_sext(Reg::Rsp, off, 0);
+                self.a.mov_mi64_sext(Reg::Rsp, off + 8, 0);
+            }
+            for s in 0..self.plan.ta_hoist_slots.len() {
+                self.a
+                    .mov_mi64_sext(Reg::Rsp, self.ta_hoist_off + (s as i32) * 16, 0);
+            }
+            self.load_reg_canon_cold(Reg::Rdx, psw.disc_reg, Reg::Rcx);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
+            self.a
+                .call_abs(loop_prop_switch_fallback as *const () as usize);
+            self.reload_objs_ptr();
+            self.check_exc(Reg::Rax);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, default_lbl);
+            self.a.jmp(jump_arm);
+            self.a.leave_cold();
         }
 
         /// Local Scalar Replacement of Aggregates (`{ value, issues }` in `L5_zod`):
@@ -8223,6 +8956,38 @@ impl<'a> LoopEmitter<'a> {
                     self.store_reg_raw(ins.dst, Reg::Rax);
                 }
 
+                Op::CreateClass => {
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                    let has_super = if ins.b != 0xFFFF {
+                        self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
+                        1u32
+                    } else {
+                        self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+                        0u32
+                    };
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rcx, has_super);
+                    self.a
+                        .call_abs(jit_v06_helpers::jit_create_class as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.store_reg_raw(ins.dst, Reg::Rax);
+                }
+                Op::DefineMethod => {
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_canon(Reg::Rsi, ins.dst, Reg::Rcx);
+                    self.load_reg_canon(Reg::Rdx, ins.a, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rcx, self.chunk_idx as u32);
+                    self.a.mov_r_imm32(Reg::R8, ins.b as u32);
+                    self.a.mov_r_imm32(Reg::R9, ins.flags as u32);
+                    self.a
+                        .call_abs(jit_v06_helpers::jit_define_method as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                }
+
                 // Rejected in `analyze_chunk`
                 Op::Yield
                 | Op::YieldStar
@@ -8231,8 +8996,6 @@ impl<'a> LoopEmitter<'a> {
                 | Op::DynamicImport
                 | Op::LoadImportMeta
                 | Op::LoadSuperProto
-                | Op::CreateClass
-                | Op::DefineMethod
                 | Op::LoadArguments => {
                     unreachable!("ineligible op {:?} reached loop_compiler emitter", ins.op);
                 }
@@ -8478,6 +9241,28 @@ impl<'a> LoopEmitter<'a> {
             self.a.jmp(done);
 
             self.a.bind_label(slow_c_abi);
+            // Zero-alloc, CSE-preserving identity fast path for `"" + str` and `str + ""`
+            // (`str_id == 0` is the interned empty string; eliminates 42k+ `loop_add_slow` calls
+            // and CSE wipes in lexer loops like `word += input.slice(...)`!).
+            let slow_real_c_abi = self.a.create_label();
+            self.a.mov_rr(Reg::Rcx, Reg::Rax);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
+            self.a.jcc(Cc::Ne, slow_real_c_abi);
+            self.a.mov_rr(Reg::Rcx, Reg::Rdx);
+            self.a.shr_ri(Reg::Rcx, 48);
+            self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
+            self.a.jcc(Cc::Ne, slow_real_c_abi);
+            self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+            self.a.jcc(Cc::E, done); // `str + ""` -> `Rax` already holds `a`!
+            let lhs_non_empty = self.a.create_label();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, lhs_non_empty);
+            self.a.mov_rr(Reg::Rax, Reg::Rdx); // `"" + str` -> `b`!
+            self.a.jmp(done);
+            self.a.bind_label(lhs_non_empty);
+            self.a.bind_label(slow_real_c_abi);
+
             self.emit_clear_cse_and_inline_on_slow(pc);
             if self.may_be_u48(a) {
                 self.emit_canon_u48_inline(Reg::Rax, Reg::Rcx);

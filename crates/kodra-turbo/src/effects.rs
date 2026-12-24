@@ -270,6 +270,7 @@ pub fn op_effects(
         | Op::GenericNot { .. }
         | Op::GenericTypeof { .. }
         | Op::IsTypeof { .. }
+        | Op::IsNumberPred { .. }
         | Op::GenericStrictEq { .. }
         | Op::GenericStrictNeq { .. }
         | Op::StrCharCodeAt { .. } => EffectSummary::PURE,
@@ -484,7 +485,7 @@ pub fn op_effects(
         // Fresh unescaped `{}` property write guarded by `GuardProtoEpoch`: mutates ONLY own
         // properties/shape (never upvalues, globals, arrays, prototypes, or arbitrary JS!).
         Op::SetPropGeneric {
-            fresh_plain: true, ..
+            fresh_plain: 2, ..
         } => EffectSummary::new(
             EffectMask::PROTO,
             EffectMask(
@@ -497,9 +498,7 @@ pub fn op_effects(
         | Op::GenericIn { .. }
         | Op::GenericInstanceof { .. }
         | Op::GetPropGeneric { .. }
-        | Op::SetPropGeneric {
-            fresh_plain: false, ..
-        }
+        | Op::SetPropGeneric { .. }
         | Op::GetElemGeneric { .. }
         | Op::SetElemGeneric { .. }
         | Op::GetLengthGeneric { .. }
@@ -507,6 +506,7 @@ pub fn op_effects(
         | Op::ObjectSpread { .. }
         | Op::DefinePropGeneric { .. }
         | Op::CallJs { .. }
+        | Op::CallSelf { .. }
         | Op::CallDirectChunk { .. }
         | Op::ConstructJs { .. } => EffectSummary::new(EffectMask::ALL_MUTABLE_HEAP, EffectMask::ALL),
     }

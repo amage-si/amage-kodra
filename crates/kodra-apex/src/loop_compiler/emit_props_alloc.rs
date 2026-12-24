@@ -21,6 +21,27 @@
             emit_l1_write_barrier(&mut self.a, oid_reg, ptr_tmp, idx_tmp, one_tmp);
         }
 
+        /// Generational L1 card-table write barrier:
+        /// - 0 instructions when `val_vreg` is statically `UnboxedI32` (never a heap pointer!).
+        /// - Otherwise emits the 6-instruction branchless L1 `dirty_cards_ptr[(oid >> 9) & 8191] = 1`
+        ///   write barrier (no branch misprediction on mixed object/primitive stores, and honors
+        ///   the `w2a_dirty_cards_write_barrier` invariant on dynamic boxed stores).
+        #[inline]
+        fn emit_write_barrier_for_val(
+            &mut self,
+            val_vreg: u16,
+            oid_reg: Reg,
+            _val_bits_reg: Reg,
+            ptr_tmp: Reg,
+            idx_tmp: Reg,
+            one_tmp: Reg,
+        ) {
+            if self.is_unboxed_i32(val_vreg).is_some() {
+                return;
+            }
+            self.emit_write_barrier(oid_reg, ptr_tmp, idx_tmp, one_tmp);
+        }
+
         fn emit_new_object(&mut self, dst: u16) {
             let retry_alloc = self.a.create_label();
             let refill = self.a.create_label();
@@ -1248,17 +1269,24 @@
                             self.store_reg_raw(dst, Reg::Rax);
                         }
                         MonoGetFast::None => {
-                            // Standard compact 4-way IC Way 0 inline hot path (overflow/proto/way1..3
-                            // dispatch through shared `get_prop_thunk`, keeping per-site code tiny!
-                            // Warmed & dominant-origin overflow/proto sites compile directly into
-                            // `MonoGetFast::{OwnOverflow, ProtoInline, ProtoOverflow}`.)
+                            // Standard compact 4-way IC Way 0 inline hot path (0 extra bytes/labels
+                            // on cold unprofiled functions like `mega300`/`helper0..7`, + 21-byte
+                            // shared `get_way0_ext_thunk` stub on warm polymorphic sites!).
+                            let way0_ext = if prop_ic.state != 0
+                                && self.cold_thunks.get_way0_ext_thunk != 0
+                            {
+                                Some(self.a.create_label())
+                            } else {
+                                None
+                            };
+
                             self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                             self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                             self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                             self.a.jcc(Cc::Ne, cold_miss);
                             self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
                             self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
-                            self.a.jcc(Cc::Ne, cold_miss);
+                            self.a.jcc(Cc::Ne, way0_ext.unwrap_or(cold_miss));
                             self.a.mov_rm64_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 1, 0);
                             if let Some(try_str) = shared_str_fallback {
                                 self.a.jmp(done);
@@ -1273,6 +1301,20 @@
                             }
                             self.a.bind_label(done);
                             self.store_reg_raw(dst, Reg::Rax);
+
+                            if let Some(ext_lbl) = way0_ext {
+                                self.a.enter_cold();
+                                self.a.bind_label(ext_lbl);
+                                self.a.mov_r_imm64(
+                                    Reg::R11,
+                                    self.cold_thunks.get_way0_ext_thunk as u64,
+                                );
+                                self.a.call_r(Reg::R11);
+                                self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                                self.a.jcc(Cc::E, done);
+                                self.a.jmp(cold_miss);
+                                self.a.leave_cold();
+                            }
                         }
                     }
                 }
@@ -1305,7 +1347,6 @@
                     self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
                 }
             }
-            self.emit_clear_cse_and_inline_on_slow(pc);
             let packed_ic_flags: u32 = (ic_idx as u32)
                 | if is_special_prop {
                     GET_PROP_FLAG_SPECIAL
@@ -1325,9 +1366,28 @@
                 self.a
                     .mov_r_imm64(Reg::R11, self.cold_thunks.get_prop_thunk as u64);
                 self.a.call_r(Reg::R11);
-                self.a.test32_rr(Reg::Rdx, Reg::Rdx);
-                self.a.jcc(Cc::Ne, self.exc_lbl);
+                if self.has_any_slow_clear(pc, 0) {
+                    if use_cached_self_nop {
+                        let skip_clear = self.a.create_label();
+                        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, skip_clear);
+                        self.a.cmp32_ri(Reg::Rdx, 1);
+                        self.a.jcc(Cc::E, self.exc_lbl);
+                        self.emit_clear_cse_and_inline_on_slow(pc);
+                        self.a.bind_label(skip_clear);
+                    } else {
+                        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::E, done);
+                        self.a.cmp32_ri(Reg::Rdx, 1);
+                        self.a.jcc(Cc::E, self.exc_lbl);
+                        self.emit_clear_cse_and_inline_on_slow(pc);
+                    }
+                } else {
+                    self.a.cmp32_ri(Reg::Rdx, 1);
+                    self.a.jcc(Cc::E, self.exc_lbl);
+                }
             } else {
+                self.emit_clear_cse_and_inline_on_slow(pc);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_r_imm32(Reg::Rdx, ic_idx as u32);
                 self.a
@@ -1596,7 +1656,14 @@
                     self.a.jcc(Cc::Ne, cold_miss);
                     self.a.mov_rm64(Reg::Rcx, Reg::Rsp, slot_off + 8);
                     self.a.mov_mr64(Reg::Rcx, byte_off, Reg::Rdx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 SetCseFast::Inline { slot_off, byte_off } => {
@@ -1608,7 +1675,14 @@
                     self.a.test32_ri(Reg::Rcx, SET_PROP_KIND_FLAGS_MASK as i32);
                     self.a.jcc(Cc::Ne, cold_miss);
                     self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 SetCseFast::None => {
@@ -1670,7 +1744,14 @@
                         self.a.jcc(Cc::Ne, cold_miss);
                     }
                     self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 MonoSetFast::OwnOverflow { ov_idx, byte_off } => {
@@ -1691,7 +1772,14 @@
                     self.a.jcc(Cc::Be, cold_miss);
                     self.a.mov_rm64(Reg::Rcx, Reg::Rcx, 0);
                     self.a.mov_mr64(Reg::Rcx, byte_off, Reg::Rdx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 MonoSetFast::TransitionInline {
@@ -1712,7 +1800,14 @@
                     self.a.mov_mi32(Reg::Rax, 0, new_shape as i32);
                     self.a.mov_r_imm32(Reg::Rcx, (slot as u32) + 1);
                     self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 MonoSetFast::PolyOwn { count, entries } => {
@@ -1767,14 +1862,20 @@
                         }
                     }
                     self.a.bind_label(wb_lbl);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
                 MonoSetFast::None => {
-                    // Compact 4-way LoopSetPropIcCell Way 0 inline overwrite (transitions, overflow,
-                    // and way 1..3 dispatch through shared `set_prop_thunk`; warmed & dominant-origin
-                    // overflow & inline-transition sites compile straight into `MonoSetFast::OwnOverflow` /
-                    // `TransitionInline`!).
+                    // Compact 4-way LoopSetPropIcCell Way 0 inline overwrite (0 extra cold bytes/labels;
+                    // `set_prop_thunk` returns `Eax = 0` on Way 0..3 / `SetPropStubEntry` overwrites so
+                    // active `BB-ShapeCSE` slots stay 100% preserved!).
                     self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
@@ -1783,7 +1884,14 @@
                     self.a.test32_ri(Reg::Rcx, 0xC000_0000u32 as i32);
                     self.a.jcc(Cc::Ne, cold_miss);
                     self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 1, 0, Reg::Rdx);
-                    self.emit_write_barrier(Reg::Rsi, Reg::Rcx, Reg::Rax, Reg::R8);
+                    self.emit_write_barrier_for_val(
+                        val_reg,
+                        Reg::Rsi,
+                        Reg::Rdx,
+                        Reg::Rcx,
+                        Reg::Rax,
+                        Reg::R8,
+                    );
                     self.a.bind_label(done);
                 }
             }
@@ -1793,8 +1901,6 @@
             // ---- Compact shared-thunk cold stub (~45 B vs ~450 B previously!) ----
             self.a.enter_cold();
             self.a.bind_label(cold_miss);
-            self.emit_clear_cse_mask(set_slow_clear);
-            self.emit_clear_cse_and_inline_on_slow(pc);
             // RSI = obj_bits, RDX = val_bits ALREADY intact across hot path!
             let packed_atom_ic: u64 = ((atom.0 as u64) << 32) | (ic_idx as u64);
             self.a.mov_r_imm64(Reg::Rcx, packed_atom_ic);
@@ -1804,9 +1910,20 @@
                 self.a
                     .mov_r_imm64(Reg::R11, self.cold_thunks.set_prop_thunk as u64);
                 self.a.call_r(Reg::R11);
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ne, self.exc_lbl);
+                if self.has_any_slow_clear(pc, set_slow_clear) {
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::E, done);
+                    self.a.cmp32_ri(Reg::Rax, 1);
+                    self.a.jcc(Cc::E, self.exc_lbl);
+                    self.emit_clear_cse_mask(set_slow_clear);
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                } else {
+                    self.a.cmp32_ri(Reg::Rax, 1);
+                    self.a.jcc(Cc::E, self.exc_lbl);
+                }
             } else {
+                self.emit_clear_cse_mask(set_slow_clear);
+                self.emit_clear_cse_and_inline_on_slow(pc);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rcx);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a

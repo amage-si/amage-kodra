@@ -1283,13 +1283,29 @@ where
             "Iterator next is not a function",
         ));
     }
+    let next_native = next_fn.as_obj_id().and_then(|nid| {
+        let no = vm.heap.objects[nid as usize];
+        if no.kind == ObjKind::NativeFn {
+            Some(vm.heap.native_fns[no.extra as usize].func)
+        } else {
+            None
+        }
+    });
+    let iter_res_shape = vm.heap.iter_result_shape;
     let mut steps = 0usize;
     loop {
         steps += 1;
         if steps > 10_000_000 {
             return Err(throw_error_kind(vm, "RangeError", "Iterator exceeded maximum steps"));
         }
-        let step = vm.call_value(next_fn, iter, &[])?;
+        let step = if let Some(nf) = next_native {
+            vm.native_depth += 1;
+            let r = nf(vm, iter, &[]);
+            vm.native_depth -= 1;
+            r?
+        } else {
+            vm.call_value(next_fn, iter, &[])?
+        };
         let Some(step_oid) = step.as_obj_id() else {
             return Err(throw_error_kind(
                 vm,
@@ -1297,11 +1313,24 @@ where
                 "Iterator result is not an object",
             ));
         };
-        let done = get_prop_atom_checked(vm, step_oid, atoms::DONE)?;
-        if vm.is_truthy(done) {
+        let step_obj = vm.heap.objects[step_oid as usize];
+        let (done, val) = if iter_res_shape != 0
+            && step_obj.shape == iter_res_shape
+            && (step_obj.flags & FLAG_HAS_OWN_META) == 0
+            && !vm.array_or_obj_proto_has_accessor
+        {
+            (step_obj.inline_slots[1], step_obj.inline_slots[0])
+        } else {
+            let d = get_prop_atom_checked(vm, step_oid, atoms::DONE)?;
+            if vm.is_truthy(d) {
+                break;
+            }
+            let v = get_prop_atom_checked(vm, step_oid, atoms::VALUE)?;
+            (d, v)
+        };
+        if done == Value::TRUE || (done != Value::FALSE && vm.is_truthy(done)) {
             break;
         }
-        let val = get_prop_atom_checked(vm, step_oid, atoms::VALUE)?;
         if let Err(e) = f(vm, val) {
             let _ = iterator_close_es(vm, iter, true);
             return Err(e);
@@ -1341,6 +1370,81 @@ fn resolve_jit_hof_entry(vm: &Vm, chunk_idx: usize) -> Option<JitHofEntry> {
         .copied()
         .flatten()
         .map(JitHofEntry::Generic)
+}
+
+#[inline(always)]
+fn resolve_jit_hof_entry_this(vm: &Vm, chunk_idx: usize, eff_this: Value) -> Option<JitHofEntry> {
+    let can_omit_this = eff_this.is_undefined()
+        || vm
+            .program
+            .chunks
+            .get(chunk_idx)
+            .is_some_and(|ch| ch.is_arrow);
+    if can_omit_this {
+        resolve_jit_hof_entry(vm, chunk_idx)
+    } else {
+        vm.jit_entries
+            .get(chunk_idx)
+            .copied()
+            .flatten()
+            .map(JitHofEntry::Generic)
+    }
+}
+
+/// Resolve `cb` (either `ObjKind::Closure` or 0-arg `ObjKind::BoundFn` wrapping `Closure`) to
+/// `(closure_oid, chunk_idx, effective_this)` for direct `JitFn1`/`JitCmp2Fn`/`JitFn` HOF loops!
+#[inline]
+fn resolve_jit_hof_target(vm: &Vm, cb: Value, this_arg: Value) -> Option<(u32, usize, Value)> {
+    if !vm.jit_enabled {
+        return None;
+    }
+    let mut oid = cb.as_obj_id()?;
+    let mut eff_this = this_arg;
+    let mut bound_seen = false;
+    for _ in 0..4 {
+        let obj = vm.heap.objects[oid as usize];
+        match obj.kind {
+            ObjKind::Closure => {
+                let cl = &vm.heap.closures[obj.extra as usize];
+                return Some((oid, cl.chunk_idx as usize, eff_this));
+            }
+            ObjKind::BoundFn => {
+                let bf = &vm.heap.bound_fns[obj.extra as usize];
+                if !bf.bound_args.is_empty() || bf.target == INVALID_OBJ {
+                    return None;
+                }
+                if !bound_seen {
+                    eff_this = bf.bound_this;
+                    bound_seen = true;
+                }
+                oid = bf.target;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum NativeHofFast {
+    BooleanCtor,
+    Direct(crate::heap::NativeFnPtr),
+}
+
+#[inline]
+fn resolve_native_hof_fast(vm: &Vm, cb: Value) -> Option<NativeHofFast> {
+    let oid = cb.as_obj_id()?;
+    let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::NativeFn {
+        let nf = vm.heap.native_fns[obj.extra as usize].func;
+        if std::ptr::fn_addr_eq(nf, boolean_ctor_fn as crate::heap::NativeFnPtr) {
+            Some(NativeHofFast::BooleanCtor)
+        } else {
+            Some(NativeHofFast::Direct(nf))
+        }
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -4571,6 +4675,196 @@ pub(crate) fn is_own_prop_present_and_enumerable(vm: &Vm, oid: u32, atom: Atom) 
     is_own_slot_enumerable(vm, oid, atom)
 }
 
+const ASSIGN_MERGE_IC_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct AssignMergeIcEntry {
+    vm_id: u64,
+    ckpt_gen: u64,
+    dst_shape: crate::shape::ShapeId,
+    src_shape: crate::shape::ShapeId,
+    out_shape: crate::shape::ShapeId,
+    out_slot_len: u16,
+    pair_count: u8,
+    pairs: [(u8, u16); 8], // (src_slot, dst_slot) — supports inline AND overflow targets!
+}
+
+impl AssignMergeIcEntry {
+    const EMPTY: Self = Self {
+        vm_id: u64::MAX,
+        ckpt_gen: u64::MAX,
+        dst_shape: u32::MAX,
+        src_shape: u32::MAX,
+        out_shape: 0,
+        out_slot_len: 0,
+        pair_count: 0,
+        pairs: [(0, 0); 8],
+    };
+}
+
+thread_local! {
+    static ASSIGN_MERGE_IC: std::cell::UnsafeCell<[AssignMergeIcEntry; ASSIGN_MERGE_IC_SLOTS]> =
+        const { std::cell::UnsafeCell::new([AssignMergeIcEntry::EMPTY; ASSIGN_MERGE_IC_SLOTS]) };
+}
+
+/// O(1) shape-transition IC for merging a clean `ObjKind::Plain` source (`1..=8` enumerable
+/// properties, `sobj.slot_len <= 16`) into ANY clean `ObjKind::Plain` target (inline OR overflow)!
+/// Used by both 3+-arg `Object.assign({}, a, b)` and `jit_object_assign2_fast(existing, patch)`.
+pub(crate) fn try_assign_clean_plain_merge_ic(vm: &mut Vm, toid: u32, soid: u32) -> bool {
+    if toid == soid || toid == vm.global_obj {
+        return false;
+    }
+    let dobj = vm.heap.objects[toid as usize];
+    let sobj = vm.heap.objects[soid as usize];
+    let d_shape = dobj.shape;
+    let s_shape = sobj.shape;
+    if d_shape == 0 || s_shape == 0 {
+        return false;
+    }
+    let vm_id = vm.vm_instance_id;
+    let ckpt_gen = vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
+    let slot = (((d_shape as usize).wrapping_mul(131)) ^ (s_shape as usize))
+        & (ASSIGN_MERGE_IC_SLOTS - 1);
+    let cached = ASSIGN_MERGE_IC.with(|cell| unsafe { (*cell.get())[slot] });
+    if cached.vm_id == vm_id
+        && cached.ckpt_gen == ckpt_gen
+        && cached.dst_shape == d_shape
+        && cached.src_shape == s_shape
+        && (sobj.slot_len as usize) <= 16
+        && (cached.out_shape as usize) < vm.heap.shapes.shapes.len()
+    {
+        let mut vals = [Value::UNDEFINED; 8];
+        let k = cached.pair_count as usize;
+        if (sobj.slot_len as usize) <= crate::heap::INLINE_SLOTS {
+            for i in 0..k {
+                let (ss, _) = cached.pairs[i];
+                vals[i] = sobj.inline_slots[ss as usize];
+            }
+        } else {
+            for i in 0..k {
+                let (ss, _) = cached.pairs[i];
+                vals[i] = vm.heap.get_slot(soid, ss as u16);
+            }
+        }
+        if (cached.out_slot_len as usize) <= crate::heap::INLINE_SLOTS {
+            let dst_mut = &mut vm.heap.objects[toid as usize];
+            for i in 0..k {
+                let (_, ds) = cached.pairs[i];
+                dst_mut.inline_slots[ds as usize] = vals[i];
+            }
+            dst_mut.shape = cached.out_shape;
+            dst_mut.slot_len = cached.out_slot_len;
+            vm.heap.mark_card_dirty(toid);
+        } else {
+            for i in 0..k {
+                let (_, ds) = cached.pairs[i];
+                vm.heap.set_slot(toid, ds, vals[i]);
+            }
+            let dst_mut = &mut vm.heap.objects[toid as usize];
+            dst_mut.shape = cached.out_shape;
+            dst_mut.slot_len = cached.out_slot_len;
+            vm.heap.mark_card_dirty(toid);
+            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+        }
+        return true;
+    }
+
+    // Populate IC on miss when `sobj` has `<= 16` total slots and `1..=8` enumerable props
+    if (sobj.slot_len as usize) > 16 {
+        return false;
+    }
+    let ssh = vm.heap.shapes.get(s_shape);
+    let prop_len = ssh.prop_order.len();
+    if prop_len == 0 || prop_len > 16 || sobj.slot_len as usize != prop_len || ssh.has_own_accessor {
+        return false;
+    }
+    let dsh = vm.heap.shapes.get(d_shape);
+    if dsh.has_own_accessor || dsh.has_non_writable() || dobj.slot_len as usize != dsh.prop_order.len()
+    {
+        return false;
+    }
+    let has_non_enum = ssh.has_non_enumerable();
+    let mut atoms = [Atom(0); 8];
+    let mut src_slots = [0u8; 8];
+    let count: usize;
+    if !has_non_enum {
+        if prop_len > 8 || !vm.ensure_shape_own_keys_cache(s_shape) {
+            return false;
+        }
+        let entry = &vm.heap.shape_own_keys_cache[&s_shape].0;
+        if entry.len() != prop_len {
+            return false;
+        }
+        let s_order = &vm.heap.shapes.get(s_shape).prop_order;
+        if entry.as_slice() != s_order.as_slice() {
+            return false;
+        }
+        for i in 0..prop_len {
+            atoms[i] = entry[i];
+            src_slots[i] = i as u8;
+        }
+        count = prop_len;
+    } else {
+        if !vm.ensure_shape_enum_keys_cache(s_shape) {
+            return false;
+        }
+        let entry = &vm.heap.shape_enum_keys_cache[&s_shape];
+        if entry.atoms.len() > 8 {
+            return false;
+        }
+        count = entry.atoms.len();
+        for i in 0..count {
+            if (entry.slots[i] as usize) >= 16 {
+                return false;
+            }
+            atoms[i] = entry.atoms[i];
+            src_slots[i] = entry.slots[i] as u8;
+        }
+    }
+    if count == 0 {
+        return true;
+    }
+    let mut pairs = [(0u8, 0u16); 8];
+    let mut vals = [Value::UNDEFINED; 8];
+    for i in 0..count {
+        vals[i] = vm.heap.get_slot(soid, src_slots[i] as u16);
+    }
+    for i in 0..count {
+        if vm.heap.try_set_own_prop(toid, atoms[i], vals[i]).is_err() {
+            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+            return false;
+        }
+    }
+    vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+    let after_obj = vm.heap.objects[toid as usize];
+    let out_sh = vm.heap.shapes.get(after_obj.shape);
+    let mut all_found = true;
+    for i in 0..count {
+        if let Some(ds) = out_sh.lookup(atoms[i]) {
+            pairs[i] = (src_slots[i], ds);
+        } else {
+            all_found = false;
+            break;
+        }
+    }
+    if all_found {
+        let ic_entry = AssignMergeIcEntry {
+            vm_id,
+            ckpt_gen,
+            dst_shape: d_shape,
+            src_shape: s_shape,
+            out_shape: after_obj.shape,
+            out_slot_len: after_obj.slot_len,
+            pair_count: count as u8,
+            pairs,
+        };
+        ASSIGN_MERGE_IC.with(|cell| unsafe {
+            (*cell.get())[slot] = ic_entry;
+        });
+    }
+    true
+}
+
 fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     if target.is_nullish() {
@@ -4639,7 +4933,9 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                             }
                         {
                             let new_ov = if sobj.overflow != crate::heap::NO_OVERFLOW {
-                                vm.heap.clone_overflow_slot(sobj.overflow)
+                                let ov = vm.heap.clone_overflow_slot(sobj.overflow);
+                                vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                                ov
                             } else {
                                 crate::heap::NO_OVERFLOW
                             };
@@ -4651,6 +4947,10 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                                 .copy_from_slice(&sobj.inline_slots[..in_n]);
                             dst_mut.overflow = new_ov;
                             vm.heap.mark_card_dirty(toid);
+                            continue;
+                        }
+                        if try_assign_clean_plain_merge_ic(vm, toid, soid) {
+                            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
                             continue;
                         }
                         if n <= 64
@@ -4713,6 +5013,7 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
                                 for i in 0..n {
                                     vm.heap.set_own_prop(toid, abuf[i], vbuf[i]);
                                 }
+                                vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
                                 continue;
                             }
                         }
@@ -4811,9 +5112,15 @@ fn object_seal(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
 fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let Some(oid) = v.as_obj_id() {
-        vm.heap.objects[oid as usize].flags |= FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
+        let flags = vm.heap.objects[oid as usize].flags;
+        vm.heap.objects[oid as usize].flags =
+            flags | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
         // Objects inheriting from a frozen prototype can no longer shadow its properties.
-        vm.note_proto_mutation(oid);
+        if (flags & crate::heap::FLAG_IS_PROTO) != 0
+            || vm.heap.accessors.len() != vm.heap.accessors_tracked_len
+        {
+            vm.note_proto_mutation(oid);
+        }
     }
     Ok(v)
 }
@@ -5645,6 +5952,60 @@ pub(crate) fn define_property_inner(vm: &mut Vm, oid: u32, atom: Atom, desc: Val
     define_property_parsed(vm, oid, atom, parsed)
 }
 
+const DEFINE_PROP_IC_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct DefinePropDataIcEntry {
+    vm_id: u64,
+    ckpt_gen: u64,
+    proto_epoch: u64,
+    gc_count: u64,
+    key_bits: u64,
+    accessors_len: u32,
+    pre_shape: crate::shape::ShapeId,
+    desc_shape: crate::shape::ShapeId,
+    post_shape: crate::shape::ShapeId,
+    key_ptr: usize,
+    key_len: usize,
+    dst_slot: u16,
+    new_slot_len: u16,
+    val_slot: u8,
+    w_slot: u8,
+    e_slot: u8,
+    c_slot: u8,
+    expected_wec: u8,
+    meta_flag: u8,
+}
+
+impl DefinePropDataIcEntry {
+    const EMPTY: Self = Self {
+        vm_id: u64::MAX,
+        ckpt_gen: u64::MAX,
+        proto_epoch: u64::MAX,
+        gc_count: u64::MAX,
+        key_bits: u64::MAX,
+        accessors_len: u32::MAX,
+        pre_shape: u32::MAX,
+        desc_shape: u32::MAX,
+        post_shape: 0,
+        key_ptr: 0,
+        key_len: 0,
+        dst_slot: 0,
+        new_slot_len: 0,
+        val_slot: 0xFF,
+        w_slot: 0xFF,
+        e_slot: 0xFF,
+        c_slot: 0xFF,
+        expected_wec: 0,
+        meta_flag: 0,
+    };
+}
+
+thread_local! {
+    static DEFINE_PROP_DATA_IC: std::cell::UnsafeCell<[DefinePropDataIcEntry; DEFINE_PROP_IC_SLOTS]> =
+        const { std::cell::UnsafeCell::new([DefinePropDataIcEntry::EMPTY; DEFINE_PROP_IC_SLOTS]) };
+}
+
 fn object_define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
     let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -5652,15 +6013,234 @@ fn object_define_property(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<V
     let Some(oid) = obj.as_obj_id() else {
         return Err(throw_error_kind(vm, "TypeError", "Object.defineProperty called on non-object"));
     };
-    if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+    let tobj = vm.heap.objects[oid as usize];
+    if tobj.kind == ObjKind::Proxy {
         let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, key, desc)?;
         if !ok {
             return Err(throw_error_kind(vm, "TypeError", "Proxy defineProperty returned false"));
         }
         return Ok(obj);
     }
+
+    // Ultra-fast shape-transition IC for `Object.defineProperty(plainObj, strOrSymKey, { value, ... })`
+    // supporting BOTH inline (`< 6`) AND overflow (`>= 6`) target slots!
+    if tobj.kind == ObjKind::Plain
+        && oid != vm.global_obj
+        && (tobj.flags
+            & (FLAG_NON_EXTENSIBLE
+                | FLAG_SEALED
+                | FLAG_FROZEN
+                | crate::heap::FLAG_IS_PROTO
+                | crate::heap::FLAG_ARGUMENTS))
+            == 0
+        && (key.is_str() || key.is_sym())
+    {
+        if let Some(doid) = desc.as_obj_id() {
+            let dobj = vm.heap.objects[doid as usize];
+            if dobj.kind == ObjKind::Plain
+                && (dobj.flags & (FLAG_HAS_OWN_META | crate::heap::FLAG_ARGUMENTS)) == 0
+                && (dobj.slot_len as usize) <= crate::heap::INLINE_SLOTS
+            {
+                let vm_id = vm.vm_instance_id;
+                let ckpt_gen = vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
+                let proto_epoch = vm.proto_epoch;
+                let gc_count = vm.heap.total_gc_runs as u64;
+                let acc_len = vm.heap.accessors.len() as u32;
+                let pre_shape = tobj.shape;
+                let desc_shape = dobj.shape;
+                let kbits = key.bits();
+                let ic_slot = (((pre_shape as usize).wrapping_mul(131))
+                    ^ ((desc_shape as usize).wrapping_mul(17))
+                    ^ ((kbits as u32) as usize))
+                    & (DEFINE_PROP_IC_SLOTS - 1);
+                let e = DEFINE_PROP_DATA_IC.with(|cell| unsafe { (*cell.get())[ic_slot] });
+                let (kptr, klen, internal_key) = if let Some(ksid) = key.as_str_id() {
+                    let kb = vm.heap.strings[ksid as usize].as_bytes();
+                    (kb.as_ptr() as usize, kb.len(), kb.starts_with(&[0x01]))
+                } else {
+                    (0usize, 0usize, false)
+                };
+                if e.vm_id == vm_id
+                    && e.ckpt_gen == ckpt_gen
+                    && e.proto_epoch == proto_epoch
+                    && e.gc_count == gc_count
+                    && e.accessors_len == acc_len
+                    && e.pre_shape == pre_shape
+                    && e.desc_shape == desc_shape
+                    && e.key_bits == kbits
+                    && e.key_ptr == kptr
+                    && e.key_len == klen
+                    && (e.post_shape as usize) < vm.heap.shapes.shapes.len()
+                {
+                    let check_bool = |slot_idx: u8, bit: u8| -> bool {
+                        if slot_idx == 0xFF {
+                            return true;
+                        }
+                        let v = dobj.inline_slots[slot_idx as usize];
+                        if (e.expected_wec & bit) != 0 {
+                            v == Value::TRUE
+                        } else {
+                            v == Value::FALSE
+                        }
+                    };
+                    if check_bool(e.w_slot, 4)
+                        && check_bool(e.e_slot, 2)
+                        && check_bool(e.c_slot, 1)
+                    {
+                        let val = dobj.inline_slots[e.val_slot as usize];
+                        if (e.dst_slot as usize) < crate::heap::INLINE_SLOTS {
+                            let t_mut = &mut vm.heap.objects[oid as usize];
+                            t_mut.inline_slots[e.dst_slot as usize] = val;
+                            t_mut.shape = e.post_shape;
+                            t_mut.slot_len = e.new_slot_len;
+                            t_mut.flags |= e.meta_flag;
+                            vm.heap.mark_card_dirty(oid);
+                        } else {
+                            vm.heap.set_slot(oid, e.dst_slot, val);
+                            let t_mut = &mut vm.heap.objects[oid as usize];
+                            t_mut.shape = e.post_shape;
+                            t_mut.slot_len = e.new_slot_len;
+                            t_mut.flags |= e.meta_flag;
+                            vm.heap.mark_card_dirty(oid);
+                            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                        }
+                        return Ok(obj);
+                    }
+                }
+
+                // Populate IC on miss for any `pre_shape` (inline OR overflow!) when `desc` is a
+                // clean data descriptor with explicit `value` and `atom` is either absent or an
+                // existing configurable non-accessor own property!
+                if !internal_key {
+                    let dshape_ref = vm.heap.shapes.get(desc_shape);
+                    let no_own_acc = vm.heap.accessors.is_empty()
+                        || (vm.heap.accessors.len() == vm.heap.accessors_tracked_len
+                            && !dshape_ref.has_own_accessor);
+                    let proto_clean = dshape_ref.proto == INVALID_OBJ
+                        || (dshape_ref.proto == vm.heap.object_proto && obj_proto_desc_keys_clean(vm));
+                    if no_own_acc
+                        && proto_clean
+                        && dobj.slot_len as usize == dshape_ref.prop_order.len()
+                    {
+                        let a_w = vm.cached_atoms.writable;
+                        let a_e = vm.cached_atoms.enumerable;
+                        let a_c = vm.cached_atoms.configurable;
+                        let mut val_slot = 0xFFu8;
+                        let mut w_slot = 0xFFu8;
+                        let mut e_slot = 0xFFu8;
+                        let mut c_slot = 0xFFu8;
+                        let mut clean_data = true;
+                        let mut wec_bits = 0u8;
+                        for (si, &da) in vm.heap.shapes.shapes[desc_shape as usize]
+                            .prop_order
+                            .iter()
+                            .enumerate()
+                        {
+                            if da == atoms::VALUE {
+                                val_slot = si as u8;
+                            } else if da == a_w {
+                                let v = dobj.inline_slots[si];
+                                if v == Value::TRUE {
+                                    w_slot = si as u8;
+                                    wec_bits |= 4;
+                                } else if v == Value::FALSE {
+                                    w_slot = si as u8;
+                                } else {
+                                    clean_data = false;
+                                    break;
+                                }
+                            } else if da == a_e {
+                                let v = dobj.inline_slots[si];
+                                if v == Value::TRUE {
+                                    e_slot = si as u8;
+                                    wec_bits |= 2;
+                                } else if v == Value::FALSE {
+                                    e_slot = si as u8;
+                                } else {
+                                    clean_data = false;
+                                    break;
+                                }
+                            } else if da == a_c {
+                                let v = dobj.inline_slots[si];
+                                if v == Value::TRUE {
+                                    c_slot = si as u8;
+                                    wec_bits |= 1;
+                                } else if v == Value::FALSE {
+                                    c_slot = si as u8;
+                                } else {
+                                    clean_data = false;
+                                    break;
+                                }
+                            } else if da == atoms::GET || da == atoms::SET_FN {
+                                clean_data = false;
+                                break;
+                            }
+                        }
+                        if clean_data && val_slot != 0xFF {
+                            let atom = val_to_prop_key_atom(vm, key)?;
+                            let can_cache_transition = {
+                                let pre_sh_ref = vm.heap.shapes.get(pre_shape);
+                                !pre_sh_ref.has_own_accessor
+                                    && pre_sh_ref.prop_order.len() == tobj.slot_len as usize
+                                    && match pre_sh_ref.lookup(atom) {
+                                        None => true,
+                                        Some(existing_slot) => {
+                                            (pre_sh_ref.slot_attrs(existing_slot)
+                                                & crate::shape::SHAPE_ATTR_CONFIGURABLE)
+                                                != 0
+                                        }
+                                    }
+                            };
+                            define_property_inner(vm, oid, atom, desc)?;
+                            vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
+                            if can_cache_transition && !vm.heap.shape_slot_overflow {
+                                let after_obj = vm.heap.objects[oid as usize];
+                                if let Some(ds) = vm.heap.shapes.get(after_obj.shape).lookup(atom) {
+                                    let (new_kptr, new_klen) = if let Some(ksid) = key.as_str_id() {
+                                        let kb = vm.heap.strings[ksid as usize].as_bytes();
+                                        (kb.as_ptr() as usize, kb.len())
+                                    } else {
+                                        (0usize, 0usize)
+                                    };
+                                    let new_entry = DefinePropDataIcEntry {
+                                        vm_id,
+                                        ckpt_gen: vm
+                                            .ckpt_delta_restores
+                                            .wrapping_add(vm.ckpt_full_restores),
+                                        proto_epoch: vm.proto_epoch,
+                                        gc_count: vm.heap.total_gc_runs as u64,
+                                        key_bits: kbits,
+                                        accessors_len: vm.heap.accessors.len() as u32,
+                                        pre_shape,
+                                        desc_shape,
+                                        post_shape: after_obj.shape,
+                                        key_ptr: new_kptr,
+                                        key_len: new_klen,
+                                        dst_slot: ds,
+                                        new_slot_len: after_obj.slot_len,
+                                        val_slot,
+                                        w_slot,
+                                        e_slot,
+                                        c_slot,
+                                        expected_wec: wec_bits,
+                                        meta_flag: after_obj.flags & FLAG_HAS_OWN_META,
+                                    };
+                                    DEFINE_PROP_DATA_IC.with(|cell| unsafe {
+                                        (*cell.get())[ic_slot] = new_entry;
+                                    });
+                                }
+                            }
+                            return Ok(obj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let atom = val_to_prop_key_atom(vm, key)?;
     define_property_inner(vm, oid, atom, desc)?;
+    vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
     Ok(obj)
 }
 
@@ -5725,24 +6305,49 @@ fn build_accessor_descriptor(
     Value::from_obj_id(d)
 }
 
+/// O(1) UTF-16 code-unit character read on `sid` via `vm.utf16_cache` (returns `None` iff `idx >= utf16_len`).
+#[inline]
+pub fn utf16_char_at_sid(vm: &mut Vm, sid: u32, idx: usize) -> Option<Value> {
+    if vm.heap.strings[sid as usize].is_ascii_fast() {
+        let &b = vm.heap.strings[sid as usize].as_bytes().get(idx)?;
+        return Some(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
+    }
+    let u16_len = vm.utf16_cache.utf16_len(&vm.heap, sid);
+    if idx >= u16_len {
+        return None;
+    }
+    let (b_off, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, idx);
+    if is_lo {
+        return Some(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
+    }
+    let bytes = vm.heap.strings[sid as usize].as_bytes();
+    let b0 = bytes[b_off];
+    if b0 < 0x80 {
+        return Some(Value::from_str_id(vm.heap.ascii_char_sids[b0 as usize]));
+    }
+    if b0 >= 0xF0 {
+        return Some(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
+    }
+    let clen = if b0 < 0xE0 { 2 } else { 3 };
+    let mut buf = [0u8; 3];
+    buf[..clen].copy_from_slice(&bytes[b_off..b_off + clen]);
+    let cs = unsafe { std::str::from_utf8_unchecked(&buf[..clen]) };
+    Some(Value::from_str_id(vm.heap.alloc_str(cs)))
+}
+
 pub(crate) fn get_own_property_descriptor_atom(vm: &mut Vm, target: Value, atom: Atom) -> Value {
     if let Some(sid) = target.as_str_id() {
-        let s = vm.heap.str_ref(sid);
-        let u16_len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+        let is_ascii = vm.heap.strings[sid as usize].is_ascii_fast();
+        let u16_len = if is_ascii {
+            vm.heap.strings[sid as usize].len()
+        } else {
+            vm.utf16_cache.utf16_len(&vm.heap, sid)
+        };
         if atom == atoms::LENGTH {
             return build_data_descriptor(vm, Value::from_int(u16_len as i32), false, false, false);
         }
         if let Some(idx) = parse_canonical_array_index(vm.interner.resolve(atom)) {
-            let i = idx as usize;
-            if i < u16_len {
-                let ch_val = if s.is_ascii() {
-                    let b = s.as_bytes()[i];
-                    Value::from_str_id(vm.heap.ascii_char_sids[b as usize])
-                } else {
-                    let ch = s.chars().nth(i).unwrap_or('\0');
-                    let mut buf = [0u8; 4];
-                    Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf)))
-                };
+            if let Some(ch_val) = utf16_char_at_sid(vm, sid, idx as usize) {
                 return build_data_descriptor(vm, ch_val, false, true, false);
             }
         }
@@ -7008,8 +7613,9 @@ fn array_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     if let Some(cb) = map_fn {
         let len = items.len();
         let mut mapped = Vec::with_capacity(len);
-        let jit_info = resolve_jit_chunk(vm, cb);
-        let mut jit_fn = jit_info.and_then(|(_, c)| vm.jit_entries.get(c).copied().flatten());
+        let jit_info = resolve_jit_hof_target(vm, cb, this_arg);
+        let eff_this = jit_info.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c, t)| resolve_jit_hof_entry_this(vm, c, t));
         let mut i = 0usize;
 
         if jit_fn.is_none() {
@@ -7020,8 +7626,8 @@ fn array_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                 i += 1;
                 if checks_left > 0 {
                     checks_left -= 1;
-                    if let Some((_, c)) = jit_info {
-                        if let Some(f) = vm.jit_entries.get(c).copied().flatten() {
+                    if let Some((_, c, t)) = jit_info {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, t) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -7030,29 +7636,63 @@ fn array_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
             }
         }
 
-        if let (Some(f), Some((cb_oid, _))) = (jit_fn, jit_info) {
+        if let (Some(entry), Some((cb_oid, _, _))) = (jit_fn, jit_info) {
             if i < len {
                 let prev = enter_jit_closure(vm, cb_oid);
-                let this_bits = this_arg.bits();
-                let mut call_args = [Value::UNDEFINED, Value::UNDEFINED];
                 let mut err: Option<Value> = None;
-                while i < len {
-                    call_args[0] = items[i];
-                    call_args[1] = Value::from_int(i as i32);
-                    let ret_bits = f(
-                        vm as *mut Vm,
-                        this_bits,
-                        call_args.as_ptr() as *const u64,
-                        2,
-                    );
-                    if ret_bits == JIT_EXCEPTION_BITS {
-                        let e = Value::from_bits(vm.pending_exception_bits);
-                        vm.pending_exception_bits = 0;
-                        err = Some(e);
-                        break;
+                match entry {
+                    JitHofEntry::Fn1(f1) => {
+                        while i < len {
+                            let ret_bits = f1(vm as *mut Vm, items[i].bits());
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                err = Some(e);
+                                break;
+                            }
+                            mapped.push(Value::from_bits(ret_bits));
+                            i += 1;
+                        }
                     }
-                    mapped.push(Value::from_bits(ret_bits));
-                    i += 1;
+                    JitHofEntry::Cmp2(f2) => {
+                        while i < len {
+                            let ret_bits = f2(
+                                vm as *mut Vm,
+                                items[i].bits(),
+                                Value::from_int(i as i32).bits(),
+                            );
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                err = Some(e);
+                                break;
+                            }
+                            mapped.push(Value::from_bits(ret_bits));
+                            i += 1;
+                        }
+                    }
+                    JitHofEntry::Generic(f) => {
+                        let this_bits = eff_this.bits();
+                        let mut call_args = [Value::UNDEFINED, Value::UNDEFINED];
+                        while i < len {
+                            call_args[0] = items[i];
+                            call_args[1] = Value::from_int(i as i32);
+                            let ret_bits = f(
+                                vm as *mut Vm,
+                                this_bits,
+                                call_args.as_ptr() as *const u64,
+                                2,
+                            );
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                err = Some(e);
+                                break;
+                            }
+                            mapped.push(Value::from_bits(ret_bits));
+                            i += 1;
+                        }
+                    }
                 }
                 leave_jit_closure(vm, prev);
                 if let Some(e) = err {
@@ -7884,16 +8524,65 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_array_species(vm, this) {
         if let Some(aid) = fast_dense_array_ro(vm, this) {
-            let jit_info = resolve_jit_chunk(vm, cb);
-            if jit_info.is_none() && !is_callable(vm, cb) {
+            let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+            let native_fast = if jit_target.is_none() {
+                resolve_native_hof_fast(vm, cb)
+            } else {
+                None
+            };
+            if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
                 return Err(throw_error_kind(vm, "TypeError", "Array.prototype.map callback is not a function"));
             }
             let len = vm.heap.arrays[aid].len();
             if len == 0 {
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
             }
+            if let Some(nf) = native_fast {
+                let mut out = Vec::with_capacity(len);
+                match nf {
+                    NativeHofFast::BooleanCtor => {
+                        for i in 0..len {
+                            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                Some(v) if v != Value::EMPTY => v,
+                                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                    Some(v) => v,
+                                    None => {
+                                        out.push(Value::EMPTY);
+                                        continue;
+                                    }
+                                },
+                            };
+                            out.push(Value::from_bool(vm.is_truthy(elem)));
+                        }
+                    }
+                    NativeHofFast::Direct(func) => {
+                        vm.native_depth += 1;
+                        let res: Result<(), Value> = (|| {
+                            for i in 0..len {
+                                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                    Some(v) if v != Value::EMPTY => v,
+                                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                        Some(v) => v,
+                                        None => {
+                                            out.push(Value::EMPTY);
+                                            continue;
+                                        }
+                                    },
+                                };
+                                out.push(func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?);
+                            }
+                            Ok(())
+                        })();
+                        vm.native_depth -= 1;
+                        res?;
+                    }
+                }
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+            }
 
-            let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+            let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+            let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+            let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
             let mut i = 0usize;
 
             // Stack-buffered fast path for short arrays (`len <= 16`): zero heap alloc during loop
@@ -7922,7 +8611,7 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                         if checks_left > 0 {
                             checks_left -= 1;
                             if let Some((_, c)) = jit_info {
-                                if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                                if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                                     jit_fn = Some(f);
                                     break;
                                 }
@@ -8051,7 +8740,7 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                     if checks_left > 0 {
                         checks_left -= 1;
                         if let Some((_, c)) = jit_info {
-                            if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                            if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                                 jit_fn = Some(f);
                                 break;
                             }
@@ -8181,16 +8870,71 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_array_species(vm, this) {
         if let Some(aid) = fast_dense_array_ro(vm, this) {
-            let jit_info = resolve_jit_chunk(vm, cb);
-            if jit_info.is_none() && !is_callable(vm, cb) {
+            let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+            let native_fast = if jit_target.is_none() {
+                resolve_native_hof_fast(vm, cb)
+            } else {
+                None
+            };
+            if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
                 return Err(throw_error_kind(vm, "TypeError", "Array.prototype.filter callback is not a function"));
             }
             let len = vm.heap.arrays[aid].len();
             if len == 0 {
                 return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
             }
+            if let Some(nf) = native_fast {
+                let mut out: Vec<Value> = Vec::new();
+                let first_reserve = (len >> 1).max(16);
+                match nf {
+                    NativeHofFast::BooleanCtor => {
+                        for i in 0..len {
+                            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                Some(v) if v != Value::EMPTY => v,
+                                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                    Some(v) => v,
+                                    None => continue,
+                                },
+                            };
+                            if vm.is_truthy(elem) {
+                                if out.capacity() == 0 {
+                                    out.reserve(first_reserve);
+                                }
+                                out.push(elem);
+                            }
+                        }
+                    }
+                    NativeHofFast::Direct(func) => {
+                        vm.native_depth += 1;
+                        let res: Result<(), Value> = (|| {
+                            for i in 0..len {
+                                let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                    Some(v) if v != Value::EMPTY => v,
+                                    _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                        Some(v) => v,
+                                        None => continue,
+                                    },
+                                };
+                                let keep = func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                                if vm.is_truthy(keep) {
+                                    if out.capacity() == 0 {
+                                        out.reserve(first_reserve);
+                                    }
+                                    out.push(elem);
+                                }
+                            }
+                            Ok(())
+                        })();
+                        vm.native_depth -= 1;
+                        res?;
+                    }
+                }
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+            }
 
-            let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+            let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+            let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+            let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
             let mut i = 0usize;
 
             // Stack-buffered fast path for short arrays (`len <= 16`): zero heap alloc during loop
@@ -8222,7 +8966,7 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                         if checks_left > 0 {
                             checks_left -= 1;
                             if let Some((_, c)) = jit_info {
-                                if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                                if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                                     jit_fn = Some(f);
                                     break;
                                 }
@@ -8372,7 +9116,7 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                     if checks_left > 0 {
                         checks_left -= 1;
                         if let Some((_, c)) = jit_info {
-                            if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                            if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                                 jit_fn = Some(f);
                                 break;
                             }
@@ -8722,15 +9466,17 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        if jit_target.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.forEach callback is not a function"));
         }
         if len == 0 {
             return Ok(Value::UNDEFINED);
         }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let native_fn = if jit_info.is_none() {
             cb.as_obj_id().and_then(|cid| {
                 let co = vm.heap.objects[cid as usize];
@@ -8787,7 +9533,7 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -8984,15 +9730,52 @@ fn arr_find(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        let native_fast = if jit_target.is_none() {
+            resolve_native_hof_fast(vm, cb)
+        } else {
+            None
+        };
+        if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.find predicate is not a function"));
         }
         if len == 0 {
             return Ok(Value::UNDEFINED);
         }
+        if let Some(nf) = native_fast {
+            match nf {
+                NativeHofFast::BooleanCtor => {
+                    for i in 0..len {
+                        let raw = vm.heap.arrays[aid].get(i).copied().unwrap_or(Value::UNDEFINED);
+                        let elem = if raw == Value::EMPTY { Value::UNDEFINED } else { raw };
+                        if vm.is_truthy(elem) {
+                            return Ok(elem);
+                        }
+                    }
+                    return Ok(Value::UNDEFINED);
+                }
+                NativeHofFast::Direct(func) => {
+                    vm.native_depth += 1;
+                    let res: Result<Value, Value> = (|| {
+                        for i in 0..len {
+                            let raw = vm.heap.arrays[aid].get(i).copied().unwrap_or(Value::UNDEFINED);
+                            let elem = if raw == Value::EMPTY { Value::UNDEFINED } else { raw };
+                            let ok = func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                            if vm.is_truthy(ok) {
+                                return Ok(elem);
+                            }
+                        }
+                        Ok(Value::UNDEFINED)
+                    })();
+                    vm.native_depth -= 1;
+                    return res;
+                }
+            }
+        }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut i = 0usize;
 
         if jit_fn.is_none() {
@@ -9008,7 +9791,7 @@ fn arr_find(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -9120,15 +9903,52 @@ fn arr_find_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        let native_fast = if jit_target.is_none() {
+            resolve_native_hof_fast(vm, cb)
+        } else {
+            None
+        };
+        if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.findIndex predicate is not a function"));
         }
         if len == 0 {
             return Ok(Value::from_int(-1));
         }
+        if let Some(nf) = native_fast {
+            match nf {
+                NativeHofFast::BooleanCtor => {
+                    for i in 0..len {
+                        let raw = vm.heap.arrays[aid].get(i).copied().unwrap_or(Value::UNDEFINED);
+                        let elem = if raw == Value::EMPTY { Value::UNDEFINED } else { raw };
+                        if vm.is_truthy(elem) {
+                            return Ok(Value::from_int(i as i32));
+                        }
+                    }
+                    return Ok(Value::from_int(-1));
+                }
+                NativeHofFast::Direct(func) => {
+                    vm.native_depth += 1;
+                    let res: Result<Value, Value> = (|| {
+                        for i in 0..len {
+                            let raw = vm.heap.arrays[aid].get(i).copied().unwrap_or(Value::UNDEFINED);
+                            let elem = if raw == Value::EMPTY { Value::UNDEFINED } else { raw };
+                            let ok = func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                            if vm.is_truthy(ok) {
+                                return Ok(Value::from_int(i as i32));
+                            }
+                        }
+                        Ok(Value::from_int(-1))
+                    })();
+                    vm.native_depth -= 1;
+                    return res;
+                }
+            }
+        }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut i = 0usize;
 
         if jit_fn.is_none() {
@@ -9144,7 +9964,7 @@ fn arr_find_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -9256,15 +10076,17 @@ fn arr_find_last(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        if jit_target.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.findLast predicate is not a function"));
         }
         if len == 0 {
             return Ok(Value::UNDEFINED);
         }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut rem = len;
 
         if jit_fn.is_none() {
@@ -9281,7 +10103,7 @@ fn arr_find_last(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -9396,15 +10218,17 @@ fn arr_find_last_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        if jit_target.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.findLastIndex predicate is not a function"));
         }
         if len == 0 {
             return Ok(Value::from_int(-1));
         }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut rem = len;
 
         if jit_fn.is_none() {
@@ -9421,7 +10245,7 @@ fn arr_find_last_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -9536,15 +10360,62 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        let native_fast = if jit_target.is_none() {
+            resolve_native_hof_fast(vm, cb)
+        } else {
+            None
+        };
+        if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.some callback is not a function"));
         }
         if len == 0 {
             return Ok(Value::FALSE);
         }
+        if let Some(nf) = native_fast {
+            match nf {
+                NativeHofFast::BooleanCtor => {
+                    for i in 0..len {
+                        let elem = match vm.heap.arrays[aid].get(i).copied() {
+                            Some(v) if v != Value::EMPTY => v,
+                            _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                Some(v) => v,
+                                None => continue,
+                            },
+                        };
+                        if vm.is_truthy(elem) {
+                            return Ok(Value::TRUE);
+                        }
+                    }
+                    return Ok(Value::FALSE);
+                }
+                NativeHofFast::Direct(func) => {
+                    vm.native_depth += 1;
+                    let res: Result<Value, Value> = (|| {
+                        for i in 0..len {
+                            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                Some(v) if v != Value::EMPTY => v,
+                                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                    Some(v) => v,
+                                    None => continue,
+                                },
+                            };
+                            let ok = func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                            if vm.is_truthy(ok) {
+                                return Ok(Value::TRUE);
+                            }
+                        }
+                        Ok(Value::FALSE)
+                    })();
+                    vm.native_depth -= 1;
+                    return res;
+                }
+            }
+        }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut i = 0usize;
 
         if jit_fn.is_none() {
@@ -9568,7 +10439,7 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -9711,15 +10582,62 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if let Some(aid) = fast_dense_array_ro(vm, this) {
         let len = vm.heap.arrays[aid].len();
-        let jit_info = resolve_jit_chunk(vm, cb);
-        if jit_info.is_none() && !is_callable(vm, cb) {
+        let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+        let native_fast = if jit_target.is_none() {
+            resolve_native_hof_fast(vm, cb)
+        } else {
+            None
+        };
+        if jit_target.is_none() && native_fast.is_none() && !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.every callback is not a function"));
         }
         if len == 0 {
             return Ok(Value::TRUE);
         }
+        if let Some(nf) = native_fast {
+            match nf {
+                NativeHofFast::BooleanCtor => {
+                    for i in 0..len {
+                        let elem = match vm.heap.arrays[aid].get(i).copied() {
+                            Some(v) if v != Value::EMPTY => v,
+                            _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                Some(v) => v,
+                                None => continue,
+                            },
+                        };
+                        if !vm.is_truthy(elem) {
+                            return Ok(Value::FALSE);
+                        }
+                    }
+                    return Ok(Value::TRUE);
+                }
+                NativeHofFast::Direct(func) => {
+                    vm.native_depth += 1;
+                    let res: Result<Value, Value> = (|| {
+                        for i in 0..len {
+                            let elem = match vm.heap.arrays[aid].get(i).copied() {
+                                Some(v) if v != Value::EMPTY => v,
+                                _ => match resolve_dense_hole(vm, this, i as u64)? {
+                                    Some(v) => v,
+                                    None => continue,
+                                },
+                            };
+                            let ok = func(vm, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                            if !vm.is_truthy(ok) {
+                                return Ok(Value::FALSE);
+                            }
+                        }
+                        Ok(Value::TRUE)
+                    })();
+                    vm.native_depth -= 1;
+                    return res;
+                }
+            }
+        }
 
-        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
+        let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+        let this_arg = jit_target.map_or(this_arg, |(_, _, t)| t);
+        let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, this_arg));
         let mut i = 0usize;
 
         if jit_fn.is_none() {
@@ -9743,7 +10661,7 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 if checks_left > 0 {
                     checks_left -= 1;
                     if let Some((_, c)) = jit_info {
-                        if let Some(f) = resolve_jit_hof_entry(vm, c) {
+                        if let Some(f) = resolve_jit_hof_entry_this(vm, c, this_arg) {
                             jit_fn = Some(f);
                             break;
                         }
@@ -10406,25 +11324,71 @@ fn is_concat_spreadable(vm: &mut Vm, val: Value) -> Result<bool, Value> {
 }
 
 fn arr_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    // Fast path when `this` and all array args are plain dense arrays with default species & no `isConcatSpreadable`
+    // Fast path when `this` is a clean dense array (including `Object.freeze` / `Object.seal`
+    // frozen arrays!) with default species, and every argument is either a primitive, a clean
+    // dense array without `@@isConcatSpreadable`, or a non-Array non-Proxy object without
+    // `@@isConcatSpreadable` (e.g. `n = Object.freeze(n.concat(tagObj))` in `yaml`).
     if is_default_array_species(vm, this) {
         if let Some(aid) = fast_dense_array_ro(vm, this) {
             let sym_atom = sym_key_atom(vm, SYM_IS_CONCAT_SPREADABLE);
             let this_oid = this.as_obj_id().unwrap();
-            if vm.heap.get_prop_chain(this_oid, sym_atom).is_none()
-                && vm.find_accessor(this_oid, sym_atom).is_none()
+            let obj_proto = vm.heap.object_proto;
+            let arr_proto = vm.heap.array_proto;
+            let obj_proto_clean = obj_proto != INVALID_OBJ
+                && vm.heap.get_proto(obj_proto) == INVALID_OBJ
+                && vm.heap.get_own_prop(obj_proto, sym_atom).is_none()
+                && (vm.heap.accessors.is_empty()
+                    || !vm.heap.accessors.contains_key(&(obj_proto, sym_atom)));
+            let arr_proto_clean = obj_proto_clean
+                && arr_proto != INVALID_OBJ
+                && vm.heap.get_proto(arr_proto) == obj_proto
+                && vm.heap.get_own_prop(arr_proto, sym_atom).is_none()
+                && (vm.heap.accessors.is_empty()
+                    || !vm.heap.accessors.contains_key(&(arr_proto, sym_atom)));
+            let has_no_spreadable = |vm: &Vm, oid: u32, sh_id: crate::shape::ShapeId| -> bool {
+                if sh_id == vm.heap.array_root_shape && arr_proto_clean {
+                    return true;
+                }
+                let sh = vm.heap.shapes.get(sh_id);
+                if sh.proto == obj_proto && obj_proto_clean && !sh.has_own_accessor {
+                    return sh.lookup(sym_atom).is_none();
+                }
+                vm.heap.get_prop_chain(oid, sym_atom).is_none()
+                    && vm.find_accessor(oid, sym_atom).is_none()
+            };
+            let this_obj = vm.heap.objects[this_oid as usize];
+            if has_no_spreadable(vm, this_oid, this_obj.shape)
                 && !vm.heap.arrays[aid].contains(&Value::EMPTY)
                 && args.iter().all(|&a| {
-                    !a.is_obj()
-                        || fast_dense_array_ro(vm, a).is_some_and(|a_aid| {
-                            let a_oid = a.as_obj_id().unwrap();
-                            vm.heap.get_prop_chain(a_oid, sym_atom).is_none()
-                                && vm.find_accessor(a_oid, sym_atom).is_none()
-                                && !vm.heap.arrays[a_aid].contains(&Value::EMPTY)
-                        })
+                    let Some(a_oid) = a.as_obj_id() else {
+                        return true;
+                    };
+                    let a_obj = vm.heap.objects[a_oid as usize];
+                    if a_obj.kind == ObjKind::Proxy {
+                        return false;
+                    }
+                    if !has_no_spreadable(vm, a_oid, a_obj.shape) {
+                        return false;
+                    }
+                    if a_obj.kind == ObjKind::Array && (a_obj.flags & FLAG_IS_ITERATOR) == 0 {
+                        fast_dense_array_ro(vm, a)
+                            .is_some_and(|a_aid| !vm.heap.arrays[a_aid].contains(&Value::EMPTY))
+                    } else {
+                        true
+                    }
                 })
             {
-                let mut out = vm.heap.arrays[aid].clone();
+                let mut extra_cap = 0usize;
+                for &a in args {
+                    if let Some(a_aid) = fast_dense_array_ro(vm, a) {
+                        extra_cap += vm.heap.arrays[a_aid].len();
+                    } else {
+                        extra_cap += 1;
+                    }
+                }
+                let base_len = vm.heap.arrays[aid].len();
+                let mut out = Vec::with_capacity(base_len + extra_cap);
+                out.extend_from_slice(&vm.heap.arrays[aid]);
                 for &a in args {
                     if let Some(a_aid) = fast_dense_array_ro(vm, a) {
                         out.extend_from_slice(&vm.heap.arrays[a_aid]);
@@ -12658,6 +13622,145 @@ fn flatten_into_array(
 }
 
 fn arr_flat_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if is_default_array_species(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this) {
+            let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
+            if jit_target.is_none() && !is_callable(vm, cb) {
+                return Err(throw_error_kind(
+                    vm,
+                    "TypeError",
+                    "Array.prototype.flatMap callback is not a function",
+                ));
+            }
+            let len = vm.heap.arrays[aid].len();
+            if len == 0 {
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(Vec::new())));
+            }
+            if !vm.heap.arrays[aid].contains(&Value::EMPTY) {
+                let jit_info = jit_target.map(|(oid, c, _)| (oid, c));
+                let eff_this = jit_target.map_or(this_arg, |(_, _, t)| t);
+                let mut jit_fn =
+                    jit_info.and_then(|(_, c)| resolve_jit_hof_entry_this(vm, c, eff_this));
+                let mut out: Vec<Value> = Vec::with_capacity(len);
+                let mut i = 0usize;
+                let push_mapped = |vm: &mut Vm, mapped: Value, out: &mut Vec<Value>| -> Result<(), Value> {
+                    if let Some(sub_aid) = fast_dense_array_ro(vm, mapped) {
+                        if !vm.heap.arrays[sub_aid].contains(&Value::EMPTY) {
+                            out.extend_from_slice(&vm.heap.arrays[sub_aid]);
+                            return Ok(());
+                        }
+                    }
+                    if is_real_array(vm, mapped) {
+                        let sub_len = read_array_like_len(vm, mapped)?;
+                        for si in 0..sub_len {
+                            if has_array_like_elem(vm, mapped, si)? {
+                                out.push(get_array_like_elem(vm, mapped, si)?);
+                            }
+                        }
+                    } else {
+                        out.push(mapped);
+                    }
+                    Ok(())
+                };
+                if jit_fn.is_none() {
+                    let mut checks_left =
+                        jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
+                    while i < len {
+                        let Some(&elem) = vm.heap.arrays[aid].get(i) else {
+                            break;
+                        };
+                        if elem == Value::EMPTY {
+                            break;
+                        }
+                        let mapped = vm.call_value(
+                            cb,
+                            this_arg,
+                            &[elem, Value::from_int(i as i32), this],
+                        )?;
+                        push_mapped(vm, mapped, &mut out)?;
+                        i += 1;
+                        if checks_left > 0 {
+                            checks_left -= 1;
+                            if let Some((_, c)) = jit_info {
+                                if let Some(f) = resolve_jit_hof_entry_this(vm, c, eff_this) {
+                                    jit_fn = Some(f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
+                    if i < len {
+                        let prev = enter_jit_closure(vm, cb_oid);
+                        let mut err: Option<Value> = None;
+                        let this_bits = eff_this.bits();
+                        let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
+                        while i < len {
+                            let Some(&elem) = vm.heap.arrays[aid].get(i) else {
+                                break;
+                            };
+                            if elem == Value::EMPTY {
+                                break;
+                            }
+                            let ret_bits = match entry {
+                                JitHofEntry::Fn1(f1) => f1(vm as *mut Vm, elem.bits()),
+                                JitHofEntry::Cmp2(f2) => f2(
+                                    vm as *mut Vm,
+                                    elem.bits(),
+                                    Value::from_int(i as i32).bits(),
+                                ),
+                                JitHofEntry::Generic(f) => {
+                                    call_args[0] = elem;
+                                    call_args[1] = Value::from_int(i as i32);
+                                    f(
+                                        vm as *mut Vm,
+                                        this_bits,
+                                        call_args.as_ptr() as *const u64,
+                                        3,
+                                    )
+                                }
+                            };
+                            if ret_bits == JIT_EXCEPTION_BITS {
+                                let e = Value::from_bits(vm.pending_exception_bits);
+                                vm.pending_exception_bits = 0;
+                                err = Some(e);
+                                break;
+                            }
+                            if let Err(e) = push_mapped(vm, Value::from_bits(ret_bits), &mut out) {
+                                err = Some(e);
+                                break;
+                            }
+                            i += 1;
+                        }
+                        leave_jit_closure(vm, prev);
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                    }
+                }
+                while i < len {
+                    let elem = match vm.heap.arrays[aid].get(i).copied() {
+                        Some(v) if v != Value::EMPTY => v,
+                        _ => match resolve_dense_hole(vm, this, i as u64)? {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    let mapped =
+                        vm.call_value(cb, this_arg, &[elem, Value::from_int(i as i32), this])?;
+                    push_mapped(vm, mapped, &mut out)?;
+                    i += 1;
+                }
+                return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
+            }
+        }
+    }
     let o = box_primitive_obj(vm, this)?;
     let len = read_array_like_len(vm, o)?;
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -12945,43 +14048,49 @@ fn clamp_f64_to_usize(n: f64, max: usize) -> usize {
 
 fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let len = vm.heap.strings[sid as usize].len();
-            let start = match args.first().copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i < 0 {
-                            (len as isize + i as isize).max(0) as usize
-                        } else {
-                            (i as usize).min(len)
-                        }
+        let is_ascii = vm.heap.strings[sid as usize].is_ascii_fast();
+        let len = if is_ascii {
+            vm.heap.strings[sid as usize].len()
+        } else {
+            vm.utf16_cache.utf16_len(&vm.heap, sid)
+        };
+        let start = match args.first().copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i < 0 {
+                        (len as isize + i as isize).max(0) as usize
                     } else {
-                        to_relative_index(to_integer_or_infinity(vm, v)?, len)
+                        (i as usize).min(len)
                     }
+                } else {
+                    to_relative_index(to_integer_or_infinity(vm, v)?, len)
                 }
-                _ => 0,
-            };
-            let max_len = len - start;
-            let count = match args.get(1).copied() {
-                Some(v) if !v.is_undefined() => {
-                    if let Some(i) = v.as_int() {
-                        if i <= 0 { 0 } else { (i as usize).min(max_len) }
-                    } else {
-                        clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, max_len)
-                    }
+            }
+            _ => 0,
+        };
+        let max_len = len - start;
+        let count = match args.get(1).copied() {
+            Some(v) if !v.is_undefined() => {
+                if let Some(i) = v.as_int() {
+                    if i <= 0 { 0 } else { (i as usize).min(max_len) }
+                } else {
+                    clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, max_len)
                 }
-                _ => max_len,
-            };
-            if count == 0 {
-                return Ok(Value::from_str_id(0));
             }
-            if start == 0 && count == len {
-                return Ok(this);
-            }
+            _ => max_len,
+        };
+        if count == 0 {
+            return Ok(Value::from_str_id(0));
+        }
+        if start == 0 && count == len {
+            return Ok(this);
+        }
+        if is_ascii {
             return Ok(Value::from_str_id(
                 vm.heap.alloc_str_slice_from_parent(sid, start, start + count),
             ));
         }
+        return Ok(slice_utf16_sid(vm, sid, this, start, start + count, len));
     }
     let s = require_str_this(vm, this)?;
     if s.is_ascii() {
@@ -13002,8 +14111,7 @@ fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         }
         return Ok(SmallSub::from_str(&s[start..start + count]).alloc(vm));
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
+    let len = count_utf16_units_fast(s.as_bytes());
     let start = match args.first().copied() {
         Some(v) if !v.is_undefined() => to_relative_index(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -13016,7 +14124,7 @@ fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     if count == 0 {
         return Ok(Value::from_str_id(0));
     }
-    let out = String::from_utf16_lossy(&units[start..start + count]);
+    let out = slice_utf16_str(&s, start, start + count);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -14085,8 +15193,7 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         }
         return Ok(SmallSub::from_str(&s[start..end]).alloc(vm));
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
+    let len = count_utf16_units_fast(s.as_bytes());
     let start = match args.first().copied() {
         Some(v) if !v.is_undefined() => to_relative_index(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -14098,7 +15205,7 @@ fn str_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if start >= end {
         return Ok(Value::from_str_id(0));
     }
-    let out = String::from_utf16_lossy(&units[start..end]);
+    let out = slice_utf16_str(&s, start, end);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -14168,8 +15275,7 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
         }
         return Ok(SmallSub::from_str(&s[a..b]).alloc(vm));
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
+    let len = count_utf16_units_fast(s.as_bytes());
     let mut a = match args.first().copied() {
         Some(v) if !v.is_undefined() => clamp_f64_to_usize(to_integer_or_infinity(vm, v)?, len),
         _ => 0,
@@ -14184,7 +15290,7 @@ fn str_substring(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     if a == b {
         return Ok(Value::from_str_id(0));
     }
-    let out = String::from_utf16_lossy(&units[a..b]);
+    let out = slice_utf16_str(&s, a, b);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -15046,6 +16152,43 @@ fn str_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
             let hit = s_js.as_str()[..end_bound].rfind(n_js.as_str());
             return Ok(Value::from_int(hit.map_or(-1, |p| p as i32)));
         }
+        // Cached UTF-16 `lastIndexOf` fast path for non-ASCII JS strings
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_id);
+        let pos = match pos_num {
+            Some(n) => {
+                if n.is_nan() || n >= u16_len as f64 {
+                    u16_len
+                } else if n <= 0.0 {
+                    0
+                } else {
+                    n.trunc() as usize
+                }
+            }
+            None => u16_len,
+        };
+        let nb = vm.heap.strings[n_id as usize].as_bytes();
+        if nb.is_empty() {
+            return Ok(Value::from_int(pos as i32));
+        }
+        let sb = vm.heap.strings[s_id as usize].as_bytes();
+        if nb.len() > sb.len() {
+            return Ok(Value::from_int(-1));
+        }
+        let (max_start_b, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_id, pos);
+        // Any valid UTF-8 match starts on a char boundary `<= max_start_b` (if `is_lo`, `pos` is
+        // at the low surrogate `u16 + 1`, while `max_start_b` is the start of the 4-byte char `u16 < pos`,
+        // so starting at `max_start_b` IS `<= pos`!).
+        let _ = is_lo;
+        let end_bound = max_start_b.saturating_add(nb.len()).min(sb.len());
+        let s_slice = &vm.heap.strings[s_id as usize].as_str()[..end_bound];
+        let n_slice = vm.heap.strings[n_id as usize].as_str();
+        return match s_slice.rfind(n_slice) {
+            Some(byte_hit) => Ok(Value::from_int(
+                vm.utf16_cache
+                    .byte_to_utf16_offset(&vm.heap, s_id, byte_hit) as i32,
+            )),
+            None => Ok(Value::from_int(-1)),
+        };
     }
     let s = require_str_this(vm, this)?;
     let needle = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
@@ -15079,41 +16222,53 @@ fn str_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
             None => Ok(Value::from_int(-1)),
         };
     }
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len();
+    let u16_len = count_utf16_units_fast(s.as_bytes());
     let pos = match pos_num {
         Some(n) => {
-            if n.is_nan() || n >= len as f64 {
-                len
+            if n.is_nan() || n >= u16_len as f64 {
+                u16_len
             } else if n <= 0.0 {
                 0
             } else {
                 n.trunc() as usize
             }
         }
-        None => len,
+        None => u16_len,
     };
     if needle.is_empty() {
         return Ok(Value::from_int(pos as i32));
     }
-    let n_chars: Vec<char> = needle.chars().collect();
-    let n_len = n_chars.len();
-    if n_len > len {
+    if needle.len() > s.len() {
         return Ok(Value::from_int(-1));
     }
-    let max_start = pos.min(len - n_len);
-    for i in (0..=max_start).rev() {
-        if chars[i..i + n_len] == n_chars[..] {
-            return Ok(Value::from_int(i as i32));
+    let mut u16_cur = 0usize;
+    let mut max_start_b = s.len();
+    for (bi, ch) in s.char_indices() {
+        let cl = ch.len_utf16();
+        if u16_cur > pos {
+            break;
         }
+        max_start_b = bi;
+        if u16_cur == pos || (cl == 2 && u16_cur + 1 == pos) {
+            break;
+        }
+        u16_cur += cl;
     }
-    Ok(Value::from_int(-1))
+    let end_bound = max_start_b.saturating_add(needle.len()).min(s.len());
+    match s[..end_bound].rfind(&needle) {
+        Some(byte_hit) => {
+            let hit_u16 = count_utf16_units_fast(&s.as_bytes()[..byte_hit]);
+            Ok(Value::from_int(hit_u16 as i32))
+        }
+        None => Ok(Value::from_int(-1)),
+    }
 }
 
 fn str_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let search_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if let (Some(s_id), Some(n_id)) = (this.as_str_id(), search_arg.as_str_id()) {
-        if args.get(1).is_none_or(|v| v.is_undefined()) {
+        let pos_arg = args.get(1).copied();
+        if pos_arg.is_none_or(|v| v.is_undefined()) {
             return Ok(Value::from_bool(
                 find_bytes_fast(
                     vm.heap.str_ref(s_id).as_bytes(),
@@ -15122,6 +16277,36 @@ fn str_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
                 .is_some(),
             ));
         }
+        let pv = pos_arg.unwrap();
+        let pos_f = if let Some(i) = pv.as_int() {
+            i as f64
+        } else {
+            to_integer_or_infinity(vm, pv)?
+        };
+        let is_ascii = vm.heap.strings[s_id as usize].is_ascii_fast();
+        if is_ascii {
+            let slen = vm.heap.strings[s_id as usize].len();
+            let p = clamp_f64_to_usize(pos_f, slen);
+            return Ok(Value::from_bool(
+                find_bytes_fast(
+                    &vm.heap.strings[s_id as usize].as_bytes()[p..],
+                    vm.heap.strings[n_id as usize].as_bytes(),
+                )
+                .is_some(),
+            ));
+        }
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_id);
+        let p = clamp_f64_to_usize(pos_f, u16_len);
+        let nb = vm.heap.strings[n_id as usize].as_bytes();
+        if nb.is_empty() {
+            return Ok(Value::TRUE);
+        }
+        let (b_pos, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_id, p);
+        let search_b = if s_lo { b_pos + 4 } else { b_pos };
+        let sb = vm.heap.strings[s_id as usize].as_bytes();
+        return Ok(Value::from_bool(
+            search_b <= sb.len() && find_bytes_fast(&sb[search_b..], nb).is_some(),
+        ));
     }
     let s = require_str_this(vm, this)?;
     if is_regexp_es(vm, search_arg)? {
@@ -15135,7 +16320,11 @@ fn str_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let pos = match args.get(1).copied() {
         Some(v) if !v.is_undefined() => {
             let n = to_integer_or_infinity(vm, v)?;
-            let max = if s.is_ascii() { s.len() } else { s.chars().count() };
+            let max = if s.is_ascii() {
+                s.len()
+            } else {
+                count_utf16_units_fast(s.as_bytes())
+            };
             clamp_f64_to_usize(n, max)
         }
         _ => 0,
@@ -15143,7 +16332,23 @@ fn str_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     if s.is_ascii() {
         return Ok(Value::from_bool(s[pos..].contains(&needle)));
     }
-    let byte_start = s.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(s.len());
+    if needle.is_empty() {
+        return Ok(Value::TRUE);
+    }
+    let mut u16_cur = 0usize;
+    let mut byte_start = s.len();
+    for (bi, ch) in s.char_indices() {
+        if u16_cur >= pos {
+            byte_start = bi;
+            break;
+        }
+        let cl = ch.len_utf16();
+        if cl == 2 && u16_cur + 1 == pos {
+            byte_start = bi + ch.len_utf8();
+            break;
+        }
+        u16_cur += cl;
+    }
     Ok(Value::from_bool(s[byte_start..].contains(&needle)))
 }
 
@@ -17187,21 +18392,21 @@ fn global_unescape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
 
 fn str_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(sid) = this.as_str_id() {
-        if vm.heap.strings[sid as usize].is_ascii_cached() {
-            let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if !rel.is_finite() {
-                return Ok(Value::UNDEFINED);
-            }
-            let len = vm.heap.strings[sid as usize].len() as f64;
-            let k = if rel < 0.0 { len + rel } else { rel };
-            if k < 0.0 || k >= len {
-                return Ok(Value::UNDEFINED);
-            }
-            let b = vm.heap.str_ref(sid).as_bytes()[k as usize];
-            let buf = [b];
-            let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
-            return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
+        let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+        if !rel.is_finite() {
+            return Ok(Value::UNDEFINED);
         }
+        let is_ascii = vm.heap.strings[sid as usize].is_ascii_fast();
+        let len = if is_ascii {
+            vm.heap.strings[sid as usize].len()
+        } else {
+            vm.utf16_cache.utf16_len(&vm.heap, sid)
+        } as f64;
+        let k = if rel < 0.0 { len + rel } else { rel };
+        if k < 0.0 || k >= len {
+            return Ok(Value::UNDEFINED);
+        }
+        return Ok(utf16_char_at_sid(vm, sid, k as usize).unwrap_or(Value::UNDEFINED));
     }
     let s = require_str_this(vm, this)?;
     let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
@@ -17215,18 +18420,16 @@ fn str_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
             return Ok(Value::UNDEFINED);
         }
         let b = s.as_bytes()[k as usize];
-        let buf = [b];
-        let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
-        return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
+        return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
     }
-    let len = s.chars().count() as f64;
+    let len = count_utf16_units_fast(s.as_bytes()) as f64;
     let k = if rel < 0.0 { len + rel } else { rel };
     if k < 0.0 || k >= len {
         return Ok(Value::UNDEFINED);
     }
-    let ch = s.chars().nth(k as usize).unwrap();
-    let mut buf = [0u8; 4];
-    Ok(Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf))))
+    let ku = k as usize;
+    let out = slice_utf16_str(&s, ku, ku + 1);
+    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
 // ---------- Number & Global Numeric Helpers ----------
@@ -19369,7 +20572,7 @@ fn get_map_id(vm: &mut Vm, this: Value) -> Result<usize, Value> {
 
 /// Maximum `entries.len()` / `items.len()` kept in linear-scan mode (zero `HashMap` bucket
 /// allocation!). Aligns with `SMALL_MAP_LINEAR_LIMIT` in the Option-B Small Map/Set contract.
-pub(crate) const MAP_SMALL_LINEAR_LIMIT: usize = 16;
+pub(crate) const MAP_SMALL_LINEAR_LIMIT: usize = 8;
 
 /// Post-merge toggle for Option-B zero-`HashMap` small `Map`/`Set`s (`<= MAP_SMALL_LINEAR_LIMIT`).
 /// Enabled atomically post-merge after `proxy_reflect.rs` and `web_apis/clone_base64.rs` migrated
@@ -24626,6 +25829,48 @@ struct RegExpCtorLruEntry {
 }
 
 const REGEXP_CTOR_LRU_CAP: usize = 64;
+const REGEXP_TO_STR_CACHE_SLOTS: usize = 64;
+const CACHED_INPUT_TEXT_SLOTS: usize = 2;
+const MAX_CACHED_INPUT_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct RegExpToStrCacheEntry {
+    vm_id: u64,
+    ckpt_gen: u64,
+    gc_count: u64,
+    rx_oid: u32,
+    out_sid: u32,
+    pat_ptr: usize,
+    pat_len: usize,
+    flags_ptr: usize,
+    flags_len: usize,
+}
+
+impl RegExpToStrCacheEntry {
+    const EMPTY: Self = Self {
+        vm_id: u64::MAX,
+        ckpt_gen: u64::MAX,
+        gc_count: u64::MAX,
+        rx_oid: u32::MAX,
+        out_sid: 0,
+        pat_ptr: 0,
+        pat_len: 0,
+        flags_ptr: 0,
+        flags_len: 0,
+    };
+}
+
+struct CachedInputTextEntry {
+    vm_id: u64,
+    ckpt_gen: u64,
+    gc_count: u64,
+    sid: u32,
+    str_ptr: usize,
+    str_len: usize,
+    chars: Vec<char>,
+    byte_offsets: Vec<usize>,
+    utf16_offsets: Vec<usize>,
+}
 
 struct RegExpVmCache {
     /// Reusable stack-free `AsciiMatch` scratch buffer (keeps hot 176B struct in L1D,
@@ -24636,6 +25881,12 @@ struct RegExpVmCache {
     named_groups_shapes: Vec<NamedGroupsShapeEntry>,
     /// 64-entry LRU cache for `new RegExp(pat, flags)` string-arg validations/compilations.
     ctor_lru: Vec<RegExpCtorLruEntry>,
+    /// 64-entry direct-mapped cache for `RegExp.prototype.toString()` on clean built-in RegExps.
+    to_str_cache: Box<[RegExpToStrCacheEntry; REGEXP_TO_STR_CACHE_SLOTS]>,
+    /// 2-entry MRU cache of pre-decoded `InputText` vectors for non-ASCII `RegExp.prototype.exec`
+    /// loops (`while ((m = rx.exec(str)))`, `Symbol.replace`, `Symbol.split`), eliminating O(N²)
+    /// `InputText::new` re-decoding on large UTF-8 strings.
+    input_texts: [Option<CachedInputTextEntry>; CACHED_INPUT_TEXT_SLOTS],
 }
 
 impl RegExpVmCache {
@@ -24644,6 +25895,8 @@ impl RegExpVmCache {
             match_buf: regexp_engine::AsciiMatch::empty(),
             named_groups_shapes: Vec::with_capacity(8),
             ctor_lru: Vec::with_capacity(16),
+            to_str_cache: Box::new([RegExpToStrCacheEntry::EMPTY; REGEXP_TO_STR_CACHE_SLOTS]),
+            input_texts: [None, None],
         }
     }
 
@@ -24788,6 +26041,9 @@ fn build_named_groups_ascii_in_cache(
             None => Value::UNDEFINED,
         };
         vm.heap.set_slot(g_oid, slot_idx as u16, val);
+    }
+    if compiled.unique_named_groups.len() > crate::heap::INLINE_SLOTS {
+        vm.overflow_headers_ptr = vm.heap.overflow_headers.as_ptr();
     }
     Value::from_obj_id(g_oid)
 }
@@ -25311,6 +26567,61 @@ fn regexp_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, 
     let obj = vm.heap.objects[oid as usize];
     if obj.kind == ObjKind::RegExp {
         let ex = obj.extra as usize;
+        let can_cache = obj.shape == vm.heap.regexp_root_shape
+            && (obj.flags & FLAG_HAS_OWN_META) == 0;
+        if can_cache {
+            let vm_id = vm.vm_instance_id;
+            let ckpt_gen = vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
+            let gc_count = vm.heap.total_gc_runs as u64;
+            let pat_ptr = vm.heap.regexps[ex].pattern.as_ptr() as usize;
+            let pat_len = vm.heap.regexps[ex].pattern.len();
+            let flags_ptr = vm.heap.regexps[ex].flags.as_ptr() as usize;
+            let flags_len = vm.heap.regexps[ex].flags.len();
+            let slot = ((oid as usize) ^ ((oid as usize) >> 6)) & (REGEXP_TO_STR_CACHE_SLOTS - 1);
+            let cached_sid = REGEXP_VM_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                let e = cache.to_str_cache[slot];
+                if e.vm_id == vm_id
+                    && e.ckpt_gen == ckpt_gen
+                    && e.gc_count == gc_count
+                    && e.rx_oid == oid
+                    && e.pat_ptr == pat_ptr
+                    && e.pat_len == pat_len
+                    && e.flags_ptr == flags_ptr
+                    && e.flags_len == flags_len
+                {
+                    Some(e.out_sid)
+                } else {
+                    None
+                }
+            });
+            if let Some(sid) = cached_sid {
+                if (sid as usize) < vm.heap.strings.len() {
+                    return Ok(Value::from_str_id(sid));
+                }
+            }
+            let src = regexp_engine::escape_regexp_pattern(&vm.heap.regexps[ex].pattern);
+            let flags = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
+                .map(|f| f.canonical())
+                .unwrap_or_else(|_| vm.heap.regexps[ex].flags.to_string());
+            let out = format!("/{src}/{flags}");
+            let out_sid = vm.heap.alloc_string(out);
+            let gc_after = vm.heap.total_gc_runs as u64;
+            REGEXP_VM_CACHE.with(|cell| {
+                cell.borrow_mut().to_str_cache[slot] = RegExpToStrCacheEntry {
+                    vm_id,
+                    ckpt_gen,
+                    gc_count: gc_after,
+                    rx_oid: oid,
+                    out_sid,
+                    pat_ptr,
+                    pat_len,
+                    flags_ptr,
+                    flags_len,
+                };
+            });
+            return Ok(Value::from_str_id(out_sid));
+        }
         let src = regexp_engine::escape_regexp_pattern(&vm.heap.regexps[ex].pattern);
         let flags = regexp_engine::RegExpFlags::parse(&vm.heap.regexps[ex].flags)
             .map(|f| f.canonical())
@@ -25830,7 +27141,68 @@ fn utf16_len_of_str(s: &str) -> usize {
     if s.is_ascii() {
         s.len()
     } else {
-        s.encode_utf16().count()
+        count_utf16_units_fast(s.as_bytes())
+    }
+}
+
+/// Zero-`Vec<u16>` UTF-16 code-unit slicer on arbitrary `&str`, emitting `\u{FFFD}` on surrogate
+/// pair midpoints with 100% `String::from_utf16_lossy` parity!
+fn push_slice_utf16_str_into(s: &str, start_u16: usize, end_u16: usize, out: &mut String) {
+    if start_u16 >= end_u16 {
+        return;
+    }
+    if s.is_ascii() {
+        let len = s.len();
+        let a = start_u16.min(len);
+        let b = end_u16.min(len);
+        if a < b {
+            out.push_str(&s[a..b]);
+        }
+        return;
+    }
+    let mut u16_pos = 0usize;
+    let mut b_start: Option<usize> = None;
+    let mut b_end: usize = s.len();
+    let mut prefix_fffd = false;
+    let mut suffix_fffd = false;
+    for (bi, ch) in s.char_indices() {
+        let cl = ch.len_utf16();
+        if b_start.is_none() {
+            if u16_pos == start_u16 {
+                b_start = Some(bi);
+            } else if cl == 2 && u16_pos + 1 == start_u16 {
+                prefix_fffd = true;
+                b_start = Some(bi + ch.len_utf8());
+            }
+        }
+        if u16_pos == end_u16 {
+            b_end = bi;
+            break;
+        }
+        if cl == 2 && u16_pos + 1 == end_u16 {
+            b_end = bi;
+            if start_u16 < end_u16 {
+                suffix_fffd = true;
+            }
+            break;
+        }
+        u16_pos += cl;
+    }
+    let Some(bs) = b_start else {
+        return;
+    };
+    if prefix_fffd && suffix_fffd && bs > b_end {
+        // `start_u16 == u16_pos + 1` and `end_u16 == u16_pos + 1` already returned above,
+        // so `start_u16 < end_u16` always holds.
+    }
+    if prefix_fffd {
+        out.push('\u{FFFD}');
+    }
+    if bs < b_end {
+        out.push_str(&s[bs..b_end]);
+    }
+    if suffix_fffd {
+        out.push('\u{FFFD}');
     }
 }
 
@@ -25844,15 +27216,49 @@ fn slice_utf16_str(s: &str, start_u16: usize, end_u16: usize) -> String {
         let b = end_u16.min(len);
         return if a < b { s[a..b].to_owned() } else { String::new() };
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
-    let a = start_u16.min(len);
-    let b = end_u16.min(len);
-    if a >= b {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&units[a..b])
+    let mut out = String::new();
+    push_slice_utf16_str_into(s, start_u16, end_u16, &mut out);
+    out
+}
+
+/// O(1) checkpoint-cached UTF-16 substring push into `out` when `sid_opt == Some(sid)`!
+#[inline]
+fn push_slice_utf16_cached(
+    vm: &mut Vm,
+    sid_opt: Option<u32>,
+    s_str: &str,
+    start_u16: usize,
+    end_u16: usize,
+    out: &mut String,
+) {
+    if start_u16 >= end_u16 {
+        return;
     }
+    if s_str.is_ascii() {
+        let len = s_str.len();
+        let a = start_u16.min(len);
+        let b = end_u16.min(len);
+        if a < b {
+            out.push_str(&s_str[a..b]);
+        }
+        return;
+    }
+    if let Some(sid) = sid_opt {
+        let (b_start, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, start_u16);
+        let (b_end, e_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, end_u16);
+        let inner_start = if s_lo { b_start + 4 } else { b_start };
+        if s_lo {
+            out.push('\u{FFFD}');
+        }
+        if inner_start < b_end {
+            out.push_str(&s_str[inner_start..b_end]);
+        }
+        if e_lo {
+            out.push('\u{FFFD}');
+        }
+        return;
+    }
+    push_slice_utf16_str_into(s_str, start_u16, end_u16, out);
 }
 
 fn to_uint32_checked(vm: &mut Vm, val: Value) -> Result<u32, Value> {
@@ -26317,9 +27723,10 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
     vm: &mut Vm,
     ex: usize,
     input_sid: u32,
+    allow_named_match: bool,
 ) -> Option<Value> {
     let s_len = unsafe { vm.heap.strings.get_unchecked(input_sid as usize) }.len();
-    let (update_li, num_caps, can_spans) = {
+    let (update_li, has_named, num_caps, can_spans) = {
         let c = unsafe {
             vm.heap
                 .regexp_compiled
@@ -26327,11 +27734,12 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
                 .as_ref()
                 .unwrap_unchecked()
         };
-        if c.has_named_groups() || c.flags.has_indices {
+        if c.flags.has_indices {
             return None;
         }
         (
             c.flags.global || c.flags.sticky,
+            c.has_named_groups(),
             c.num_captures,
             c.num_captures <= 31 && s_len <= i32::MAX as usize,
         )
@@ -26364,6 +27772,9 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
             }
             return Some(Value::NULL);
         };
+        if has_named && !allow_named_match {
+            return None;
+        }
         // SAFETY: `exec_ascii_spans_fast_lazy_unchecked` initializes `0..slots` on `Some(slots)`.
         let spans = unsafe { std::slice::from_raw_parts(spans_buf.as_ptr() as *const i32, slots) };
         let m_start = spans[0] as usize;
@@ -26373,7 +27784,7 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
         }
         let match_shape = get_regexp_match_array_shape(vm);
         // Zero-TLS fast path for 0-capture matches that don't need short-string `FAST_SHORT_STR_L1`!
-        if num_caps == 0 {
+        if num_caps == 0 && !has_named {
             let m0_len = m_end - m_start;
             let direct_m0 = if m0_len == 0 {
                 Some(Value::from_str_id(0))
@@ -26410,13 +27821,43 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
                 ));
             }
         }
+        let groups_val = if has_named {
+            let compiled = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .clone()
+            };
+            REGEXP_VM_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                build_named_groups_ascii_in_cache(
+                    vm,
+                    &compiled,
+                    &mut cache.named_groups_shapes,
+                    input_sid,
+                    s_len,
+                    |g| {
+                        let cs = spans[2 + g * 2];
+                        if cs < 0 {
+                            None
+                        } else {
+                            Some((cs as usize, spans[3 + g * 2] as usize))
+                        }
+                    },
+                )
+            })
+        } else {
+            Value::UNDEFINED
+        };
         return Some(build_regexp_match_array_from_spans_in_cache(
             vm,
             match_shape,
             fast_short_str_l1(),
             input_sid,
             s_len,
-            Value::UNDEFINED,
+            groups_val,
             spans,
             num_caps,
         ));
@@ -26446,18 +27887,39 @@ pub(crate) fn regexp_exec_ascii_fast_no_meta(
             }
             return Some(Value::NULL);
         }
+        if has_named && !allow_named_match {
+            return None;
+        }
         if update_li {
             vm.heap.regexps[ex].last_index = cache.match_buf.end;
         }
         let match_shape = get_regexp_match_array_shape(vm);
+        let RegExpVmCache {
+            match_buf,
+            named_groups_shapes,
+            ..
+        } = &mut *cache;
+        let groups_val = if has_named {
+            let compiled = vm.heap.regexp_compiled[ex].clone().unwrap();
+            build_named_groups_ascii_in_cache(
+                vm,
+                &compiled,
+                named_groups_shapes,
+                input_sid,
+                s_len,
+                |g| match_buf.get_capture(g),
+            )
+        } else {
+            Value::UNDEFINED
+        };
         Some(build_regexp_match_array_ascii_in_cache(
             vm,
             match_shape,
             fast_short_str_l1(),
             input_sid,
             s_len,
-            Value::UNDEFINED,
-            &cache.match_buf,
+            groups_val,
+            match_buf,
         ))
     })
 }
@@ -26671,15 +28133,133 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
                     Ok(arr_val)
                 });
             }
+            // Non-ASCII fast path for clean built-in RegExps:
+            // 1. O(1) anchored start-guard rejection (`0` clones, `0` `InputText::new`)
+            // 2. Direct UTF-8 byte-exact matching (`Utf8FastRegex`: `/""/g`, `/"([^]*?)"/gm`, etc.)
+            //    with `vm.utf16_cache` O(1) offset conversion + zero-copy parent substring slices!
+            if !vm.heap.has_regexp_compiled(ex) {
+                vm.heap
+                    .populate_regexp_compiled(ex)
+                    .map_err(|e| throw_error_kind(vm, "SyntaxError", e))?;
+            }
+            enum NonAsciiFastOutcome {
+                Fallback,
+                NoMatch { update_li: bool },
+                Matched {
+                    update_li: bool,
+                    ms_byte: usize,
+                    me_byte: usize,
+                    cap1: Option<(usize, usize)>,
+                    num_caps: usize,
+                },
+            }
+            let fast_outcome = {
+                let c = unsafe {
+                    vm.heap
+                        .regexp_compiled
+                        .get_unchecked(ex)
+                        .as_ref()
+                        .unwrap_unchecked()
+                };
+                let update_li = c.flags.global || c.flags.sticky;
+                let li = if update_li {
+                    vm.heap.regexps[ex].last_index
+                } else {
+                    0
+                };
+                let s_bytes = vm.heap.strings[input_sid as usize].as_bytes();
+                if c.quick_reject_non_ascii_bytes(s_bytes, li) {
+                    NonAsciiFastOutcome::NoMatch { update_li }
+                } else if c.has_utf8_fast() && !c.flags.has_indices && !c.has_named_groups() {
+                    let u16_len = vm.utf16_cache.utf16_len(&vm.heap, input_sid);
+                    if li > u16_len {
+                        NonAsciiFastOutcome::NoMatch { update_li }
+                    } else {
+                        let (b_start, s_lo) =
+                            vm.utf16_cache.utf16_to_byte_offset(&vm.heap, input_sid, li);
+                        let s_bytes = vm.heap.strings[input_sid as usize].as_bytes();
+                        let mut cap1 = None;
+                        match c.find_utf8_fast_bytes(s_bytes, b_start, s_lo, c.flags.sticky, &mut cap1)
+                        {
+                            Some(Some((ms_byte, me_byte))) => NonAsciiFastOutcome::Matched {
+                                update_li,
+                                ms_byte,
+                                me_byte,
+                                cap1,
+                                num_caps: c.num_captures,
+                            },
+                            Some(None) => NonAsciiFastOutcome::NoMatch { update_li },
+                            None => NonAsciiFastOutcome::Fallback,
+                        }
+                    }
+                } else {
+                    NonAsciiFastOutcome::Fallback
+                }
+            };
+            match fast_outcome {
+                NonAsciiFastOutcome::NoMatch { update_li } => {
+                    if update_li {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                    return Ok(Value::NULL);
+                }
+                NonAsciiFastOutcome::Matched {
+                    update_li,
+                    ms_byte,
+                    me_byte,
+                    cap1,
+                    num_caps,
+                } => {
+                    let idx_u16 = vm
+                        .utf16_cache
+                        .byte_to_utf16_offset(&vm.heap, input_sid, ms_byte);
+                    if update_li {
+                        let end_u16 = vm
+                            .utf16_cache
+                            .byte_to_utf16_offset(&vm.heap, input_sid, me_byte);
+                        vm.heap.regexps[ex].last_index = end_u16;
+                    }
+                    let s_byte_len = vm.heap.strings[input_sid as usize].len();
+                    let m0_val =
+                        alloc_str_slice_from_sid(vm, input_sid, s_byte_len, ms_byte, me_byte);
+                    let match_shape = get_regexp_match_array_shape(vm);
+                    if num_caps == 0 {
+                        return Ok(alloc_match_array_from_slice(
+                            vm,
+                            match_shape,
+                            &[m0_val],
+                            idx_u16 as i32,
+                            input_sid,
+                            Value::UNDEFINED,
+                        ));
+                    }
+                    let c1_val = match cap1 {
+                        Some((cs, ce)) => {
+                            alloc_str_slice_from_sid(vm, input_sid, s_byte_len, cs, ce)
+                        }
+                        None => Value::UNDEFINED,
+                    };
+                    return Ok(alloc_match_array_from_slice(
+                        vm,
+                        match_shape,
+                        &[m0_val, c1_val],
+                        idx_u16 as i32,
+                        input_sid,
+                        Value::UNDEFINED,
+                    ));
+                }
+                NonAsciiFastOutcome::Fallback => {}
+            }
         }
     }
 
     // Spec path (ECMA-262 §22.2.7.1 `RegExpBuiltinExec`):
     // 1. Convert input argument via `ToString(string)` BEFORE accessing `lastIndex`.
-    let input_str = if let Some(sid) = arg0.as_str_id() {
-        vm.heap.str_ref(sid).to_owned()
+    let input_sid_opt = arg0.as_str_id();
+    let owned_input_str = if input_sid_opt.is_none() {
+        Some(to_string_checked(vm, arg0)?)
     } else {
-        to_string_checked(vm, arg0)?
+        None
     };
     // 2. Read and coerce `lastIndex` via `ToLength(Get(R, "lastIndex"))` even if non-global/non-sticky.
     let li_val = get_prop_atom_checked(vm, oid, atoms::LAST_INDEX)?;
@@ -26691,22 +28271,35 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         last_index = 0;
     }
 
-    if input_str.is_ascii() {
-        let s_len = input_str.len();
+    let is_ascii_input = match input_sid_opt {
+        Some(sid) => vm.heap.strings[sid as usize].is_ascii_fast(),
+        None => owned_input_str.as_deref().unwrap().is_ascii(),
+    };
+    if is_ascii_input {
+        let s_len = match input_sid_opt {
+            Some(sid) => vm.heap.strings[sid as usize].len(),
+            None => owned_input_str.as_deref().unwrap().len(),
+        };
         if last_index > s_len as u64 {
             if global || sticky {
                 set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
             }
             return Ok(Value::NULL);
         }
-        return match compiled.find_ascii(input_str.as_bytes(), last_index as usize, sticky) {
+        let found = {
+            let bytes = match input_sid_opt {
+                Some(sid) => vm.heap.strings[sid as usize].as_bytes(),
+                None => owned_input_str.as_deref().unwrap().as_bytes(),
+            };
+            compiled.find_ascii(bytes, last_index as usize, sticky)
+        };
+        return match found {
             Some(m) => {
                 if global || sticky {
                     set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_number(m.end as f64))?;
                 }
-                let input_sid = arg0
-                    .as_str_id()
-                    .unwrap_or_else(|| vm.heap.alloc_string(input_str));
+                let input_sid = input_sid_opt
+                    .unwrap_or_else(|| vm.heap.alloc_string(owned_input_str.unwrap()));
                 Ok(build_regexp_match_array_ascii(
                     vm, input_sid, s_len, &compiled, &m,
                 ))
@@ -26720,6 +28313,194 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         };
     }
 
+    // Non-ASCII spec path: reuse TLS-cached `InputText` vectors when `input_sid_opt` is repeated
+    // (`while ((m = rx.exec(str)))`, `Symbol.replace`, `Symbol.split`), eliminating O(N²) re-decoding!
+    if let Some(sid) = input_sid_opt {
+        let s_len = vm.heap.strings[sid as usize].len();
+        if last_index <= usize::MAX as u64
+            && compiled.quick_reject_non_ascii_bytes(
+                vm.heap.strings[sid as usize].as_bytes(),
+                last_index as usize,
+            )
+        {
+            if global || sticky {
+                set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+            }
+            return Ok(Value::NULL);
+        }
+        if s_len <= MAX_CACHED_INPUT_TEXT_BYTES {
+            let vm_id = vm.vm_instance_id;
+            let ckpt_gen = vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
+            let gc_count = vm.heap.total_gc_runs as u64;
+            let str_ptr = vm.heap.strings[sid as usize].as_bytes().as_ptr() as usize;
+            enum CachedExecRes {
+                OutOfRange,
+                NoMatch,
+                Matched(regexp_engine::RxMatch, usize),
+            }
+            let exec_res = REGEXP_VM_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let hit_slot = cache.input_texts.iter().position(|opt| {
+                    opt.as_ref().is_some_and(|e| {
+                        e.vm_id == vm_id
+                            && e.ckpt_gen == ckpt_gen
+                            && e.gc_count == gc_count
+                            && e.sid == sid
+                            && e.str_ptr == str_ptr
+                            && e.str_len == s_len
+                    })
+                });
+                let slot = match hit_slot {
+                    Some(idx) => idx,
+                    None => {
+                        let s_ref = vm.heap.str_ref(sid);
+                        let built = regexp_engine::InputText::new(s_ref);
+                        cache.input_texts.swap(0, 1);
+                        cache.input_texts[0] = Some(CachedInputTextEntry {
+                            vm_id,
+                            ckpt_gen,
+                            gc_count,
+                            sid,
+                            str_ptr,
+                            str_len: s_len,
+                            chars: built.chars,
+                            byte_offsets: built.byte_offsets,
+                            utf16_offsets: built.utf16_offsets,
+                        });
+                        0
+                    }
+                };
+                if slot == 1 {
+                    cache.input_texts.swap(0, 1);
+                }
+                let entry = cache.input_texts[0].take().unwrap();
+                let view = regexp_engine::InputText {
+                    src: vm.heap.str_ref(sid),
+                    chars: entry.chars,
+                    byte_offsets: entry.byte_offsets,
+                    utf16_offsets: entry.utf16_offsets,
+                };
+                let s_u16_len = view.utf16_len() as u64;
+                let res = if last_index > s_u16_len {
+                    CachedExecRes::OutOfRange
+                } else if let Some(start_cp) = view.utf16_to_char_pos(last_index as usize) {
+                    match compiled.find_from(&view, start_cp, sticky) {
+                        Some(m) => {
+                            let end_u16 = view.utf16_offsets[m.end];
+                            CachedExecRes::Matched(m, end_u16)
+                        }
+                        None => CachedExecRes::NoMatch,
+                    }
+                } else {
+                    CachedExecRes::OutOfRange
+                };
+                cache.input_texts[0] = Some(CachedInputTextEntry {
+                    vm_id,
+                    ckpt_gen,
+                    gc_count,
+                    sid,
+                    str_ptr,
+                    str_len: s_len,
+                    chars: view.chars,
+                    byte_offsets: view.byte_offsets,
+                    utf16_offsets: view.utf16_offsets,
+                });
+                res
+            });
+            return match exec_res {
+                CachedExecRes::OutOfRange | CachedExecRes::NoMatch => {
+                    if global || sticky {
+                        set_prop_atom_strict(vm, oid, atoms::LAST_INDEX, Value::from_int(0))?;
+                    }
+                    Ok(Value::NULL)
+                }
+                CachedExecRes::Matched(m, end_u16) => {
+                    if global || sticky {
+                        set_prop_atom_strict(
+                            vm,
+                            oid,
+                            atoms::LAST_INDEX,
+                            Value::from_number(end_u16 as f64),
+                        )?;
+                    }
+                    // Build match array directly from cached `InputText` vectors (re-check slot 0;
+                    // `set_prop_atom_strict` could run user setter JS, so re-verify or rebuild cleanly).
+                    let built_arr = REGEXP_VM_CACHE.with(|cell| {
+                        let mut cache = cell.borrow_mut();
+                        let cur_ckpt =
+                            vm.ckpt_delta_restores.wrapping_add(vm.ckpt_full_restores);
+                        let cur_gc = vm.heap.total_gc_runs as u64;
+                        let cur_ptr =
+                            vm.heap.strings[sid as usize].as_bytes().as_ptr() as usize;
+                        if let Some(pos) = cache.input_texts.iter().position(|opt| {
+                            opt.as_ref().is_some_and(|e| {
+                                e.vm_id == vm_id
+                                    && e.ckpt_gen == cur_ckpt
+                                    && e.gc_count == cur_gc
+                                    && e.sid == sid
+                                    && e.str_ptr == cur_ptr
+                                    && e.str_len == s_len
+                            })
+                        }) {
+                            let entry = cache.input_texts[pos].take().unwrap();
+                            let s_owned_tmp = vm.heap.str_ref(sid).to_owned();
+                            let view = regexp_engine::InputText {
+                                src: &s_owned_tmp,
+                                chars: entry.chars,
+                                byte_offsets: entry.byte_offsets,
+                                utf16_offsets: entry.utf16_offsets,
+                            };
+                            let arr = build_regexp_match_array_with_sid(
+                                vm,
+                                Some(sid),
+                                &view,
+                                &compiled,
+                                &m,
+                            );
+                            let after_gc = vm.heap.total_gc_runs as u64;
+                            let after_ptr = vm.heap.strings.get(sid as usize).map_or(0, |js| {
+                                js.as_bytes().as_ptr() as usize
+                            });
+                            if after_gc == cur_gc && after_ptr == cur_ptr {
+                                cache.input_texts[pos] = Some(CachedInputTextEntry {
+                                    vm_id,
+                                    ckpt_gen: cur_ckpt,
+                                    gc_count: after_gc,
+                                    sid,
+                                    str_ptr: after_ptr,
+                                    str_len: s_len,
+                                    chars: view.chars,
+                                    byte_offsets: view.byte_offsets,
+                                    utf16_offsets: view.utf16_offsets,
+                                });
+                            }
+                            Some(arr)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(arr) = built_arr {
+                        Ok(arr)
+                    } else {
+                        let s_owned = vm.heap.str_ref(sid).to_owned();
+                        let input = regexp_engine::InputText::new(&s_owned);
+                        Ok(build_regexp_match_array_with_sid(
+                            vm,
+                            Some(sid),
+                            &input,
+                            &compiled,
+                            &m,
+                        ))
+                    }
+                }
+            };
+        }
+    }
+
+    let input_str = match input_sid_opt {
+        Some(sid) => vm.heap.str_ref(sid).to_owned(),
+        None => owned_input_str.unwrap(),
+    };
     let input = regexp_engine::InputText::new(&input_str);
     let s_u16_len = input.utf16_len() as u64;
     if last_index > s_u16_len {
@@ -26746,7 +28527,7 @@ fn regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
             }
             Ok(build_regexp_match_array_with_sid(
                 vm,
-                arg0.as_str_id(),
+                input_sid_opt,
                 &input,
                 &compiled,
                 &m,
@@ -27341,6 +29122,90 @@ fn regexp_sym_replace_direct(
                     vm.heap.regexps[ex].last_index = 0;
                 }
                 return Ok(arg0);
+            }
+
+            // Fast Path 2B: Single-pass UTF-8 string replacement for `utf8_fast` patterns
+            // (`/"([^]*?)"/gm`, `/""/g`, `/"/g`, `/\r\n/g`, pure-ASCII positive classes) on non-ASCII strings!
+            if !is_ascii && repl_is_str {
+                let r_sid = repl_arg.as_str_id().unwrap();
+                let repl_empty = r_sid == 0;
+                let has_utf8_fast = {
+                    let c = unsafe {
+                        vm.heap
+                            .regexp_compiled
+                            .get_unchecked(ex)
+                            .as_ref()
+                            .unwrap_unchecked()
+                    };
+                    c.has_utf8_fast()
+                };
+                if has_utf8_fast
+                    && (repl_empty
+                        || find_byte_fast(vm.heap.strings[r_sid as usize].as_bytes(), b'$')
+                            .is_none())
+                {
+                    let update_li = global || sticky;
+                    let start_u16 = if !global && sticky {
+                        vm.heap.regexps[ex].last_index
+                    } else {
+                        0
+                    };
+                    let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_sid);
+                    if start_u16 > u16_len {
+                        if update_li && vm.heap.regexps[ex].last_index != 0 {
+                            vm.heap.regexps[ex].last_index = 0;
+                        }
+                        return Ok(arg0);
+                    }
+                    let (b_start, s_lo) =
+                        vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_sid, start_u16);
+                    let budget = max_str_budget(vm);
+                    let outcome = {
+                        let c = unsafe {
+                            vm.heap
+                                .regexp_compiled
+                                .get_unchecked(ex)
+                                .as_ref()
+                                .unwrap_unchecked()
+                        };
+                        let s = vm.heap.strings[s_sid as usize].as_str();
+                        let repl = vm.heap.strings[r_sid as usize].as_str();
+                        c.replace_utf8_fast_no_dollar(s, b_start, s_lo, repl, budget)
+                    };
+                    if let Some(res) = outcome {
+                        match res {
+                            Err(need) => {
+                                check_js_str_len_limit(vm, need)?;
+                                unreachable!()
+                            }
+                            Ok(None) => {
+                                if update_li && vm.heap.regexps[ex].last_index != 0 {
+                                    vm.heap.regexps[ex].last_index = 0;
+                                }
+                                return Ok(arg0);
+                            }
+                            Ok(Some((out, last_end_byte))) => {
+                                if global {
+                                    if vm.heap.regexps[ex].last_index != 0 {
+                                        vm.heap.regexps[ex].last_index = 0;
+                                    }
+                                } else if sticky {
+                                    let end_u16 = vm.utf16_cache.byte_to_utf16_offset(
+                                        &vm.heap,
+                                        s_sid,
+                                        last_end_byte,
+                                    );
+                                    vm.heap.regexps[ex].last_index = end_u16;
+                                }
+                                return if out.is_empty() {
+                                    Ok(Value::from_str_id(0))
+                                } else {
+                                    Ok(Value::from_str_id(vm.heap.alloc_string(out)))
+                                };
+                            }
+                        }
+                    }
+                }
             }
 
             // Fast Path 2: Single-pass UTF-8 string OR callback replacement for global non-sticky
@@ -29018,30 +30883,43 @@ fn regexp_sym_replace_direct(
             )?
         };
         if position >= next_source_pos {
-            let gap = slice_utf16_str(&s_str, next_source_pos, position);
-            let next_len = accumulated
-                .len()
-                .saturating_add(gap.len())
+            let gap_start = accumulated.len();
+            push_slice_utf16_cached(
+                vm,
+                s_val.as_str_id(),
+                &s_str,
+                next_source_pos,
+                position,
+                &mut accumulated,
+            );
+            let gap_len = accumulated.len() - gap_start;
+            let next_len = gap_start
+                .saturating_add(gap_len)
                 .saturating_add(replacement.len());
             if next_len > MAX_JS_STR_BYTES
                 || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(next_len))
             {
                 check_js_str_len_limit(vm, next_len)?;
             }
-            accumulated.push_str(&gap);
             accumulated.push_str(&replacement);
             next_source_pos = position.saturating_add(matched_u16_len);
         }
     }
     if next_source_pos < s_u16_len {
-        let tail = slice_utf16_str(&s_str, next_source_pos, s_u16_len);
-        let final_len = accumulated.len().saturating_add(tail.len());
+        push_slice_utf16_cached(
+            vm,
+            s_val.as_str_id(),
+            &s_str,
+            next_source_pos,
+            s_u16_len,
+            &mut accumulated,
+        );
+        let final_len = accumulated.len();
         if final_len > MAX_JS_STR_BYTES
             || (vm.heap.max_heap_bytes != 0 && vm.heap.would_exceed_memory_limit(final_len))
         {
             check_js_str_len_limit(vm, final_len)?;
         }
-        accumulated.push_str(&tail);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(accumulated)))
 }
@@ -29092,12 +30970,88 @@ pub(crate) fn str_replace_fast_jit(
     {
         return None;
     }
-    if !unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.is_ascii_fast() {
-        return None;
-    }
     let ex = unsafe { vm.heap.objects.get_unchecked(rx_oid as usize) }.extra as usize;
     if !vm.heap.has_regexp_compiled(ex) && vm.heap.populate_regexp_compiled(ex).is_err() {
         return None;
+    }
+    if !unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.is_ascii_fast() {
+        let r_sid = repl_val.as_str_id()?;
+        let repl_empty = r_sid == 0;
+        if !repl_empty
+            && find_byte_fast(
+                unsafe { vm.heap.strings.get_unchecked(r_sid as usize) }.as_bytes(),
+                b'$',
+            )
+            .is_some()
+        {
+            return None;
+        }
+        let (has_utf8_fast, global, sticky) = {
+            let c = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            (c.has_utf8_fast(), c.flags.global, c.flags.sticky)
+        };
+        if !has_utf8_fast {
+            return None;
+        }
+        let update_li = global || sticky;
+        let start_u16 = if !global && sticky {
+            vm.heap.regexps[ex].last_index
+        } else {
+            0
+        };
+        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, s_sid);
+        if start_u16 > u16_len {
+            if update_li && vm.heap.regexps[ex].last_index != 0 {
+                vm.heap.regexps[ex].last_index = 0;
+            }
+            return Some(this);
+        }
+        let (b_start, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, s_sid, start_u16);
+        let budget = max_str_budget(vm);
+        let outcome = {
+            let c = unsafe {
+                vm.heap
+                    .regexp_compiled
+                    .get_unchecked(ex)
+                    .as_ref()
+                    .unwrap_unchecked()
+            };
+            let s = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.as_str();
+            let repl = unsafe { vm.heap.strings.get_unchecked(r_sid as usize) }.as_str();
+            c.replace_utf8_fast_no_dollar(s, b_start, s_lo, repl, budget)
+        }?;
+        return match outcome {
+            Err(_) => None,
+            Ok(None) => {
+                if update_li && vm.heap.regexps[ex].last_index != 0 {
+                    vm.heap.regexps[ex].last_index = 0;
+                }
+                Some(this)
+            }
+            Ok(Some((out, last_end_byte))) => {
+                if global {
+                    if vm.heap.regexps[ex].last_index != 0 {
+                        vm.heap.regexps[ex].last_index = 0;
+                    }
+                } else if sticky {
+                    let end_u16 = vm
+                        .utf16_cache
+                        .byte_to_utf16_offset(&vm.heap, s_sid, last_end_byte);
+                    vm.heap.regexps[ex].last_index = end_u16;
+                }
+                if out.is_empty() {
+                    Some(Value::from_str_id(0))
+                } else {
+                    Some(Value::from_str_id(vm.heap.alloc_string(out)))
+                }
+            }
+        };
     }
     let (requires_non_ascii, global, sticky) = {
         let c = unsafe {
@@ -29666,10 +31620,8 @@ pub(crate) fn str_match_fast_jit(vm: &mut Vm, s_sid: u32, rx_oid: u32) -> Option
         return None;
     }
     if !global {
-        if has_named {
-            return None;
-        }
-        return regexp_exec_ascii_fast_no_meta(vm, ex, s_sid);
+        let _ = has_named;
+        return regexp_exec_ascii_fast_no_meta(vm, ex, s_sid, true);
     }
     let s_len = unsafe { vm.heap.strings.get_unchecked(s_sid as usize) }.len();
     vm.heap.regexps[ex].last_index = 0;
@@ -30259,8 +32211,11 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             q = regexp_engine::advance_string_index_utf16(&s_str, q, unicode_matching);
             continue;
         }
-        let seg = slice_utf16_str(&s_str, p, q);
-        out.push(Value::from_str_id(vm.heap.alloc_string(seg)));
+        let seg_val = match s_val.as_str_id() {
+            Some(sid) => slice_utf16_sid(vm, sid, s_val, p, q, size),
+            None => Value::from_str_id(vm.heap.alloc_string(slice_utf16_str(&s_str, p, q))),
+        };
+        out.push(seg_val);
         if out.len() as u32 >= lim {
             return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
         }
@@ -30279,8 +32234,11 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
         }
         q = p;
     }
-    let tail = slice_utf16_str(&s_str, p, size);
-    out.push(Value::from_str_id(vm.heap.alloc_string(tail)));
+    let tail_val = match s_val.as_str_id() {
+        Some(sid) => slice_utf16_sid(vm, sid, s_val, p, size, size),
+        None => Value::from_str_id(vm.heap.alloc_string(slice_utf16_str(&s_str, p, size))),
+    };
+    out.push(tail_val);
     Ok(Value::from_obj_id(vm.heap.alloc_array(out)))
 }
 

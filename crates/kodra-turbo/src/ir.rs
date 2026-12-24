@@ -196,6 +196,15 @@ pub enum TypeofTag {
     Function,
 }
 
+/// Pure bit-level `Number.is*` predicate (`Op::IsNumberPred`): zero C-ABI calls, zero register clobbers!
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumPred {
+    IsInteger,
+    IsSafeInteger,
+    IsNaN,
+    IsFinite,
+}
+
 /// One scalar or nested-virtual-object reference inside a lazy deopt materialization plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeoptMatVal {
@@ -419,6 +428,8 @@ pub enum Op {
     GenericTypeof { val: ValueId },
     /// Inline `typeof val === "<tag>"` (or `!==` when `negate == true`) -> `Repr::Bool`.
     IsTypeof { val: ValueId, tag: TypeofTag, negate: bool },
+    /// Pure inline `Number.isInteger`/`isSafeInteger`/`isNaN`/`isFinite` -> `Repr::Bool`.
+    IsNumberPred { val: ValueId, pred: NumPred },
     GenericBitAnd { a: ValueId, b: ValueId },
     GenericBitOr { a: ValueId, b: ValueId },
     GenericBitXor { a: ValueId, b: ValueId },
@@ -466,15 +477,15 @@ pub enum Op {
     /// Fast polymorphic/generic property lookup via C-ABI / IC.
     GetPropGeneric { obj: ValueId, atom: Atom, chunk_idx: u32, ic_idx: u16 },
     /// Fast polymorphic/generic property store via C-ABI / IC.
-    /// When `fresh_plain == true`, the receiver is a fresh unescaped `Op::NewObject` and
-    /// `GuardProtoEpoch` proves `Object.prototype` has no setter/non-writable conflict for `atom`!
+    /// `fresh_plain`: `0` = arbitrary, `1` = `Object.prototype` proven clean for `atom` (candidate
+    /// awaiting SSA BlockParam collapse), `2` = proven unescaped fresh `Op::NewObject` write!
     SetPropGeneric {
         obj: ValueId,
         val: ValueId,
         atom: Atom,
         chunk_idx: u32,
         ic_idx: u16,
-        fresh_plain: bool,
+        fresh_plain: u8,
     },
     /// Generic element read `obj[key]`.
     GetElemGeneric { obj: ValueId, key: ValueId, deopt: DeoptId },
@@ -517,6 +528,9 @@ pub enum Op {
     // ---- Calls & Safepoints ----
     /// General JS call (uses inline direct JIT->JIT dispatch + cold `jit_call_at`).
     CallJs { callee: ValueId, this_val: ValueId, args: ValueRange, is_method: bool },
+    /// Fast direct self-recursion call when `callee == TAG_OBJ | vm.jit_closure_obj` (skips
+    /// `call_js_stub`, `TurboCallIc`, `ClosureHeader`, and `jit_closure_*` save/restore!).
+    CallSelf { callee: ValueId, this_val: ValueId, args: ValueRange },
     /// Direct call to known `chunk_idx` (uses direct register/JitFn dispatch).
     CallDirectChunk { chunk_idx: u32, callee_bits: u64, this_val: ValueId, args: ValueRange },
     /// Zero-deopt guarded direct call to a `jit_fastpaths` builtin (`charCodeAt`, `slice`,
@@ -623,6 +637,7 @@ impl Op {
             | Op::CreateClosure { .. }
             | Op::NewRegExp { .. }
             | Op::CallJs { .. }
+            | Op::CallSelf { .. }
             | Op::CallDirectChunk { .. }
             | Op::CallFastNative { .. }
             | Op::ConstructJs { .. }
@@ -670,6 +685,7 @@ impl Op {
             | Op::CmpI32 { .. }
             | Op::StrictEqConstI32 { .. }
             | Op::IsTypeof { .. }
+            | Op::IsNumberPred { .. }
             | Op::CmpF64 { .. } => Repr::Bool,
 
             Op::GuardObjPtr { .. } => Repr::ObjPtr,
@@ -765,6 +781,7 @@ impl Op {
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
             | Op::IsTypeof { .. }
+            | Op::IsNumberPred { .. }
             | Op::GenericStrictEq { .. }
             | Op::GenericStrictNeq { .. }
             | Op::UshrI32ToVal { .. } => SideEffect::Pure,
@@ -862,6 +879,7 @@ impl Op {
                 | Op::CreateClosure { .. }
                 | Op::NewRegExp { .. }
                 | Op::CallJs { .. }
+                | Op::CallSelf { .. }
                 | Op::CallDirectChunk { .. }
                 | Op::CallFastNative { .. }
                 | Op::ConstructJs { .. }
@@ -1282,6 +1300,7 @@ impl TurboFunc {
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
             | Op::IsTypeof { val, .. }
+            | Op::IsNumberPred { val, .. }
             | Op::GenericBitNot { val }
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
@@ -1429,6 +1448,11 @@ impl TurboFunc {
                 this_val,
                 args,
                 ..
+            }
+            | Op::CallSelf {
+                callee,
+                this_val,
+                args,
             }
             | Op::CallFastNative {
                 callee,
@@ -1590,6 +1614,7 @@ impl TurboFunc {
             | Op::GenericNot { val }
             | Op::GenericTypeof { val }
             | Op::IsTypeof { val, .. }
+            | Op::IsNumberPred { val, .. }
             | Op::GenericBitNot { val }
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
@@ -1733,6 +1758,11 @@ impl TurboFunc {
                 this_val,
                 args,
                 ..
+            }
+            | Op::CallSelf {
+                callee,
+                this_val,
+                args,
             }
             | Op::CallFastNative {
                 callee,

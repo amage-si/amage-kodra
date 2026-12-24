@@ -404,13 +404,29 @@ impl Shape {
     #[inline(always)]
     unsafe fn lookup_linear_sse2(&self, slice: &[Atom], raw: u32) -> Option<u16> {
         use std::arch::x86_64::{
-            _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_set1_epi32,
-            __m128i,
+            _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_or_si128,
+            _mm_set1_epi32, __m128i,
         };
         let n = slice.len();
         let ptr = slice.as_ptr() as *const u32;
         let needle = unsafe { _mm_set1_epi32(raw as i32) };
         let mut i = 0usize;
+        while i + 8 <= n {
+            let c0 = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+            let c1 = unsafe { _mm_loadu_si128(ptr.add(i + 4) as *const __m128i) };
+            let eq0 = unsafe { _mm_cmpeq_epi32(c0, needle) };
+            let eq1 = unsafe { _mm_cmpeq_epi32(c1, needle) };
+            let any = unsafe { _mm_or_si128(eq0, eq1) };
+            if unsafe { _mm_movemask_ps(_mm_castsi128_ps(any)) } != 0 {
+                let m0 = unsafe { _mm_movemask_ps(_mm_castsi128_ps(eq0)) };
+                if m0 != 0 {
+                    return Some((i + (m0.trailing_zeros() as usize)) as u16);
+                }
+                let m1 = unsafe { _mm_movemask_ps(_mm_castsi128_ps(eq1)) };
+                return Some((i + 4 + (m1.trailing_zeros() as usize)) as u16);
+            }
+            i += 8;
+        }
         while i + 4 <= n {
             let chunk = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
             let cmp = unsafe { _mm_cmpeq_epi32(chunk, needle) };
@@ -435,8 +451,9 @@ impl Shape {
         let raw = key.0;
         let n = slice.len();
         #[cfg(target_arch = "x86_64")]
-        if n >= 5 && n <= SMALL_SHAPE_THRESHOLD {
+        if n >= 5 {
             // SAFETY: `Atom` is `#[repr(transparent)]` around `u32`, and SSE2 is baseline on x86_64.
+            // Also accelerates `lookup_no_alloc` on transient shapes with > 16 keys during `try_transition_add`.
             return unsafe { self.lookup_linear_sse2(slice, raw) };
         }
         for (i, &k) in slice.iter().enumerate() {

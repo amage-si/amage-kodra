@@ -1777,35 +1777,138 @@ pub fn infer_dominant_origin_shapes(
         return (None, None);
     }
     let allow_this = !chunk.is_derived_ctor;
-    let mut reg_orig = vec![CseOrigin::None; n_regs];
-    // 0 = none seen, 1 = unique shape `s`, 2 = polymorphic/conflicting
-    let mut this_state = (0u8, u32::MAX);
-    let mut uv0_state = (0u8, u32::MAX);
+    let has_set_uv0 = chunk
+        .code
+        .iter()
+        .any(|ins| ins.op == Op::SetUpvalue && ins.dst == 0);
 
-    let observe = |state: &mut (u8, u32), sid: u32| {
-        if state.0 == 2 || sid == u32::MAX {
-            return;
+    // Precompute single-assignment entry-block invariant `this` / `upvalue[0]` registers so
+    // jump targets (loops / branches) never wipe a local register written only once at entry!
+    let mut write_cnt = vec![0u32; n_regs];
+    let mut first_def_orig = vec![CseOrigin::None; n_regs];
+    let mut in_entry = true;
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if pc > 0 && is_jump_target.get(pc).copied().unwrap_or(false) {
+            in_entry = false;
         }
-        let ok = vm
-            .heap
-            .shapes
-            .shapes
-            .get(sid as usize)
-            .is_some_and(|sh| !sh.has_own_accessor);
-        if !ok {
-            state.0 = 2;
-            return;
+        let (w0, w1) = instr_written_regs(ins);
+        if let Some(r) = w0 {
+            let ri = r as usize;
+            if ri < n_regs {
+                write_cnt[ri] = write_cnt[ri].saturating_add(1);
+                if write_cnt[ri] == 1 && in_entry {
+                    if ins.op == Op::LoadThis && allow_this {
+                        first_def_orig[ri] = CseOrigin::This;
+                    } else if ins.op == Op::GetUpvalue && ins.a == 0 && !has_set_uv0 {
+                        first_def_orig[ri] = CseOrigin::Upvalue(0);
+                    }
+                } else {
+                    first_def_orig[ri] = CseOrigin::None;
+                }
+            }
         }
-        if state.0 == 0 {
-            *state = (1, sid);
-        } else if state.1 != sid {
-            state.0 = 2;
+        if let Some(r) = w1 {
+            let ri = r as usize;
+            if ri < n_regs {
+                write_cnt[ri] = write_cnt[ri].saturating_add(1);
+                first_def_orig[ri] = CseOrigin::None;
+            }
         }
-    };
+        if in_entry && jump_target(ins).is_some() {
+            in_entry = false;
+        }
+    }
+    let mut inv_orig = vec![CseOrigin::None; n_regs];
+    let mut inv_active_after = vec![usize::MAX; n_regs];
+    for (pc, &ins) in chunk.code.iter().enumerate() {
+        if matches!(ins.op, Op::LoadThis | Op::GetUpvalue) {
+            let ri = ins.dst as usize;
+            if ri < n_regs && write_cnt[ri] == 1 && first_def_orig[ri] != CseOrigin::None {
+                inv_orig[ri] = first_def_orig[ri];
+                inv_active_after[ri] = pc;
+            }
+        }
+    }
+
+    let mut reg_orig = vec![CseOrigin::None; n_regs];
+    struct ShapeVotes {
+        buckets: [(u32, u32); 4],
+        total: u32,
+        disabled: bool,
+    }
+    impl ShapeVotes {
+        const fn new() -> Self {
+            Self {
+                buckets: [(u32::MAX, 0); 4],
+                total: 0,
+                disabled: false,
+            }
+        }
+        fn observe(&mut self, vm: &Vm, sid: u32, weight: u32) {
+            if self.disabled || sid == u32::MAX {
+                return;
+            }
+            let ok = vm
+                .heap
+                .shapes
+                .shapes
+                .get(sid as usize)
+                .is_some_and(|sh| !sh.has_own_accessor);
+            if !ok {
+                return;
+            }
+            self.total = self.total.saturating_add(weight);
+            for b in &mut self.buckets {
+                if b.0 == sid {
+                    b.1 = b.1.saturating_add(weight);
+                    return;
+                }
+                if b.0 == u32::MAX {
+                    *b = (sid, weight);
+                    return;
+                }
+            }
+        }
+        fn dominant(&self) -> Option<u32> {
+            if self.disabled || self.total == 0 {
+                return None;
+            }
+            let mut best = (u32::MAX, 0u32);
+            let mut second = 0u32;
+            for &(sid, v) in &self.buckets {
+                if sid == u32::MAX {
+                    continue;
+                }
+                if v > best.1 {
+                    second = best.1;
+                    best = (sid, v);
+                } else if v > second {
+                    second = v;
+                }
+            }
+            if best.0 != u32::MAX && best.1 > second && best.1 * 3 >= self.total * 2 {
+                Some(best.0)
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut this_votes = ShapeVotes::new();
+    let mut uv0_votes = ShapeVotes::new();
+    if has_set_uv0 {
+        uv0_votes.disabled = true;
+    }
 
     for (pc, &ins) in chunk.code.iter().enumerate() {
         if is_jump_target.get(pc).copied().unwrap_or(false) {
-            reg_orig.fill(CseOrigin::None);
+            for r in 0..n_regs {
+                reg_orig[r] = if pc > inv_active_after[r] {
+                    inv_orig[r]
+                } else {
+                    CseOrigin::None
+                };
+            }
         }
         match ins.op {
             Op::LoadThis if allow_this => {
@@ -1813,19 +1916,18 @@ pub fn infer_dominant_origin_shapes(
                     reg_orig[ins.dst as usize] = CseOrigin::This;
                 }
             }
-            Op::GetUpvalue if ins.a == 0 => {
+            Op::GetUpvalue if ins.a == 0 && !has_set_uv0 => {
                 if (ins.dst as usize) < n_regs {
                     reg_orig[ins.dst as usize] = CseOrigin::Upvalue(0);
                 }
             }
             Op::SetUpvalue if ins.dst == 0 => {
-                // Mutable upvalue[0] -> never speculate a single env0 shape!
-                uv0_state.0 = 2;
+                uv0_votes.disabled = true;
             }
             Op::Move => {
-                let s = (ins.a as usize)
-                    .checked_sub(0)
-                    .and_then(|i| reg_orig.get(i).copied())
+                let s = reg_orig
+                    .get(ins.a as usize)
+                    .copied()
                     .unwrap_or(CseOrigin::None);
                 if (ins.dst as usize) < n_regs {
                     reg_orig[ins.dst as usize] = s;
@@ -1835,17 +1937,21 @@ pub fn infer_dominant_origin_shapes(
                 let orig = reg_orig.get(ins.a as usize).copied().unwrap_or(CseOrigin::None);
                 if orig != CseOrigin::None {
                     if let Some(ic) = chunk.prop_ics.get(ins.b as usize) {
-                        if matches!(ic.state, 1 | 3) && ic.shape_id != u32::MAX {
-                            match orig {
-                                CseOrigin::This => observe(&mut this_state, ic.shape_id),
-                                CseOrigin::Upvalue(0) => observe(&mut uv0_state, ic.shape_id),
-                                _ => {}
-                            }
-                        } else if ic.state == 4 {
-                            match orig {
-                                CseOrigin::This => this_state.0 = 2,
-                                CseOrigin::Upvalue(0) => uv0_state.0 = 2,
-                                _ => {}
+                        let target = match orig {
+                            CseOrigin::This => Some(&mut this_votes),
+                            CseOrigin::Upvalue(0) => Some(&mut uv0_votes),
+                            _ => None,
+                        };
+                        if let Some(tv) = target {
+                            if matches!(ic.state, 1 | 3) && ic.shape_id != u32::MAX {
+                                tv.observe(vm, ic.shape_id, 2);
+                            } else if ic.state == 4 {
+                                let n = (ic.pic_len as usize).min(ic.entries.len());
+                                for e in &ic.entries[..n] {
+                                    if matches!(e.kind, 1 | 3) && e.shape_id != u32::MAX {
+                                        tv.observe(vm, e.shape_id, 1);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1861,19 +1967,22 @@ pub fn infer_dominant_origin_shapes(
                     .unwrap_or(CseOrigin::None);
                 if orig != CseOrigin::None {
                     if let Some(ic) = chunk.prop_ics.get(ins.b as usize) {
-                        if ic.state == 1 && ic.shape_id != u32::MAX {
-                            match orig {
-                                CseOrigin::This => observe(&mut this_state, ic.shape_id),
-                                CseOrigin::Upvalue(0) => observe(&mut uv0_state, ic.shape_id),
-                                _ => {}
+                        match orig {
+                            CseOrigin::This => {
+                                if ic.state == 1 && ic.shape_id != u32::MAX {
+                                    this_votes.observe(vm, ic.shape_id, 2);
+                                } else if ic.state == 2 {
+                                    this_votes.disabled = true;
+                                }
                             }
-                        } else if ic.state == 2 || ic.state == 4 {
-                            // Shape transition or polymorphism on `this` -> do not speculate single shape!
-                            match orig {
-                                CseOrigin::This => this_state.0 = 2,
-                                CseOrigin::Upvalue(0) => uv0_state.0 = 2,
-                                _ => {}
+                            CseOrigin::Upvalue(0) => {
+                                if ic.state == 1 && ic.shape_id != u32::MAX {
+                                    uv0_votes.observe(vm, ic.shape_id, 2);
+                                } else if ic.state == 2 {
+                                    uv0_votes.disabled = true;
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1894,10 +2003,7 @@ pub fn infer_dominant_origin_shapes(
         }
     }
 
-    (
-        (this_state.0 == 1).then_some(this_state.1),
-        (uv0_state.0 == 1).then_some(uv0_state.1),
-    )
+    (this_votes.dominant(), uv0_votes.dominant())
 }
 
 /// Full-featured CSE slot planner with per-register `captured_locals` gating so functions with
@@ -2103,7 +2209,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
             }
         }
 
-        let is_pure_inlined_call = matches!(ins.op, Op::Call | Op::CallThis)
+        let is_pure_inlined_call = matches!(ins.op, Op::Call | Op::CallThis | Op::GetProp)
             && pure_inlined_calls
                 .and_then(|s| s.get(pc))
                 .copied()
@@ -2252,7 +2358,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     }
                 }
             }
-            Op::GetProp if is_skipped_get_prop => {
+            Op::GetProp if is_skipped_get_prop && !is_pure_inlined_call => {
                 // Skipped `GetProp` (e.g. `ShapeSplitRegion` own load on `recv_reg`): never
                 // start/use a CSE slot directly, but track repeated `(obj, atom)` loads within
                 // the same straight-line block so `ev.meta.priority + ev.meta.source` aliases
@@ -2293,7 +2399,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                     }
                 }
             }
-            Op::GetProp => {
+            Op::GetProp if !is_pure_inlined_call => {
                 let dst = ins.dst;
                 let obj_reg = ins.a;
                 let ic_idx = ins.b as usize;
@@ -2655,11 +2761,12 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 }
             }
             _ if is_pure_inlined_call => {
-                // If this is a pure inlined `CallThis` whose receiver `ins.b` is ALREADY live in
-                // a mono or poly CSE slot, record `CallRecvCse` so `emit_inlined_call` dispatches
-                // directly off the cached `(ptr, way)` with ZERO tag/kind/oid/shape checks!
-                if propagate_single_pred_fwd && ins.op == Op::CallThis {
-                    let recv_reg = ins.b;
+                // If this is a pure inlined `CallThis` (or inlined pure prototype getter `GetProp`)
+                // whose receiver is ALREADY live in a mono or poly CSE slot, record `CallRecvCse`
+                // so `emit_inlined_call` dispatches directly off the cached `(ptr, way)` with ZERO
+                // tag/kind/oid/shape checks!
+                if propagate_single_pred_fwd && matches!(ins.op, Op::CallThis | Op::GetProp) {
+                    let recv_reg = if ins.op == Op::GetProp { ins.a } else { ins.b };
                     for (s, st_opt) in active.iter_mut().enumerate() {
                         if let Some(st) = st_opt.as_mut() {
                             if st.contains_reg(recv_reg) {

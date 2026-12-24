@@ -42,6 +42,7 @@ const VM_OVERFLOW_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, overflow_heade
 const VM_PROTO_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
 const VM_IC_VALID_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
 const VM_PROP_STUB_CACHE_PTR_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_cache_ptr) as i32;
+const VM_OBJECTS_LEN_OFF: i32 = std::mem::offset_of!(Vm, objects_len) as i32;
 const VM_PROP_STUB_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_epoch) as i32;
 const VM_TYPEOF_STR_BITS_OFF: i32 = std::mem::offset_of!(Vm, typeof_str_bits) as i32;
 const VM_JIT_ENTRIES_PTR_OFF: i32 = std::mem::offset_of!(Vm, jit_entries_ptr) as i32;
@@ -267,16 +268,19 @@ const INSTOF_IC_RHS_OID_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, rhs_oi
 const INSTOF_IC_RESULT_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, result) as i32;
 const INSTOF_IC_EPOCH_OFF: i32 = std::mem::offset_of!(InstanceofIcCell, epoch) as i32;
 
-/// Cache-line-sized (64 B) 4-way self-warming string-key element IC (`obj[str_key]`) for
-/// `Op::GetElemGeneric` (e.g. `out[cfg.plan]` in `20_ts_svc`, `shape[k]` in Zod, `node[k]` in Acorn!).
-/// Validated against `vm.heap.total_gc_runs` so Minor & Major GCs never alias recycled `StrId`s.
+/// 4-way self-warming string/symbol-key element IC (`obj[str_or_sym_key]`) for
+/// `Op::GetElemGeneric` (e.g. `out[cfg.plan]`, `shape[k]`, `ctx["~memo"]`, `node[k]`!).
+/// Supports OwnInline (`< 64`), OwnOverflow (`64 + ov_idx`), AND epoch-guarded Absent (`u32::MAX`)!
+/// Validated against `vm.heap.total_gc_runs` (Minor & Major GC safe) and `vm.ic_valid_epoch`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TurboStrElemIc {
     pub gc_runs: u64,
-    /// `(shape_id as u64) | ((str_id as u64) << 32)`; `u64::MAX` marks an empty slot.
+    /// `vm.ic_valid_epoch` snapshot validating cached `Absent` (`u32::MAX`) entries.
+    pub ic_epoch: u64,
+    /// `(shape_id as u64) | ((str_or_sym_id as u64) << 32) | (is_sym << 63)`; `u64::MAX` = empty.
     pub tags: [u64; 4],
-    /// `< 64` => inline byte offset (`16..=56`), `>= 64` => `64 + overflow_idx`.
+    /// `< 64` => inline byte offset (`16..=56`), `64..u32::MAX` => `64 + overflow_idx`, `u32::MAX` => Absent (`undefined`).
     pub encs: [u32; 4],
     pub next_slot: u32,
     pub _pad: u32,
@@ -285,6 +289,7 @@ pub struct TurboStrElemIc {
 impl TurboStrElemIc {
     pub const EMPTY: Self = Self {
         gc_runs: u64::MAX,
+        ic_epoch: 0,
         tags: [u64::MAX; 4],
         encs: [0; 4],
         next_slot: 0,
@@ -292,9 +297,10 @@ impl TurboStrElemIc {
     };
 }
 
-const _: () = assert!(std::mem::size_of::<TurboStrElemIc>() == 64);
+const _: () = assert!(std::mem::size_of::<TurboStrElemIc>() == 72);
 
 const STR_ELEM_IC_GC_RUNS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, gc_runs) as i32;
+const STR_ELEM_IC_EPOCH_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, ic_epoch) as i32;
 const STR_ELEM_IC_TAGS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, tags) as i32;
 const STR_ELEM_IC_ENCS_OFF: i32 = std::mem::offset_of!(TurboStrElemIc, encs) as i32;
 
@@ -737,6 +743,7 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     let try_proto = a.create_label();
     let try_proto_ov = a.create_label();
     let try_absent = a.create_label();
+    let try_getter = a.create_label();
     let stub_probe = a.create_label();
     let check_plain_kind = a.create_label();
     let kind_ok = a.create_label();
@@ -868,12 +875,116 @@ fn build_get_prop_shared_stub() -> Result<Vec<u8>, String> {
     // kind == 5: Absent -> undefined (epoch-guarded via shared ic.ic_epoch)
     a.bind_label(try_absent);
     a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 5);
-    a.jcc(Cc::Ne, c_slow);
+    a.jcc(Cc::Ne, try_getter);
     a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
     a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, IC_EPOCH_OFF);
     a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
     a.jcc(Cc::Ne, c_slow);
     a.mov_r_imm64(SCRATCH_GPR0, Value::UNDEFINED.bits());
+    a.add_ri(Reg::Rsp, LOCAL_BYTES);
+    a.ret();
+
+    // kind == 6: ProtoGetter -> direct JIT->JIT invocation of compiled getter closure!
+    // Eliminates VM `get_prop_ic` + `invoke_jit` reentry (`entries`) on hot class/prototype getters!
+    a.bind_label(try_getter);
+    a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 6);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_mr64(Reg::Rsp, 24, SCRATCH_GPR0); // save slot_ptr
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, IC_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+    a.jcc(Cc::Ne, c_slow);
+    // Verify `objects[getter_oid]` is live `ObjKind::Closure` matching `slot.offset_or_idx` chunk!
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_PROTO_OID_OFF); // getter_oid
+    a.mov_mr32(Reg::Rsp, 16, SCRATCH_GPR1); // save getter_oid
+    a.cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_OBJECTS_LEN_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.shl_ri(SCRATCH_GPR1, 6);
+    a.add_rr(SCRATCH_GPR1, Reg::R12); // &objects[getter_oid]
+    a.test_m8_i(SCRATCH_GPR1, OBJ_FLAGS_OFF, FLAG_GC_FREE);
+    a.jcc(Cc::Ne, c_slow);
+    a.cmp_m8_i(SCRATCH_GPR1, OBJ_KIND_OFF, ObjKind::Closure as u8);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_EXTRA_OFF); // closure_id
+    a.shl_ri(SCRATCH_GPR1, 4);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_CLOSURE_HEADERS_PTR_OFF);
+    a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0); // &closure_headers[cid]
+    a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, CHDR_CHUNK_IDX_OFF); // actual chunk_idx
+    a.mov_mr64(Reg::Rsp, 32, SCRATCH_GPR1); // save &closure_headers[cid]
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 24); // slot_ptr
+    a.cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, IC_SLOT_OFF_IDX_OFF);
+    a.jcc(Cc::Ne, c_slow);
+    a.cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+    a.mov_rm64_sib(SCRATCH_GPR1, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0); // jit_fn
+    a.test_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+    a.jcc(Cc::E, c_slow);
+    a.mov_mr64(Reg::Rsp, 24, SCRATCH_GPR1); // save jit_fn at [rsp + 24]
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+    a.cmp_m32_i(SCRATCH_GPR0, 0, 0);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_JIT_DEPTH_OFF);
+    a.cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
+    a.jcc(Cc::Ae, c_slow);
+    a.cmp_ri(SCRATCH_GPR0, 64);
+    a.jcc(Cc::Ae, c_slow);
+    // Save caller-saved GPRs + XMMs + VM closure/depth frame (`GETTER_SAVE_BYTES = 208`, 16B aligned).
+    const GETTER_SAVE_BYTES: i32 = 208;
+    a.sub_ri(Reg::Rsp, GETTER_SAVE_BYTES);
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_mr64(Reg::Rsp, (i as i32) * 8, reg);
+    }
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_m64_xmm(Reg::Rsp, 56 + (i as i32) * 8, xr);
+    }
+    a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_JIT_DEPTH_OFF);
+    a.mov_mr64(Reg::Rsp, 168, Reg::Rcx);
+    a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF);
+    a.mov_mr64(Reg::Rsp, 176, Reg::Rdx);
+    a.mov_rm32(Reg::Rdx, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+    a.mov_mr32(Reg::Rsp, 184, Reg::Rdx);
+    // Load live `uv_ptr` from `&closure_headers[cid]` (0 if `uv_len == 0`).
+    a.mov_rm64(Reg::R8, Reg::Rsp, GETTER_SAVE_BYTES + 32); // &closure_headers[cid]
+    a.mov_rm64(Reg::R9, Reg::R8, CHDR_UV_PTR_OFF);
+    let g_has_uv = a.create_label();
+    a.cmp_m32_i(Reg::R8, CHDR_UV_LEN_OFF, 0);
+    a.jcc(Cc::Ne, g_has_uv);
+    a.xor32_rr(Reg::R9, Reg::R9);
+    a.bind_label(g_has_uv);
+    a.mov_rm32(Reg::R8, Reg::Rsp, GETTER_SAVE_BYTES + 16); // getter_oid
+    a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::R8);
+    a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::R9);
+    a.add_ri(Reg::Rcx, 1);
+    a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+    // Direct JitFn(vm, this = obj_bits, args_ptr = &dummy, argc = 0)!
+    a.mov_rr(Reg::Rdi, Reg::Rbx);
+    a.mov_rm64(Reg::Rsi, Reg::Rsp, GETTER_SAVE_BYTES + OBJ_BITS_OFF);
+    a.lea(Reg::Rdx, Reg::Rsp, 192);
+    a.xor32_rr(Reg::Rcx, Reg::Rcx);
+    a.mov_rm64(Reg::R10, Reg::Rsp, GETTER_SAVE_BYTES + 24); // jit_fn
+    a.call_r(Reg::R10);
+    // Restore VM frame + R12 + caller-saved GPRs/XMMs!
+    a.mov_rm64(Reg::Rcx, Reg::Rsp, 168);
+    a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, Reg::Rcx);
+    a.mov_rm64(Reg::Rdx, Reg::Rsp, 176);
+    a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rdx);
+    a.mov_rm32(Reg::Rdx, Reg::Rsp, 184);
+    a.mov_mr32(Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF, Reg::Rdx);
+    a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+    a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+    for i in 0..14u8 {
+        let xr: Xmm = unsafe { std::mem::transmute(i) };
+        a.movsd_xmm_m64(xr, Reg::Rsp, 56 + (i as i32) * 8);
+    }
+    for (i, &reg) in CALLER_SAVE_GPRS.iter().enumerate() {
+        a.mov_rm64(reg, Reg::Rsp, (i as i32) * 8);
+    }
+    a.add_ri(Reg::Rsp, GETTER_SAVE_BYTES);
+    a.mov_r_imm64(SCRATCH_GPR1, JIT_BAILOUT_BITS);
+    a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.jcc(Cc::E, c_slow);
     a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
@@ -1197,24 +1308,27 @@ fn build_set_prop_shared_stub() -> Result<Vec<u8>, String> {
 /// - Output: `R10 = result_bits` (or `JIT_EXCEPTION_BITS` on throw), `R12` updated.
 /// - Preserves ALL 12 other GPRs and ALL 14 allocatable XMMs!
 fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
-    let mut a = Assembler::with_capacity(640);
+    let mut a = Assembler::with_capacity(768);
     let try_int_arr = a.create_label();
+    let is_sym_key = a.create_label();
+    let probe_str_sym = a.create_label();
     let hit0 = a.create_label();
     let hit1 = a.create_label();
     let hit2 = a.create_label();
     let hit3 = a.create_label();
     let dispatch_enc = a.create_label();
+    let do_absent = a.create_label();
     let do_ov = a.create_label();
     let c_slow = a.create_label();
 
     const OBJ_BITS_OFF: i32 = 32 + OFF_TMP0;
     const KEY_BITS_OFF: i32 = 32 + OFF_TMP1;
     // Entry: Rsp = F - 8 -> `sub rsp, 24` keeps 16B alignment.
-    // [rsp + 0] = ic_ptr, [rsp + 8] = obj_ptr, [rsp + 16] = tmp_ov_idx
+    // [rsp + 0] = ic_ptr, [rsp + 8] = obj_ptr, [rsp + 16] = tmp_ov_idx / sym_flag
     a.sub_ri(Reg::Rsp, 24);
     a.mov_mr64(Reg::Rsp, 0, SCRATCH_GPR0); // save ic_ptr
 
-    // Check `obj` is `TAG_OBJ` and dispatch `TAG_INT` (dense array) vs `TAG_STR` (4-way str IC).
+    // Check `obj` is `TAG_OBJ` and dispatch `TAG_INT` (dense array) vs `TAG_STR`/`TAG_SYM` (4-way IC).
     a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OBJ_BITS_OFF);
     a.mov_rr(SCRATCH_GPR0, SCRATCH_GPR1);
     a.shr_ri(SCRATCH_GPR0, 48);
@@ -1224,9 +1338,17 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.shr_ri(SCRATCH_GPR0, 48);
     a.cmp32_ri(SCRATCH_GPR0, TAG_INT_HI);
     a.jcc(Cc::E, try_int_arr);
+    a.cmp32_ri(SCRATCH_GPR0, TAG_SYM_HI);
+    a.jcc(Cc::E, is_sym_key);
     a.cmp32_ri(SCRATCH_GPR0, TAG_STR_HI);
     a.jcc(Cc::Ne, c_slow);
+    a.mov_mi32(Reg::Rsp, 16, 0); // is_sym = 0
+    a.jmp(probe_str_sym);
 
+    a.bind_label(is_sym_key);
+    a.mov_mi32(Reg::Rsp, 16, 1); // is_sym = 1
+
+    a.bind_label(probe_str_sym);
     // Validate `ic.gc_runs == vm.heap.total_gc_runs` (Minor & Major GC safe!).
     a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 0); // ic_ptr
     a.mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
@@ -1243,11 +1365,19 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.jcc(Cc::Ae, c_slow);
     a.mov_mr64(Reg::Rsp, 8, SCRATCH_GPR1); // save obj_ptr
 
-    // Pack `tag = (shape_id as u64) | ((str_id as u64) << 32)` into R10, `ic_ptr` into R11.
+    // Pack `tag = (shape_id as u64) | ((str_or_sym_id as u64) << 32) | (is_sym << 63)` into R10.
     a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, OBJ_SHAPE_OFF);
-    a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, KEY_BITS_OFF); // zero-extended str_id
+    a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, KEY_BITS_OFF); // zero-extended str_id / sym_id
+    a.cmp32_ri(SCRATCH_GPR1, 0);
+    a.jcc(Cc::S, c_slow); // reject >= 0x8000_0000 so bit 63 stays cleanly reserved for is_sym
     a.shl_ri(SCRATCH_GPR1, 32);
     a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.cmp_m32_i(Reg::Rsp, 16, 0);
+    let no_sym_bit = a.create_label();
+    a.jcc(Cc::E, no_sym_bit);
+    a.mov_r_imm64(SCRATCH_GPR1, 1u64 << 63);
+    a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+    a.bind_label(no_sym_bit);
     a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, 0); // R11 = ic_ptr
 
     // 4-way unrolled probe!
@@ -1273,12 +1403,27 @@ fn build_get_elem_shared_stub() -> Result<Vec<u8>, String> {
     a.bind_label(hit3);
     a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, STR_ELEM_IC_ENCS_OFF + 12);
 
-    // R11 = enc (`< 64` => inline byte_off, `>= 64` => `64 + ov_idx`).
+    // R11 = enc (`< 64` => inline byte_off, `u32::MAX` => Absent, else `64 + ov_idx`).
     a.bind_label(dispatch_enc);
+    a.cmp32_ri(SCRATCH_GPR1, -1);
+    a.jcc(Cc::E, do_absent);
     a.cmp32_ri(SCRATCH_GPR1, 64);
     a.jcc(Cc::Ae, do_ov);
     a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8); // obj_ptr
     a.mov_rm64_sib(SCRATCH_GPR0, SCRATCH_GPR0, SCRATCH_GPR1, 1, 0);
+    a.add_ri(Reg::Rsp, 24);
+    a.ret();
+
+    // Cached Absent (`enc == u32::MAX`, validated against `ObjKind::Plain` & `vm.ic_valid_epoch`) -> `undefined`!
+    a.bind_label(do_absent);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 8); // obj_ptr
+    a.cmp_m8_i(SCRATCH_GPR0, OBJ_KIND_OFF, ObjKind::Plain as u8);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, 0); // ic_ptr
+    a.mov_rm64(SCRATCH_GPR0, SCRATCH_GPR0, STR_ELEM_IC_EPOCH_OFF);
+    a.cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+    a.jcc(Cc::Ne, c_slow);
+    a.mov_r_imm64(SCRATCH_GPR0, Value::UNDEFINED.bits());
     a.add_ri(Reg::Rsp, 24);
     a.ret();
 
@@ -3278,52 +3423,109 @@ impl<'a> Emitter<'a> {
             }
             Op::ModI32Checked { a, b, deopt } => {
                 let dlbl = self.deopt_label(deopt);
-                let mask = self
-                    .ra
-                    .live_across_inst
-                    .get(&iid)
-                    .copied()
-                    .unwrap_or_default();
-                let save_rax = (mask.gpr_mask & (1 << (Reg::Rax as u8))) != 0;
-                let save_rdx = (mask.gpr_mask & (1 << (Reg::Rdx as u8))) != 0;
+                let const_d = if b.is_valid() {
+                    let di = self.func.values[b.idx()].def_inst;
+                    if di != InstId::INVALID {
+                        match self.func.insts[di.idx()].op {
+                            Op::ConstI32(d) if d >= 2 => Some(d),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
-                // Load operands into SCRATCH_GPR0 (a) and SCRATCH_GPR1 (b) BEFORE saving Rax/Rdx!
-                self.load_gpr(SCRATCH_GPR0, a);
-                self.load_gpr(SCRATCH_GPR1, b);
-                // Guard b != 0 and !(a == i32::MIN && b == -1)
-                self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
-                self.a.jcc(Cc::E, dlbl);
-                let div_ok = self.a.create_label();
-                self.a.cmp32_ri(SCRATCH_GPR1, -1);
-                self.a.jcc(Cc::Ne, div_ok);
-                self.a.cmp32_ri(SCRATCH_GPR0, i32::MIN);
-                self.a.jcc(Cc::E, dlbl);
-                self.a.bind_label(div_ok);
+                if let Some(d) = const_d {
+                    if (d & (d - 1)) == 0 {
+                        // Power-of-2 constant divisor: 3 insns on non-negative fast path,
+                        // exact `-0` & `i32::MIN` deopt on negative path, ZERO `idiv` / `Rax`/`Rdx`!
+                        let mask_imm = d - 1;
+                        let is_neg = self.a.create_label();
+                        let done = self.a.create_label();
+                        self.load_gpr(SCRATCH_GPR0, a);
+                        self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                        self.a.jcc(Cc::S, is_neg);
+                        self.a.and32_ri(SCRATCH_GPR0, mask_imm);
+                        self.a.jmp(done);
+                        self.a.bind_label(is_neg);
+                        self.a.neg32(SCRATCH_GPR0);
+                        self.a.and32_ri(SCRATCH_GPR0, mask_imm);
+                        self.a.jcc(Cc::E, dlbl); // rem == 0 && a < 0 -> -0 deopt!
+                        self.a.neg32(SCRATCH_GPR0);
+                        self.a.bind_label(done);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    } else {
+                        // Exact `+2 ULP` IEEE-754 double reciprocal multiply (`d >= 3`):
+                        // `1/d + 1.5 ULP <= r_up <= 1/d + 2.5 ULP` guarantees `trunc(a * r_up) == a / d`
+                        // for ALL `a in [i32::MIN, i32::MAX]` and ALL `d in [3, i32::MAX]`, with
+                        // ZERO `idiv` and ZERO `Rax`/`Rdx` fixed-register clobbers!
+                        let recip_bits = (1.0_f64 / (d as f64)).to_bits() + 2;
+                        let ok_rem = self.a.create_label();
+                        self.load_gpr(SCRATCH_GPR0, a);
+                        self.a.cvtsi2sd_xmm_r32(SCRATCH_XMM0, SCRATCH_GPR0);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, recip_bits);
+                        self.a.movq_xmm_r64(SCRATCH_XMM1, SCRATCH_GPR1);
+                        self.a.mulsd(SCRATCH_XMM0, SCRATCH_XMM1);
+                        self.a.cvttsd2si_r32_xmm(SCRATCH_GPR1, SCRATCH_XMM0); // q = trunc(a / d)
+                        self.a.imul32_rri(SCRATCH_GPR1, SCRATCH_GPR1, d as u32); // q * d
+                        self.a.sub32_rr(SCRATCH_GPR0, SCRATCH_GPR1); // rem = a - q * d
+                        self.a.jcc(Cc::Ne, ok_rem);
+                        // When `rem == 0`, `q * d == a`, so `SCRATCH_GPR1 < 0` iff `a < 0` (`-0` deopt!).
+                        self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+                        self.a.jcc(Cc::S, dlbl);
+                        self.a.bind_label(ok_rem);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    }
+                } else {
+                    let mask = self
+                        .ra
+                        .live_across_inst
+                        .get(&iid)
+                        .copied()
+                        .unwrap_or_default();
+                    let save_rax = (mask.gpr_mask & (1 << (Reg::Rax as u8))) != 0;
+                    let save_rdx = (mask.gpr_mask & (1 << (Reg::Rdx as u8))) != 0;
 
-                if save_rax {
-                    self.a.mov_mr64(Reg::Rsp, OFF_TMP0, Reg::Rax);
+                    // Load operands into SCRATCH_GPR0 (a) and SCRATCH_GPR1 (b) BEFORE saving Rax/Rdx!
+                    self.load_gpr(SCRATCH_GPR0, a);
+                    self.load_gpr(SCRATCH_GPR1, b);
+                    // Guard b != 0 and !(a == i32::MIN && b == -1)
+                    self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+                    self.a.jcc(Cc::E, dlbl);
+                    let div_ok = self.a.create_label();
+                    self.a.cmp32_ri(SCRATCH_GPR1, -1);
+                    self.a.jcc(Cc::Ne, div_ok);
+                    self.a.cmp32_ri(SCRATCH_GPR0, i32::MIN);
+                    self.a.jcc(Cc::E, dlbl);
+                    self.a.bind_label(div_ok);
+
+                    if save_rax {
+                        self.a.mov_mr64(Reg::Rsp, OFF_TMP0, Reg::Rax);
+                    }
+                    if save_rdx {
+                        self.a.mov_mr64(Reg::Rsp, OFF_TMP1, Reg::Rdx);
+                    }
+                    self.a.mov32_rr(Reg::Rax, SCRATCH_GPR0);
+                    self.a.cdq();
+                    self.a.idiv32(SCRATCH_GPR1);
+                    // Check `-0`: if rem == 0 && a < 0 -> restore & deopt!
+                    self.a.mov32_rr(SCRATCH_GPR1, Reg::Rdx); // rem in SCRATCH_GPR1
+                    if save_rax {
+                        self.a.mov_rm64(Reg::Rax, Reg::Rsp, OFF_TMP0);
+                    }
+                    if save_rdx {
+                        self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_TMP1);
+                    }
+                    let ok_rem = self.a.create_label();
+                    self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+                    self.a.jcc(Cc::Ne, ok_rem);
+                    self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                    self.a.jcc(Cc::S, dlbl);
+                    self.a.bind_label(ok_rem);
+                    self.store_gpr32(res, SCRATCH_GPR1);
                 }
-                if save_rdx {
-                    self.a.mov_mr64(Reg::Rsp, OFF_TMP1, Reg::Rdx);
-                }
-                self.a.mov32_rr(Reg::Rax, SCRATCH_GPR0);
-                self.a.cdq();
-                self.a.idiv32(SCRATCH_GPR1);
-                // Check `-0`: if rem == 0 && a < 0 -> restore & deopt!
-                self.a.mov32_rr(SCRATCH_GPR1, Reg::Rdx); // rem in SCRATCH_GPR1
-                if save_rax {
-                    self.a.mov_rm64(Reg::Rax, Reg::Rsp, OFF_TMP0);
-                }
-                if save_rdx {
-                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, OFF_TMP1);
-                }
-                let ok_rem = self.a.create_label();
-                self.a.test32_rr(SCRATCH_GPR1, SCRATCH_GPR1);
-                self.a.jcc(Cc::Ne, ok_rem);
-                self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
-                self.a.jcc(Cc::S, dlbl);
-                self.a.bind_label(ok_rem);
-                self.store_gpr32(res, SCRATCH_GPR1);
             }
             Op::NegI32Checked { val, deopt } => {
                 let dlbl = self.deopt_label(deopt);
@@ -3973,6 +4175,93 @@ impl<'a> Emitter<'a> {
                 self.restore_caller_saved(mask);
                 self.a.jmp(done);
                 self.a.leave_cold();
+            }
+            Op::IsNumberPred { val, pred } => {
+                // Pure inline `Number.isInteger`/`isSafeInteger`/`isNaN`/`isFinite` -> `Repr::Bool` (0 or 1)!
+                // 5-8 insns, ZERO C-ABI calls, ZERO caller-save register clobbers!
+                let ret_false = self.a.create_label();
+                let ret_true = self.a.create_label();
+                let done = self.a.create_label();
+                self.load_gpr(SCRATCH_GPR0, val);
+                self.a.mov_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.shr_ri(SCRATCH_GPR1, 48);
+                match pred {
+                    crate::ir::NumPred::IsNaN => {
+                        self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                        self.a.jcc(Cc::Ae, ret_false);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x7FFF_FFFF_FFFF_FFFF);
+                        self.a.and_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x7FF0_0000_0000_0000);
+                        self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.setcc_zext(Cc::A, SCRATCH_GPR0);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_false);
+                        self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                        self.a.bind_label(done);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    }
+                    crate::ir::NumPred::IsFinite => {
+                        self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                        self.a.jcc(Cc::E, ret_true);
+                        self.a.jcc(Cc::A, ret_false);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x7FF0_0000_0000_0000);
+                        self.a.and_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.setcc_zext(Cc::Ne, SCRATCH_GPR0);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_true);
+                        self.a.mov_r_imm32(SCRATCH_GPR0, 1);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_false);
+                        self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                        self.a.bind_label(done);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    }
+                    crate::ir::NumPred::IsInteger => {
+                        self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                        self.a.jcc(Cc::E, ret_true);
+                        self.a.jcc(Cc::A, ret_false);
+                        self.a.movq_xmm_r64(SCRATCH_XMM0, SCRATCH_GPR0);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x7FF0_0000_0000_0000);
+                        self.a.and_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.jcc(Cc::E, ret_false); // Inf or NaN
+                        self.a.roundsd(SCRATCH_XMM1, SCRATCH_XMM0, 3); // trunc toward 0
+                        self.a.ucomisd(SCRATCH_XMM0, SCRATCH_XMM1);
+                        self.a.setcc_zext(Cc::E, SCRATCH_GPR0);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_true);
+                        self.a.mov_r_imm32(SCRATCH_GPR0, 1);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_false);
+                        self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                        self.a.bind_label(done);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    }
+                    crate::ir::NumPred::IsSafeInteger => {
+                        self.a.cmp32_ri(SCRATCH_GPR1, TAG_INT_HI);
+                        self.a.jcc(Cc::E, ret_true);
+                        self.a.jcc(Cc::A, ret_false);
+                        self.a.movq_xmm_r64(SCRATCH_XMM0, SCRATCH_GPR0);
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x7FFF_FFFF_FFFF_FFFF);
+                        self.a.and_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        // 9007199254740991.0_f64.to_bits() == 0x433F_FFFF_FFFF_FFFF (rejects >2^53-1, Inf, NaN!)
+                        self.a.mov_r_imm64(SCRATCH_GPR1, 0x433F_FFFF_FFFF_FFFF);
+                        self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                        self.a.jcc(Cc::A, ret_false);
+                        self.a.roundsd(SCRATCH_XMM1, SCRATCH_XMM0, 3);
+                        self.a.ucomisd(SCRATCH_XMM0, SCRATCH_XMM1);
+                        self.a.setcc_zext(Cc::E, SCRATCH_GPR0);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_true);
+                        self.a.mov_r_imm32(SCRATCH_GPR0, 1);
+                        self.a.jmp(done);
+                        self.a.bind_label(ret_false);
+                        self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                        self.a.bind_label(done);
+                        self.store_gpr32(res, SCRATCH_GPR0);
+                    }
+                }
             }
             Op::IsTypeof { val, tag, negate } => {
                 // Fused `typeof val === "<tag>"` / `!== "<tag>"` -> raw `Repr::Bool` (0 or 1)!
@@ -4895,9 +5184,12 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
             Op::SetPropGeneric { obj, val, .. } => {
-                // Compact 2-way Self-Warming Inline PIC (`TurboPropIc`) for writable `OwnInline`
-                // inline + `s1`/`OwnOverflow`/miss in engine-wide `set_prop_stub` (~45 B cold thunk!).
+                // Compact 2-way Self-Warming Inline PIC (`TurboPropIc`) handling BOTH `kind == 1`
+                // (`OwnInline` overwrite) AND `kind == 3` (`InlineTransition` on fresh `{}`) directly
+                // inline, with `s1`/`OwnOverflow`/`OverflowTransition`/miss in `set_prop_stub`!
                 let ic_addr = self.next_prop_ic_addr();
+                let try_trans = self.a.create_label();
+                let wb = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
@@ -4924,7 +5216,7 @@ impl<'a> Emitter<'a> {
                     .cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_SHAPE_KIND_OFF);
                 self.a.jcc(Cc::Ne, slow);
                 self.a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 1); // OwnInline
-                self.a.jcc(Cc::Ne, slow);
+                self.a.jcc(Cc::Ne, try_trans);
                 self.a
                     .mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_OFF_IDX_OFF);
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_TMP0);
@@ -4932,6 +5224,49 @@ impl<'a> Emitter<'a> {
                 let vr = self.ensure_gpr(val, SCRATCH_GPR1);
                 self.a.mov_mr64(SCRATCH_GPR0, 0, vr);
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_TMP0);
+                self.a.jmp(wb);
+
+                // Inline `kind == 3`: `InlineTransition` (`pre_sh -> post_sh`, slot `0..6`)!
+                self.a.bind_label(try_trans);
+                self.a.cmp_m8_i(SCRATCH_GPR0, IC_SLOT_KIND_OFF, 3);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_EPOCH_OFF);
+                self.a
+                    .cmp_rm64(SCRATCH_GPR1, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OFF_TMP0); // obj_ptr
+                self.a.test_m8_i(
+                    SCRATCH_GPR1,
+                    OBJ_FLAGS_OFF,
+                    FLAG_NON_EXTENSIBLE | FLAG_SEALED,
+                );
+                self.a.jcc(Cc::Ne, slow);
+                self.a
+                    .mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, IC_SLOT_OFF_IDX_OFF); // byte_off
+                self.a.sub32_ri(SCRATCH_GPR0, 16);
+                self.a.shr_ri(SCRATCH_GPR0, 3); // old_idx
+                self.a
+                    .movzx_rm16(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_SLOT_LEN_OFF);
+                self.a.cmp32_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.add32_ri(SCRATCH_GPR1, 1);
+                self.a.mov_mr32(Reg::Rsp, OFF_TMP1, SCRATCH_GPR1); // new_slot_len
+                self.a.shl_ri(SCRATCH_GPR0, 3);
+                self.a.add32_ri(SCRATCH_GPR0, 16); // byte_off
+                self.a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OFF_TMP0); // obj_ptr
+                self.a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1); // obj_ptr + byte_off
+                let vr2 = self.ensure_gpr(val, SCRATCH_GPR1);
+                self.a.mov_mr64(SCRATCH_GPR0, 0, vr2);
+                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.a
+                    .mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_PROTO_OID_OFF); // post_sh
+                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_TMP0); // obj_ptr
+                self.a.mov_mr32(SCRATCH_GPR0, OBJ_SHAPE_OFF, SCRATCH_GPR1);
+                self.a.mov_rm32(SCRATCH_GPR1, Reg::Rsp, OFF_TMP1); // new_slot_len
+                self.a
+                    .mov_mr16(SCRATCH_GPR0, OBJ_SLOT_LEN_OFF, SCRATCH_GPR1);
+
+                self.a.bind_label(wb);
                 self.emit_write_barrier_for_ptr(SCRATCH_GPR0);
                 self.a.bind_label(done);
 
@@ -5732,6 +6067,114 @@ impl<'a> Emitter<'a> {
                 if res.is_valid() {
                     self.store_gpr(res, SCRATCH_GPR1);
                 }
+            }
+            Op::CallSelf {
+                callee,
+                this_val,
+                args,
+            } => {
+                // Direct self-recursion fast path: verifies `callee == TAG_OBJ | vm.jit_closure_obj`
+                // (exact same closure -> zero `jit_closure_*` save/restore, zero `TurboCallIc`, zero
+                // `call_js_stub` frame!) and invokes `vm.jit_entries_ptr[self.func.chunk_idx]` directly!
+                let avals = self.func.value_list(args).to_vec();
+                if avals.len() > MAX_STAGED_ARGS {
+                    return Err("CallSelf exceeds MAX_STAGED_ARGS".to_string());
+                }
+                let argc = avals.len() as u32;
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                let slow = self.a.create_label();
+                let check_sentinel = self.a.create_label();
+                let done = self.a.create_label();
+
+                self.save_caller_saved(mask);
+                for (i, &av) in avals.iter().enumerate() {
+                    self.load_arg_from_saved(SCRATCH_GPR0, av, mask);
+                    self.a
+                        .mov_mr64(Reg::Rsp, OFF_CALL_ARGS + (i as i32) * 8, SCRATCH_GPR0);
+                }
+                self.load_arg_from_saved(Reg::Rax, callee, mask);
+                // Verify `callee == TAG_OBJ | vm.jit_closure_obj` (3 insns, zero embedded OIDs!).
+                self.a.mov_rm32(SCRATCH_GPR1, Reg::Rbx, VM_JIT_CLOSURE_OBJ_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR0, TAG_OBJ);
+                self.a.or_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::Ne, slow);
+                // Interrupt + stack-depth check (`exact max_call_depth` & timeout semantics!).
+                self.a
+                    .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_INTERRUPT_WORD_PTR_OFF);
+                self.a.cmp_m32_i(SCRATCH_GPR0, 0, 0);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_JIT_DEPTH_OFF);
+                self.a
+                    .cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_EFFECTIVE_MAX_CALL_DEPTH_OFF);
+                let stack_overflow = self.a.create_label();
+                self.a.jcc(Cc::Ae, stack_overflow);
+                self.a.cmp_ri(SCRATCH_GPR0, 64);
+                self.a.jcc(Cc::Ae, slow);
+                // Load live `vm.jit_entries_ptr[self.func.chunk_idx]`.
+                self.a.mov_r_imm32(Reg::R9, self.func.chunk_idx as u32);
+                self.a.cmp_rm64(Reg::R9, Reg::Rbx, VM_JIT_ENTRIES_LEN_OFF);
+                self.a.jcc(Cc::Ae, slow);
+                self.a
+                    .mov_rm64(SCRATCH_GPR1, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
+                self.a
+                    .mov_rm64_sib(SCRATCH_GPR1, SCRATCH_GPR1, Reg::R9, 8, 0);
+                self.a.test_rr(SCRATCH_GPR1, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, slow);
+                // Increment `jit_depth` and invoke self directly!
+                self.a.add_ri(SCRATCH_GPR0, 1);
+                self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, SCRATCH_GPR0);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.load_arg_from_saved(Reg::Rsi, this_val, mask);
+                self.a.lea(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
+                self.a.mov_r_imm32(Reg::Rcx, argc);
+                self.a.call_r(SCRATCH_GPR1);
+                self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_JIT_DEPTH_OFF);
+                self.a.sub_ri(SCRATCH_GPR0, 1);
+                self.a.mov_mr64(Reg::Rbx, VM_JIT_DEPTH_OFF, SCRATCH_GPR0);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, 0xFFFF_0000_0000_0000);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::Ae, check_sentinel);
+
+                self.a.bind_label(done);
+                if res.is_valid() {
+                    self.a.mov_rr(SCRATCH_GPR1, Reg::Rax);
+                }
+                self.restore_caller_saved(mask);
+                if res.is_valid() {
+                    self.store_gpr(res, SCRATCH_GPR1);
+                }
+
+                self.a.enter_cold();
+                self.a.bind_label(stack_overflow);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(turbo_throw_stack_overflow as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.jmp(self.epilogue_lbl);
+                self.a.bind_label(check_sentinel);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_BAILOUT_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::Ne, self.epilogue_lbl);
+                self.a.bind_label(slow);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.load_arg_from_saved(Reg::Rsi, callee, mask);
+                self.load_arg_from_saved(Reg::Rdx, this_val, mask);
+                self.a.lea(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS);
+                self.a.mov_r_imm32(Reg::R8, argc);
+                self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_lbl);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::CallDirectChunk {
                 chunk_idx,
@@ -6842,10 +7285,58 @@ extern "C" fn turbo_get_prop_ic_fill(
                                     break;
                                 }
                                 let psh = vm.heap.shapes.get(pobj.shape);
-                                if psh.may_have_own_accessor(atom)
-                                    || (!vm.heap.accessors.is_empty()
-                                        && vm.heap.accessors.contains_key(&(cur_proto, atom)))
+                                if !vm.heap.accessors.is_empty()
+                                    && vm.heap.accessors.contains_key(&(cur_proto, atom))
                                 {
+                                    // Cache clean compiled prototype getters (`kind == 6`) for
+                                    // zero-reentry direct JIT->JIT dispatch!
+                                    if let Some(acc) = vm.heap.accessors.get(&(cur_proto, atom)) {
+                                        if let Some(getter_val) = acc.getter {
+                                            if let Some(g_oid) = getter_val.as_obj_id() {
+                                                if let Some(gobj) =
+                                                    vm.heap.objects.get(g_oid as usize)
+                                                {
+                                                    if (gobj.flags & FLAG_GC_FREE) == 0
+                                                        && gobj.kind == ObjKind::Closure
+                                                    {
+                                                        if let Some(cl) = vm
+                                                            .heap
+                                                            .closures
+                                                            .get(gobj.extra as usize)
+                                                        {
+                                                            let gchunk = cl.chunk_idx as usize;
+                                                            if vm
+                                                                .jit_entries
+                                                                .get(gchunk)
+                                                                .copied()
+                                                                .flatten()
+                                                                .is_some()
+                                                                && vm
+                                                                    .jit_entry_flags
+                                                                    .get(gchunk)
+                                                                    .copied()
+                                                                    .is_some_and(|ef| {
+                                                                        (ef & (JIT_ENTRY_FLAG_CLASS_CTOR
+                                                                            | JIT_ENTRY_FLAG_ASYNC_OR_GEN))
+                                                                            == 0
+                                                                    })
+                                                            {
+                                                                found = Some(TurboPropIcSlot {
+                                                                    shape_and_kind: key,
+                                                                    offset_or_idx: cl.chunk_idx,
+                                                                    proto_oid: g_oid,
+                                                                    kind: 6,
+                                                                    flags: 0,
+                                                                    ic_idx: 0,
+                                                                    chunk_idx: 0,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     clean_end = false;
                                     break;
                                 }
@@ -6930,9 +7421,8 @@ extern "C" fn turbo_get_prop_ic_fill(
                     break;
                 }
                 let psh = vm.heap.shapes.get(pobj.shape);
-                if psh.may_have_own_accessor(atom)
-                    || (!vm.heap.accessors.is_empty()
-                        && vm.heap.accessors.contains_key(&(cur_proto, atom)))
+                if !vm.heap.accessors.is_empty()
+                    && vm.heap.accessors.contains_key(&(cur_proto, atom))
                 {
                     clean_end = false;
                     break;
@@ -7166,7 +7656,6 @@ extern "C" fn turbo_set_prop_ic_fill(
                                 }
                                 let psh = vm.heap.shapes.get(pobj.shape);
                                 if psh.lookup(atom).is_some()
-                                    || psh.may_have_own_accessor(atom)
                                     || (!vm.heap.accessors.is_empty()
                                         && vm.heap.accessors.contains_key(&(cur_proto, atom)))
                                 {
@@ -7225,6 +7714,7 @@ extern "C" fn turbo_set_prop_ov_trans_fast(
 ) -> u64 {
     let vm = unsafe { &mut *vm };
     let val = Value::from_bits(val_bits);
+    let prev_ov = vm.heap.objects[oid as usize].overflow;
     vm.heap.set_slot(oid, old_len as u16, val);
     if vm.heap.oom_triggered {
         let exc = vm.trigger_termination(TerminationReason::OutOfMemory {
@@ -7243,7 +7733,12 @@ extern "C" fn turbo_set_prop_ov_trans_fast(
         return JIT_EXCEPTION_BITS;
     }
     vm.heap.objects[oid as usize].shape = post_sh;
-    vm.sync_jit_ptrs();
+    if prev_ov == NO_OVERFLOW
+        || vm.overflow_headers_ptr != vm.heap.overflow_headers.as_ptr()
+        || vm.objects_ptr != vm.heap.objects.as_ptr()
+    {
+        vm.sync_jit_ptrs();
+    }
     0
 }
 
@@ -7462,13 +7957,17 @@ pub extern "C" fn turbo_define_prop(
     let val = Value::from_bits(val_bits);
     let atom = kodra_ast::Atom(atom_u32);
     if let Some(oid) = obj.as_obj_id() {
-        let o_flags = vm.heap.objects[oid as usize].flags;
-        let o_shape = vm.heap.objects[oid as usize].shape;
+        let o_obj = vm.heap.objects[oid as usize];
+        let o_flags = o_obj.flags;
+        let o_shape = o_obj.shape;
+        let sh = vm.heap.shapes.get(o_shape);
         // Fast path: plain object with no custom property metadata (`FLAG_HAS_OWN_META == 1 << 7`),
-        // no shape-embedded non-default attrs, and no accessors/OOM pending -> zero string allocation!
+        // no shape-embedded non-default attrs, and no own accessors on THIS shape -> zero string
+        // allocation even when unrelated prototypes/objects elsewhere in the VM have getters!
         if (o_flags & FLAG_HAS_OWN_META) == 0
-            && !vm.heap.shapes.get(o_shape).has_non_default_attrs()
-            && vm.heap.accessors.is_empty()
+            && o_obj.kind == ObjKind::Plain
+            && !sh.has_non_default_attrs()
+            && !sh.has_own_accessor
             && !vm.heap.oom_triggered
             && vm.heap.try_set_own_prop(oid, atom, val).is_ok()
         {
@@ -7530,6 +8029,44 @@ pub(crate) extern "C" fn turbo_math_sqrt_fast(_vm: *mut Vm, a: u64) -> u64 {
 
 pub(crate) extern "C" fn turbo_math_imul_fast(_vm: *mut Vm, _this: u64, a: u64, b: u64) -> u64 {
     jit_fastpaths::jit_math_imul_fast(a, b)
+}
+
+extern "C" fn turbo_throw_stack_overflow(vm: *mut Vm) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let exc = vm.throw_range_error("Maximum call stack size exceeded");
+    vm.sync_jit_ptrs();
+    vm.pending_exception_bits = exc.bits();
+    JIT_EXCEPTION_BITS
+}
+
+/// Fast native `Array(arg0)` constructor (argc == 1): allocates dense hole-filled array for
+/// `0 <= len <= 65_536` or 1-element array for non-number args; returns `EMPTY` on negative /
+/// NaN / non-integer / huge lengths so `call_js_stub` falls back to `jit_call` (`RangeError` / sparse).
+pub(crate) extern "C" fn turbo_array_ctor1_fast(vm: *mut Vm, arg0: u64) -> u64 {
+    let vm = unsafe { &mut *vm };
+    if vm.heap.oom_triggered {
+        return Value::EMPTY.bits();
+    }
+    let v = Value::from_bits(arg0);
+    if let Some(i) = v.as_int() {
+        if i < 0 || (i as usize) > 65_536 {
+            return Value::EMPTY.bits();
+        }
+        let oid = vm.heap.alloc_array_with_len(i as usize, Value::EMPTY);
+        vm.sync_jit_ptrs();
+        return Value::from_obj_id(oid).bits();
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() || f < 0.0 || f > 65_536.0 || f.fract() != 0.0 {
+            return Value::EMPTY.bits();
+        }
+        let oid = vm.heap.alloc_array_with_len(f as usize, Value::EMPTY);
+        vm.sync_jit_ptrs();
+        return Value::from_obj_id(oid).bits();
+    }
+    let oid = vm.heap.alloc_array_from_slice(&[v]);
+    vm.sync_jit_ptrs();
+    Value::from_obj_id(oid).bits()
 }
 
 extern "C" fn turbo_create_closure_parent_uvs(vm: *mut Vm, target_chunk: u32) -> u64 {
@@ -7679,6 +8216,23 @@ extern "C" fn turbo_call_js_ic_fill(
                     Some((3, turbo_math_abs_fast as *const () as usize))
                 } else if oid == vm_ref.orig_math_sqrt_oid {
                     Some((3, turbo_math_sqrt_fast as *const () as usize))
+                } else if !is_method
+                    && vm_ref
+                        .heap
+                        .native_fns
+                        .get(hdr.extra as usize)
+                        .is_some_and(|nf| nf.name == kodra_ast::atoms::ARRAY)
+                    && vm_ref
+                        .heap
+                        .get_own_prop(oid, kodra_ast::atoms::PROTOTYPE)
+                        == Some(Value::from_obj_id(vm_ref.heap.array_proto))
+                    && vm_ref
+                        .interner
+                        .lookup("isArray")
+                        .and_then(|a| vm_ref.heap.get_own_prop(oid, a))
+                        == Some(Value::from_obj_id(vm_ref.orig_array_is_array_oid))
+                {
+                    Some((3, turbo_array_ctor1_fast as *const () as usize))
                 } else if is_method {
                     if oid == vm_ref.orig_array_push_oid {
                         Some((1, fp::jit_array_push1_fast as *const () as usize))
@@ -7815,47 +8369,107 @@ extern "C" fn turbo_get_elem_ic_fill(
     if res == JIT_EXCEPTION_BITS || cell_ptr.is_null() {
         return res;
     }
-    let vm_ref = unsafe { &*vm };
+    let vm_mut = unsafe { &mut *vm };
     let Some(oid) = Value::from_bits(obj).as_obj_id() else {
         return res;
     };
-    let Some(sid) = Value::from_bits(key).as_str_id() else {
+    let key_val = Value::from_bits(key);
+    let (key_id, is_sym, atom, is_special, is_index_like) = if let Some(sid) = key_val.as_str_id() {
+        if sid >= 0x8000_0000 {
+            return res;
+        }
+        let key_str = vm_mut.heap.str_ref(sid);
+        let is_special = matches!(key_str, "length" | "name" | "size" | "lastIndex");
+        let is_index_like = key_str
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_digit() || b == b'-');
+        let Some(atom) = vm_mut.interner.lookup(key_str) else {
+            return res;
+        };
+        (sid, false, atom, is_special, is_index_like)
+    } else if let Some(sym_id) = key_val.as_sym_id() {
+        if sym_id >= 0x8000_0000 {
+            return res;
+        }
+        let sym_key = format!("\x01sym:{sym_id}");
+        let Some(atom) = vm_mut.interner.lookup(&sym_key) else {
+            return res;
+        };
+        (sym_id, true, atom, false, false)
+    } else {
         return res;
     };
-    let Some(hdr) = vm_ref.heap.objects.get(oid as usize) else {
+    let Some(&hdr) = vm_mut.heap.objects.get(oid as usize) else {
         return res;
     };
     if (hdr.kind as u8) >= (ObjKind::Proxy as u8) || (hdr.flags & FLAG_GC_FREE) != 0 {
         return res;
     }
-    let sh = vm_ref.heap.shapes.get(hdr.shape);
+    if (is_special || is_index_like) && hdr.kind != ObjKind::Plain {
+        return res;
+    }
+    let sh = vm_mut.heap.shapes.get(hdr.shape);
     if sh.has_own_accessor {
         return res;
     }
-    let key_str = vm_ref.heap.str_ref(sid);
-    let is_special = matches!(key_str, "length" | "name" | "size" | "lastIndex");
-    if is_special && hdr.kind != ObjKind::Plain {
+    if !vm_mut.heap.accessors.is_empty() && vm_mut.heap.accessors.contains_key(&(oid, atom)) {
         return res;
     }
-    let Some(atom) = vm_ref.interner.lookup(key_str) else {
-        return res;
-    };
-    if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
-        return res;
-    }
-    let Some(slot) = sh.lookup(atom) else {
-        return res;
-    };
-    let enc = if (slot as usize) < INLINE_SLOTS {
-        16u32 + (slot as u32) * 8
+    let enc = if let Some(slot) = sh.lookup(atom) {
+        if (slot as usize) < INLINE_SLOTS {
+            16u32 + (slot as u32) * 8
+        } else {
+            64u32 + ((slot as usize) - INLINE_SLOTS) as u32
+        }
     } else {
-        64u32 + ((slot as usize) - INLINE_SLOTS) as u32
+        // Only cache `Absent` (`u32::MAX` -> `undefined`) on `ObjKind::Plain` objects so exotic
+        // indexed/string/arguments objects never falsely hit `undefined` on numeric string keys!
+        if hdr.kind != ObjKind::Plain {
+            return res;
+        }
+        // Walk prototype chain to prove `Absent` (`u32::MAX` -> `undefined`) cleanly!
+        let mut cur_proto = sh.proto;
+        let mut depth = 0usize;
+        let mut clean_absent = true;
+        while cur_proto != kodra_vm::shape::INVALID_OBJ && depth < 16 {
+            depth += 1;
+            let Some(pobj) = vm_mut.heap.objects.get(cur_proto as usize) else {
+                clean_absent = false;
+                break;
+            };
+            if (pobj.flags & FLAG_GC_FREE) != 0
+                || (pobj.flags & FLAG_IS_PROTO) == 0
+                || (pobj.kind as u8) >= (ObjKind::Proxy as u8)
+            {
+                clean_absent = false;
+                break;
+            }
+            let psh = vm_mut.heap.shapes.get(pobj.shape);
+            if psh.lookup(atom).is_some()
+                || (!vm_mut.heap.accessors.is_empty()
+                    && vm_mut.heap.accessors.contains_key(&(cur_proto, atom)))
+            {
+                clean_absent = false;
+                break;
+            }
+            cur_proto = psh.proto;
+        }
+        if !clean_absent || cur_proto != kodra_vm::shape::INVALID_OBJ {
+            return res;
+        }
+        vm_mut.watch_proto_atom(atom);
+        u32::MAX
     };
-    let tag = (hdr.shape as u64) | ((sid as u64) << 32);
+    let tag = (hdr.shape as u64)
+        | ((key_id as u64) << 32)
+        | if is_sym { 1u64 << 63 } else { 0 };
     let cell = unsafe { &mut *cell_ptr };
-    let cur_gc = vm_ref.heap.total_gc_runs as u64;
-    if cell.gc_runs != cur_gc {
+    let cur_gc = vm_mut.heap.total_gc_runs as u64;
+    let cur_ep = vm_mut.ic_valid_epoch;
+    if cell.gc_runs != cur_gc || (enc == u32::MAX && cell.ic_epoch != cur_ep) {
         cell.gc_runs = cur_gc;
+        cell.ic_epoch = cur_ep;
         cell.tags = [u64::MAX; 4];
         cell.encs = [0; 4];
         cell.next_slot = 0;

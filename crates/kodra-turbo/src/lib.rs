@@ -310,10 +310,12 @@ impl TurboEngine {
     ) {
         let clear_proto = |is_set_ic: bool, slot: &mut codegen::TurboPropIcSlot| {
             // SetProp `kind == 3` (`InlineTransition`) and `kind == 4` (`OverflowTransition`)
-            // cache a `post_sh` ShapeId in `proto_oid`, which may have been created after
-            // `RequestCheckpoint` — always scrub on restore!
+            // cache a `post_sh` ShapeId in `proto_oid`; GetProp `kind == 5` (`Absent`) depends on
+            // `watched_proto_atoms` and `kind == 6` (`ProtoGetter`) caches a getter closure OID +
+            // chunk index — always scrub on restore!
             if scrub_all
                 || (is_set_ic && matches!(slot.kind, 3 | 4))
+                || (!is_set_ic && matches!(slot.kind, 5 | 6))
                 || (matches!(slot.kind, 3 | 4)
                     && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
             {

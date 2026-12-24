@@ -137,6 +137,8 @@ pub struct LoopCompilerState {
     #[cfg(all(target_arch = "x86_64", unix))]
     fused_cca_cells: Vec<Box<[x64_impl::LoopFusedCharCodeAtCell]>>,
     #[cfg(all(target_arch = "x86_64", unix))]
+    fused_ms_cells: Vec<Box<[x64_impl::LoopFusedMapSetCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
     cse_group_cells: Vec<Box<[x64_impl::LoopCseGroupCell]>>,
     #[cfg(all(target_arch = "x86_64", unix))]
     cse_group_descs: Vec<Box<x64_impl::CseGroupDesc>>,
@@ -146,6 +148,8 @@ pub struct LoopCompilerState {
     inline_shape_reqs: Vec<Box<x64_impl::InlineShapeReq>>,
     #[cfg(all(target_arch = "x86_64", unix))]
     str_switch_cells: Vec<Box<[LoopStrSwitchCell]>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    prop_switch_cells: Vec<Box<[x64_impl::LoopPropSwitchCell]>>,
     /// Cached compiled chunks (keyed by `chunk_idx`) so OSR & Tier-2 share one `ExecMem` image.
     #[cfg(all(target_arch = "x86_64", unix))]
     compiled_chunks: FxHashMap<usize, CompiledLoopEntry>,
@@ -454,9 +458,22 @@ impl LoopCompilerState {
                     cell.gc_gen = u64::MAX;
                 }
             }
+            for pool in &mut self.prop_switch_cells {
+                for cell in pool.iter_mut() {
+                    cell.valid_epoch = u64::MAX;
+                    cell.expected_root_bits = 0;
+                    cell.mode = 0;
+                }
+            }
             for pool in &mut self.fused_cca_cells {
                 for cell in pool.iter_mut() {
                     cell.valid_proto_epoch = u64::MAX;
+                }
+            }
+            for pool in &mut self.fused_ms_cells {
+                for cell in pool.iter_mut() {
+                    cell.valid_proto_epoch = u64::MAX;
+                    cell.allow_mask = 0;
                 }
             }
             for pool in &mut self.cse_group_cells {
@@ -1126,11 +1143,41 @@ mod x64_impl {
 
     const _: () = assert!(std::mem::size_of::<LoopFusedCharCodeAtCell>() == 8);
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct LoopFusedMapSetCell {
+        pub valid_proto_epoch: u64,
+        pub allow_mask: u8,
+        pub kind: u8,
+        pub _pad: [u8; 6],
+    }
+
+    const _: () = assert!(std::mem::size_of::<LoopFusedMapSetCell>() == 16);
+    const _: () = assert!(std::mem::offset_of!(LoopFusedMapSetCell, valid_proto_epoch) == 0);
+    const _: () = assert!(std::mem::offset_of!(LoopFusedMapSetCell, allow_mask) == 8);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct VirtualKeysSlot {
+        pub sids_ptr: *const u32,
+        pub len: usize,
+        pub origin_oid: u32,
+        pub origin_shape: u32,
+        pub _pad: u64,
+    }
+
+    const _: () = assert!(std::mem::size_of::<VirtualKeysSlot>() == 32);
+    const _: () = assert!(std::mem::offset_of!(VirtualKeysSlot, sids_ptr) == 0);
+    const _: () = assert!(std::mem::offset_of!(VirtualKeysSlot, len) == 8);
+    const _: () = assert!(std::mem::offset_of!(VirtualKeysSlot, origin_oid) == 16);
+    const _: () = assert!(std::mem::offset_of!(VirtualKeysSlot, origin_shape) == 20);
+
     /// Runtime shape compatibility requirements for an inlined `ReceiverShapeMethod` or
     /// `CalleeChunkAndRecvShape` branch (including depth-2 zero-guard `this.method()` calls).
     #[derive(Clone)]
     pub(super) struct InlineShapeReq {
         pub method_atom: Option<Atom>,
+        pub is_getter: bool,
         pub require_plain_kind: bool,
         pub callee_chunk_idx: usize,
         pub dynamic_uv: bool,
@@ -1443,6 +1490,80 @@ mod x64_impl {
         }
     }
 
+    /// Self-healing O(1) dispatch cell for constant-property / enum `switch` chains
+    /// (`switch (x) { case ns.tok._break: ... }`, `switch (k) { case SyntaxKind.Id: ... }`).
+    #[repr(C)]
+    pub(super) struct LoopPropSwitchCell {
+        pub valid_epoch: u64,
+        pub expected_root_bits: u64,
+        pub table_ptr: *const u64,
+        pub vals_ptr: *const u16,
+        pub min_key: i32,
+        pub span_or_mask: u32,
+        pub mode: u8,
+        pub root_is_global: u8,
+        pub root_uv_idx: u16,
+        pub root_atom: u32,
+        pub mid_atom: u32,
+        pub num_cases: u32,
+        pub chunk_idx: u32,
+        pub start_pc: u32,
+        pub mid_ic_idx: u16,
+        pub _pad: u16,
+        pub leaf_atoms: Box<[u32]>,
+        pub leaf_ic_indices: Box<[u16]>,
+        pub dense_buf: Vec<u16>,
+        pub hash_keys: Vec<u64>,
+        pub hash_vals: Vec<u16>,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, valid_epoch) == 0);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, expected_root_bits) == 8);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, table_ptr) == 16);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, vals_ptr) == 24);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, min_key) == 32);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, span_or_mask) == 36);
+    const _: () = assert!(std::mem::offset_of!(LoopPropSwitchCell, mode) == 40);
+
+    impl LoopPropSwitchCell {
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            chunk_idx: u32,
+            start_pc: u32,
+            root_is_global: bool,
+            root_uv_idx: u16,
+            root_atom: u32,
+            mid_atom: u32,
+            mid_ic_idx: u16,
+            leaf_atoms: &[u32],
+            leaf_ic_indices: &[u16],
+        ) -> Self {
+            Self {
+                valid_epoch: u64::MAX,
+                expected_root_bits: 0,
+                table_ptr: std::ptr::null(),
+                vals_ptr: std::ptr::null(),
+                min_key: 0,
+                span_or_mask: 0,
+                mode: 0,
+                root_is_global: u8::from(root_is_global),
+                root_uv_idx,
+                root_atom,
+                mid_atom,
+                num_cases: leaf_atoms.len() as u32,
+                chunk_idx,
+                start_pc,
+                mid_ic_idx,
+                _pad: 0,
+                leaf_atoms: leaf_atoms.to_vec().into_boxed_slice(),
+                leaf_ic_indices: leaf_ic_indices.to_vec().into_boxed_slice(),
+                dense_buf: Vec::new(),
+                hash_keys: Vec::new(),
+                hash_vals: Vec::new(),
+            }
+        }
+    }
+
     include!("cold_thunks.rs");
     include!("helpers_ic.rs");
     include!("analyze.rs");
@@ -1460,6 +1581,7 @@ mod x64_impl {
         inline_this_off: i32,
         split_recv_ptr_off: i32,
         vmatch_off: i32,
+        vkeys_off: i32,
         entry_nt_off: i32,
         regs_off: i32,
         frame_bytes: i32,
@@ -1526,6 +1648,9 @@ mod x64_impl {
         fused_cca_arena_ptr: *mut LoopFusedCharCodeAtCell,
         fused_cca_arena_idx: usize,
         fused_cca_arena_len: usize,
+        fused_ms_arena_ptr: *mut LoopFusedMapSetCell,
+        fused_ms_arena_idx: usize,
+        fused_ms_arena_len: usize,
         cse_group_arena_ptr: *mut LoopCseGroupCell,
         cse_group_arena_idx: usize,
         cse_group_arena_len: usize,
@@ -1539,6 +1664,9 @@ mod x64_impl {
         str_switch_arena_ptr: *mut LoopStrSwitchCell,
         str_switch_arena_idx: usize,
         str_switch_arena_len: usize,
+        prop_switch_arena_ptr: *mut LoopPropSwitchCell,
+        prop_switch_arena_idx: usize,
+        prop_switch_arena_len: usize,
         #[allow(dead_code)]
         cold_thunks: ColdThunkTable,
         callee_hints_cache: &'a mut FxHashMap<(usize, u8), std::rc::Rc<CalleeLocalHints>>,
@@ -1626,6 +1754,13 @@ mod x64_impl {
             let vmatch_off = if !plan.virtual_matches.is_empty() {
                 let off = align_up(cursor, 16);
                 cursor = off + 288;
+                off
+            } else {
+                0
+            };
+            let vkeys_off = if !plan.virtual_obj_keys.is_empty() {
+                let off = align_up(cursor, 16);
+                cursor = off + plan.virtual_obj_keys.len() * 32;
                 off
             } else {
                 0
@@ -1763,9 +1898,11 @@ mod x64_impl {
                 }
                 if plan.int_switches.get(pc).and_then(|o| o.as_ref()).is_some()
                     || plan.str_switches.iter().any(|s| s.start_pc == pc)
+                    || plan.prop_switches.iter().any(|s| s.start_pc == pc)
                     || plan.fused_regexp_tests.get(pc).copied().flatten().is_some()
                     || plan.fused_spread_str_len.get(pc).copied().flatten().is_some()
                     || plan.fused_char_code_at.get(pc).copied().flatten().is_some()
+                    || plan.fused_map_set.get(pc).copied().flatten().is_some()
                 {
                     continue;
                 }
@@ -1777,7 +1914,10 @@ mod x64_impl {
                 }
                 if plan.virtual_matches.iter().any(|vm_plan| {
                     vm_plan.exec_pc == pc || vm_plan.skip_pcs[pc] || vm_plan.uses_at_pc[pc].is_some()
-                }) {
+                }) || plan.virtual_obj_keys.iter().any(|vk_plan| {
+                    vk_plan.call_pc == pc || vk_plan.skip_pcs[pc] || vk_plan.uses_at_pc[pc].is_some()
+                }) || plan.vkeys_val_loads.get(pc).copied().flatten().is_some()
+                {
                     continue;
                 }
                 let mult = plan
@@ -1846,6 +1986,23 @@ mod x64_impl {
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
+            let mut fused_ms_arena: Box<[LoopFusedMapSetCell]> = plan
+                .fused_map_set
+                .iter()
+                .flatten()
+                .map(|fms| {
+                    let k = fms.kind as u8;
+                    let mask = x64_impl::check_fused_map_set_mask(vm, k);
+                    LoopFusedMapSetCell {
+                        valid_proto_epoch: if mask != 0 { vm.proto_epoch } else { u64::MAX },
+                        allow_mask: mask,
+                        kind: k,
+                        _pad: [0; 6],
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let n_fused_ms = fused_ms_arena.len();
             let mut n_cse_group = 0usize;
             let mut n_inline_shape = 0usize;
             for pc in 0..chunk.code.len() {
@@ -1877,6 +2034,25 @@ mod x64_impl {
                 .str_switches
                 .iter()
                 .map(|sw| LoopStrSwitchCell::new(chunk_idx as u32, &sw.const_indices))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let n_prop_switch = plan.prop_switches.len();
+            let mut prop_switch_arena: Box<[LoopPropSwitchCell]> = plan
+                .prop_switches
+                .iter()
+                .map(|ps| {
+                    LoopPropSwitchCell::new(
+                        chunk_idx as u32,
+                        ps.start_pc as u32,
+                        ps.root_is_global,
+                        ps.root_uv_idx,
+                        ps.root_atom,
+                        ps.mid_atom,
+                        ps.mid_ic_idx,
+                        &ps.leaf_atoms,
+                        &ps.leaf_ic_indices,
+                    )
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
 
@@ -1919,6 +2095,7 @@ mod x64_impl {
                 inline_this_off: inline_this_off as i32,
                 split_recv_ptr_off: split_recv_ptr_off as i32,
                 vmatch_off: vmatch_off as i32,
+                vkeys_off: vkeys_off as i32,
                 entry_nt_off: entry_nt_off as i32,
                 regs_off: regs_off as i32,
                 frame_bytes: frame_bytes as i32,
@@ -1980,6 +2157,9 @@ mod x64_impl {
                 fused_cca_arena_ptr: fused_cca_arena.as_mut_ptr(),
                 fused_cca_arena_idx: 0,
                 fused_cca_arena_len: n_fused_cca,
+                fused_ms_arena_ptr: fused_ms_arena.as_mut_ptr(),
+                fused_ms_arena_idx: 0,
+                fused_ms_arena_len: n_fused_ms,
                 cse_group_arena_ptr: cse_group_arena.as_mut_ptr(),
                 cse_group_arena_idx: 0,
                 cse_group_arena_len: n_cse_group,
@@ -1993,6 +2173,9 @@ mod x64_impl {
                 str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
                 str_switch_arena_idx: 0,
                 str_switch_arena_len: n_str_switch,
+                prop_switch_arena_ptr: prop_switch_arena.as_mut_ptr(),
+                prop_switch_arena_idx: 0,
+                prop_switch_arena_len: n_prop_switch,
                 cold_thunks,
                 callee_hints_cache: &mut self.callee_hints_cache,
                 vm,
@@ -2141,6 +2324,9 @@ mod x64_impl {
             if !fused_cca_arena.is_empty() {
                 self.fused_cca_cells.push(fused_cca_arena);
             }
+            if !fused_ms_arena.is_empty() {
+                self.fused_ms_cells.push(fused_ms_arena);
+            }
             if !cse_group_arena.is_empty() {
                 self.cse_group_cells.push(cse_group_arena);
             }
@@ -2155,6 +2341,9 @@ mod x64_impl {
             }
             if !str_switch_arena.is_empty() {
                 self.str_switch_cells.push(str_switch_arena);
+            }
+            if !prop_switch_arena.is_empty() {
+                self.prop_switch_cells.push(prop_switch_arena);
             }
 
             let func: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(entry_ptr) };

@@ -14,7 +14,7 @@
 //! - Conflict-free **Parallel Move Resolver** with cycle breaking via `R11` / `Xmm15`.
 
 use crate::ir::{BlockId, InstId, Op, Repr, TurboFunc, ValueId};
-use crate::verify::{block_succs, compute_domtree, dominates};
+use crate::verify::{block_succs, compute_domtree, DomTree};
 use kodra_x64::x64::{Reg, Xmm};
 use rustc_hash::FxHashMap;
 
@@ -167,14 +167,22 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
     let block_order = compute_block_order(func);
     let nb = func.blocks.len();
     let nv = func.values.len();
-    let (idom, _) = compute_domtree(func);
+    let dom = DomTree::compute(func);
 
     // 1. Assign linear positions `[bb_start[bi], bb_end[bi]]` and `inst_pos[iid]`.
     let mut bb_start = vec![0u32; nb];
     let mut bb_end = vec![0u32; nb];
     let mut inst_pos = vec![0u32; func.insts.len()];
     let mut call_positions: Vec<(u32, InstId)> = Vec::new();
-    let mut clobber_insts: Vec<(u32, InstId)> = Vec::new();
+    let mut is_clobber_inst = vec![false; func.insts.len()];
+
+    let is_const_ge2 = |v: ValueId| -> bool {
+        if !v.is_valid() {
+            return false;
+        }
+        let di = func.values[v.idx()].def_inst;
+        di != InstId::INVALID && matches!(func.insts[di.idx()].op, Op::ConstI32(d) if d >= 2)
+    };
 
     let mut cur_pos = 0u32;
     for &bb in &block_order {
@@ -185,11 +193,13 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
             let op = func.insts[iid.idx()].op;
             if op.clobbers_caller_saved() {
                 call_positions.push((cur_pos, iid));
-                clobber_insts.push((cur_pos, iid));
+                is_clobber_inst[iid.idx()] = true;
             } else if matches!(
                 op,
-                Op::ModI32Checked { .. }
-                    | Op::ShlI32 { .. }
+                Op::ModI32Checked { b, .. } if !is_const_ge2(b)
+            ) || matches!(
+                op,
+                Op::ShlI32 { .. }
                     | Op::ShrI32 { .. }
                     | Op::UshrI32Checked { .. }
                     | Op::UshrI32ToVal { .. }
@@ -223,7 +233,7 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::EnsureArrayMaterialized { .. }
                     | Op::RequireObjectCoercible { .. }
             ) {
-                clobber_insts.push((cur_pos, iid));
+                is_clobber_inst[iid.idx()] = true;
             }
             cur_pos += 2;
         }
@@ -329,6 +339,7 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
     //    separating real hot-loop & hot-straight-line uses from cold `is_cold`/`DeoptState` liveness!
     let mut iv_start = vec![u32::MAX; nv];
     let mut iv_end = vec![0u32; nv];
+    let mut iv_hot_end = vec![0u32; nv];
     let mut iv_weight = vec![0u32; nv];
     let mut iv_max_use_depth = vec![0u16; nv];
     let mut iv_hot_use_count = vec![0u32; nv];
@@ -347,12 +358,12 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
     };
 
-    // Precompute loop span `[loop_start..loop_end]` for backedges so loop-carried values extend
+    // Precompute loop span `[loop_start..loop_end]` for backedges so loop-invariant values extend
     // across the entire loop range in linear order!
     let mut header_max_end: FxHashMap<BlockId, u32> = FxHashMap::default();
     for &bb in &block_order {
         for succ in block_succs(func, bb) {
-            if dominates(&idom, succ, bb) {
+            if dom.dominates(succ, bb) {
                 let e = header_max_end.entry(succ).or_insert(0);
                 *e = (*e).max(bb_end[bb.idx()]);
             }
@@ -375,6 +386,9 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         for &p in &func.blocks[bb.idx()].params {
             touch(p, bstart, w);
             touch(p, bstart + 1, 0);
+            if !is_cold && p.idx() < nv && bstart + 1 > iv_hot_end[p.idx()] {
+                iv_hot_end[p.idx()] = bstart + 1;
+            }
         }
         let bbase = bb.idx() * words;
         for w_idx in 0..words {
@@ -389,7 +403,9 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
         if let Some(&loop_end) = header_max_end.get(&bb) {
             for w_idx in 0..words {
-                let mut bits = live_in[bbase + w_idx];
+                // Only extend values live into `bb` EXCLUDING `bb`'s own BlockParams (which are
+                // redefined by backedge args — letting `v_next = i + 1` coalesce directly into `i`!).
+                let mut bits = live_in[bbase + w_idx] & !block_param_mask[bbase + w_idx];
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
@@ -405,12 +421,18 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
             if res.is_valid() {
                 touch(res, pos, w);
                 touch(res, pos + 1, 0);
+                if !is_cold && res.idx() < nv && pos + 1 > iv_hot_end[res.idx()] {
+                    iv_hot_end[res.idx()] = pos + 1;
+                }
             }
-            // Normal operand uses get full loop weight (and record max hot-use depth!).
+            // Normal operand uses get full loop weight (and record max hot-use depth + hot_end!).
             func.for_each_use(iid, false, |v| {
                 touch(v, pos, w);
                 let vi = v.idx();
                 if vi < nv && !is_cold {
+                    if pos > iv_hot_end[vi] {
+                        iv_hot_end[vi] = pos;
+                    }
                     if depth > iv_max_use_depth[vi] {
                         iv_max_use_depth[vi] = depth;
                     }
@@ -522,12 +544,14 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
             if iv_hot_depth0_uses[vi] == 0 {
                 1
             } else {
-                // Length-normalized spill density for hot `depth == 0` intervals: short-lived
-                // temps (e.g. `IsTypeof`, `LoadOwnInline` -> `Branch`, span 2..8) NEVER get
-                // spilled in favor of 500-insn-long low-density intervals, while loop variables
-                // (`depth >= 1`, `base_w >= 256`, `6×` = `>= 1536`) still strictly win!
-                let span = (e - s).max(1);
-                ((iv_hot_depth0_uses[vi].saturating_mul(256)) / span).clamp(2, 240)
+                // Chaitin/Wimmer-Franz use-density (`mem_ops / span`) for straight-line `depth == 0`
+                // intervals: holding a register for 2 insns to save 2 mem ops (def+use) beats
+                // holding it for 1,000 insns to save 10 mem ops by 100x, while ties break by
+                // furthest `end` (Belady's MIN) and `depth >= 1` loop weights (`>= 256`) strictly win!
+                let hot_e = iv_hot_end[vi].max(s + 1);
+                let span = (hot_e.saturating_sub(s)).max(1);
+                let mem_ops = iv_hot_depth0_uses[vi].saturating_add(1);
+                ((mem_ops.saturating_mul(256)) / span).clamp(2, 240)
             }
         } else if func.values[vi].param_index != u16::MAX && def_depth > 0 {
             base_w.saturating_mul(6)
@@ -566,12 +590,75 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
     let mut next_spill = 0u16;
     let mut used_callee_saved_mask = 0u16;
 
-    // 5. Linear Scan for GPRs (11 physical registers: prefer callee-saved for call-crossing!).
+    // 4b. Build BlockParam register-coalescing peer groups (links each BlockParam `p` with its
+    //     incoming edge args `a` so `ShapeSwitch` arms + merge BlockParams and loop `v_next -> p`
+    //     reuse the exact same physical register -> ZERO edge moves!).
+    let mut coalesce_peers: Vec<Vec<ValueId>> = vec![Vec::new(); nv];
+    {
+        let mut link_edge = |target: BlockId, args: crate::ir::ValueRange| {
+            let params = &func.blocks[target.idx()].params;
+            let avals = func.value_list(args);
+            for (&p, &a) in params.iter().zip(avals.iter()) {
+                if p != a && p.is_valid() && a.is_valid() {
+                    let pi = p.idx();
+                    let ai = a.idx();
+                    if pi < nv && ai < nv {
+                        if !coalesce_peers[pi].contains(&a) {
+                            coalesce_peers[pi].push(a);
+                        }
+                        if !coalesce_peers[ai].contains(&p) {
+                            coalesce_peers[ai].push(p);
+                        }
+                    }
+                }
+            }
+        };
+        for &bb in &block_order {
+            let Some(&last_iid) = func.blocks[bb.idx()].insts.last() else {
+                continue;
+            };
+            match func.insts[last_iid.idx()].op {
+                Op::Jump { target, args } => link_edge(target, args),
+                Op::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    link_edge(then_bb, then_args);
+                    link_edge(else_bb, else_args);
+                }
+                Op::ShapeSwitch {
+                    cases,
+                    default_bb,
+                    default_args,
+                    ..
+                } => {
+                    for c in func.shape_case_slice(cases) {
+                        link_edge(c.target, c.args);
+                    }
+                    link_edge(default_bb, default_args);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 5. Linear Scan for GPRs (11 physical registers: prefer callee-saved for call-crossing,
+    //    honoring BlockParam coalescing hints when the hinted register is free!).
     gpr_intervals.sort_by_key(|iv| (iv.start, iv.end, iv.val.0));
     {
         let mut active: Vec<(LiveInterval, Reg)> = Vec::with_capacity(ALL_GPRS.len());
         let mut free_callee: Vec<Reg> = CALLEE_SAVED_GPRS.iter().copied().rev().collect();
         let mut free_caller: Vec<Reg> = CALLER_SAVED_GPRS.iter().copied().rev().collect();
+        let mut gpr_hint: Vec<Option<Reg>> = vec![None; nv];
+
+        let take_hint = |pool: &mut Vec<Reg>, want: Reg| -> Option<Reg> {
+            pool.iter()
+                .position(|&r| r == want)
+                .map(|pos| pool.swap_remove(pos))
+        };
 
         for iv in gpr_intervals {
             // Expire finished intervals.
@@ -589,16 +676,35 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 }
             }
 
+            let hint = gpr_hint[iv.val.idx()].or_else(|| {
+                coalesce_peers[iv.val.idx()].iter().find_map(|&peer| match locs[peer.idx()] {
+                    Loc::Gpr(r) => Some(r),
+                    _ => gpr_hint[peer.idx()],
+                })
+            });
+
             let chosen = if iv.crosses_call {
-                free_callee.pop().or_else(|| free_caller.pop())
+                hint.and_then(|h| take_hint(&mut free_callee, h))
+                    .or_else(|| free_callee.pop())
+                    .or_else(|| hint.and_then(|h| take_hint(&mut free_caller, h)))
+                    .or_else(|| free_caller.pop())
             } else {
-                free_caller.pop().or_else(|| free_callee.pop())
+                hint.and_then(|h| {
+                    take_hint(&mut free_caller, h).or_else(|| take_hint(&mut free_callee, h))
+                })
+                .or_else(|| free_caller.pop())
+                .or_else(|| free_callee.pop())
             };
 
             if let Some(reg) = chosen {
                 locs[iv.val.idx()] = Loc::Gpr(reg);
                 if CALLEE_SAVED_GPRS.contains(&reg) {
                     used_callee_saved_mask |= 1u16 << (reg as u8);
+                }
+                for &peer in &coalesce_peers[iv.val.idx()] {
+                    if gpr_hint[peer.idx()].is_none() {
+                        gpr_hint[peer.idx()] = Some(reg);
+                    }
                 }
                 active.push((iv, reg));
             } else {
@@ -624,6 +730,11 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     if CALLEE_SAVED_GPRS.contains(&reg) {
                         used_callee_saved_mask |= 1u16 << (reg as u8);
                     }
+                    for &peer in &coalesce_peers[iv.val.idx()] {
+                        if gpr_hint[peer.idx()].is_none() {
+                            gpr_hint[peer.idx()] = Some(reg);
+                        }
+                    }
                     active.push((iv, reg));
                 } else {
                     locs[iv.val.idx()] = Loc::Spill(u16::MAX);
@@ -632,11 +743,12 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
     }
 
-    // 6. Linear Scan for XMMs (14 physical registers: Xmm0..Xmm13!).
+    // 6. Linear Scan for XMMs (14 physical registers: Xmm0..Xmm13, with BlockParam coalescing!).
     xmm_intervals.sort_by_key(|iv| (iv.start, iv.end, iv.val.0));
     {
         let mut active: Vec<(LiveInterval, Xmm)> = Vec::with_capacity(ALL_XMMS.len());
         let mut free_xmm: Vec<Xmm> = ALL_XMMS.iter().copied().rev().collect();
+        let mut xmm_hint: Vec<Option<Xmm>> = vec![None; nv];
 
         for iv in xmm_intervals {
             let mut i = 0;
@@ -649,8 +761,28 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                 }
             }
 
-            if let Some(reg) = free_xmm.pop() {
+            let hint = xmm_hint[iv.val.idx()].or_else(|| {
+                coalesce_peers[iv.val.idx()].iter().find_map(|&peer| match locs[peer.idx()] {
+                    Loc::Xmm(x) => Some(x),
+                    _ => xmm_hint[peer.idx()],
+                })
+            });
+            let chosen = hint
+                .and_then(|h| {
+                    free_xmm
+                        .iter()
+                        .position(|&x| x == h)
+                        .map(|pos| free_xmm.swap_remove(pos))
+                })
+                .or_else(|| free_xmm.pop());
+
+            if let Some(reg) = chosen {
                 locs[iv.val.idx()] = Loc::Xmm(reg);
+                for &peer in &coalesce_peers[iv.val.idx()] {
+                    if xmm_hint[peer.idx()].is_none() {
+                        xmm_hint[peer.idx()] = Some(reg);
+                    }
+                }
                 active.push((iv, reg));
             } else {
                 let mut spill_idx = None;
@@ -669,6 +801,11 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     let (victim, reg) = active.swap_remove(si);
                     locs[victim.val.idx()] = Loc::Spill(u16::MAX);
                     locs[iv.val.idx()] = Loc::Xmm(reg);
+                    for &peer in &coalesce_peers[iv.val.idx()] {
+                        if xmm_hint[peer.idx()].is_none() {
+                            xmm_hint[peer.idx()] = Some(reg);
+                        }
+                    }
                     active.push((iv, reg));
                 } else {
                     locs[iv.val.idx()] = Loc::Spill(u16::MAX);
@@ -715,22 +852,92 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
         }
     }
 
-    // 7. Compute exact live physical registers across every call / fixed-reg instruction.
+    // 7. Compute exact CFG-live physical registers across every call / fixed-reg instruction
+    //    in ONE O(nb * words + insts) backward walk (pre-masked to physical reg values only!),
+    //    eliminating BOTH quadratic O(clobber_insts * nv) compile time AND phantom spills across
+    //    disjoint sibling blocks!
     let mut live_across_inst: FxHashMap<InstId, LiveRegMask> = FxHashMap::default();
-    for &(cpos, iid) in &clobber_insts {
-        let res = func.insts[iid.idx()].result;
-        let mut mask = LiveRegMask::default();
+    if words > 0 {
+        let mut reg_val_mask = vec![0u64; words];
         for vi in 0..nv {
-            let v = ValueId(vi as u32);
-            if v == res || iv_start[vi] == u32::MAX {
-                continue;
-            }
-            // Value is live STRICTLY across `cpos` (defined before, used after!).
-            if iv_start[vi] < cpos && iv_end[vi] > cpos {
-                mask.insert_loc(locs[vi]);
+            if matches!(locs[vi], Loc::Gpr(_) | Loc::Xmm(_)) {
+                reg_val_mask[vi >> 6] |= 1u64 << (vi & 63);
             }
         }
-        live_across_inst.insert(iid, mask);
+        for &bb in &block_order {
+            let bbase = bb.idx() * words;
+            for w in 0..words {
+                cur_buf[w] = live_out[bbase + w] & reg_val_mask[w];
+            }
+            for &iid in func.blocks[bb.idx()].insts.iter().rev() {
+                let res = func.insts[iid.idx()].result;
+                if res.is_valid() {
+                    let vi = res.idx();
+                    cur_buf[vi >> 6] &= !(1u64 << (vi & 63));
+                }
+                if is_clobber_inst[iid.idx()] {
+                    let mut mask = LiveRegMask::default();
+                    for w in 0..words {
+                        let mut bits = cur_buf[w];
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            mask.insert_loc(locs[(w << 6) + tz]);
+                        }
+                    }
+                    // Also protect values referenced ONLY in `iid`'s own `DeoptState`!
+                    let did = func.insts[iid.idx()].op.deopt_id();
+                    if did.is_some() {
+                        let d = &func.deopts[did.idx()];
+                        if d.this_val.is_valid() && d.this_val != res {
+                            mask.insert_loc(locs[d.this_val.idx()]);
+                        }
+                        for &(_, v) in &d.vregs {
+                            if v.is_valid() && v != res {
+                                mask.insert_loc(locs[v.idx()]);
+                            }
+                        }
+                        for obj in func.deopt_mat_plan(did) {
+                            match &obj.kind {
+                                crate::ir::VirtualDeoptKind::PlainObject => {}
+                                crate::ir::VirtualDeoptKind::ObjectLiteral { fields, .. } => {
+                                    for fv in fields {
+                                        if let crate::ir::DeoptMatVal::Ssa(v) = *fv {
+                                            if v.is_valid() && v != res {
+                                                mask.insert_loc(locs[v.idx()]);
+                                            }
+                                        }
+                                    }
+                                }
+                                crate::ir::VirtualDeoptKind::DenseArray { elems } => {
+                                    for ev in elems {
+                                        if let crate::ir::DeoptMatVal::Ssa(v) = *ev {
+                                            if v.is_valid() && v != res {
+                                                mask.insert_loc(locs[v.idx()]);
+                                            }
+                                        }
+                                    }
+                                }
+                                crate::ir::VirtualDeoptKind::LazyEmptyArray { src } => {
+                                    if let crate::ir::DeoptMatVal::Ssa(v) = *src {
+                                        if v.is_valid() && v != res {
+                                            mask.insert_loc(locs[v.idx()]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    live_across_inst.insert(iid, mask);
+                }
+                func.for_each_use(iid, true, |v| {
+                    let vi = v.idx();
+                    if vi < nv && (reg_val_mask[vi >> 6] & (1u64 << (vi & 63))) != 0 {
+                        cur_buf[vi >> 6] |= 1u64 << (vi & 63);
+                    }
+                });
+            }
+        }
     }
 
     RegAllocResult {

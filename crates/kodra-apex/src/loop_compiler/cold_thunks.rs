@@ -105,6 +105,7 @@
     pub(super) struct ColdThunkTable {
         pub(super) slab_base: usize,
         pub(super) get_prop_thunk: usize,
+        pub(super) get_way0_ext_thunk: usize,
         pub(super) set_prop_thunk: usize,
         pub(super) get_str_elem_thunk: usize,
         pub(super) set_str_elem_thunk: usize,
@@ -156,9 +157,11 @@
             });
             let set_str_elem_stub_ptr = set_str_elem_box.as_mut_ptr() as usize;
 
-            let mut a = Assembler::with_capacity(6144);
+            let mut a = Assembler::with_capacity(8192);
             let get_off = a.pos();
             emit_get_prop_thunk(&mut a);
+            let get_way0_ext_off = a.pos();
+            emit_get_way0_ext_thunk(&mut a);
             let set_off = a.pos();
             emit_set_prop_thunk(&mut a, set_stub_ptr);
             let get_str_elem_off = a.pos();
@@ -183,6 +186,7 @@
             let table = ColdThunkTable {
                 slab_base,
                 get_prop_thunk: (base_ptr as usize) + get_off,
+                get_way0_ext_thunk: (base_ptr as usize) + get_way0_ext_off,
                 set_prop_thunk: (base_ptr as usize) + set_off,
                 get_str_elem_thunk: (base_ptr as usize) + get_str_elem_off,
                 set_str_elem_thunk: (base_ptr as usize) + set_str_elem_off,
@@ -506,9 +510,13 @@
         a.mov_mr64(Reg::Rbx, VM_JIT_CLOSURE_UV_PTR_OFF, Reg::Rcx);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.add_ri(Reg::Rsp, 40);
+        let getter_ret_done = a.create_label();
         a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
         a.cmp_rr(Reg::Rax, Reg::Rcx);
-        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.mov_r_imm32(Reg::Rdx, 1);
+        a.jcc(Cc::E, getter_ret_done);
+        a.mov_r_imm32(Reg::Rdx, 2);
+        a.bind_label(getter_ret_done);
         a.ret();
 
         a.bind_label(getter_stack_ovf);
@@ -522,6 +530,7 @@
 
         // 8. C-ABI `loop_get_prop_fill_ic(vm: Rdi, obj: Rsi, ic_idx: Rdx, site: Rcx, cell: R8)`
         a.bind_label(slow);
+        let slow_ret_done = a.create_label();
         a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
         a.mov_rr(Reg::Rdi, Reg::Rbx);
         a.and32_ri(Reg::Rdx, 0xFFFF); // strip flag bits 16..17
@@ -530,7 +539,80 @@
         a.add_ri(Reg::Rsp, 8);
         a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
         a.cmp_rr(Reg::Rax, Reg::Rcx);
-        a.setcc_zext(Cc::E, Reg::Rdx);
+        a.mov_r_imm32(Reg::Rdx, 1);
+        a.jcc(Cc::E, slow_ret_done);
+        a.mov_r_imm32(Reg::Rdx, 2);
+        a.bind_label(slow_ret_done);
+        a.ret();
+    }
+
+    /// Shared Way-0 `OwnOverflow` / `ProtoInline` / `ProtoOverflow` / `Missing` thunk for warm
+    /// `MonoGetFast::None` sites (`Rdx = &objects[oid]`, `R8 = cell_ptr`, `Rcx = cell.encs[0]`,
+    /// preserves `Rsi = obj_bits`). Returns `Ecx = 0, Rax = val` on pure data hit, `Ecx = 1` on miss.
+    fn emit_get_way0_ext_thunk(a: &mut Assembler) {
+        let proto = a.create_label();
+        let proto_ov = a.create_label();
+        let missing = a.create_label();
+        let miss = a.create_label();
+
+        a.test32_ri(Reg::Rcx, 0x4000_0000);
+        a.jcc(Cc::Ne, proto);
+        a.and32_ri(Reg::Rcx, 0x7FFF_FFFF);
+        a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, miss);
+        a.shl_ri(Reg::Rax, 4);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::Rax, Reg::R9);
+        a.mov_rm64(Reg::R9, Reg::Rax, 8);
+        a.shl_ri(Reg::R9, 3);
+        a.cmp_rr(Reg::Rcx, Reg::R9);
+        a.jcc(Cc::Ae, miss);
+        a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 1, 0);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.ret();
+
+        a.bind_label(proto);
+        a.test32_rr(Reg::Rcx, Reg::Rcx);
+        a.jcc(Cc::S, miss);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
+        a.cmp_rm64(Reg::Rax, Reg::R8, 48);
+        a.jcc(Cc::Ne, miss);
+        a.mov_rm32(Reg::R9, Reg::R8, 32);
+        a.cmp32_ri(Reg::R9, PROP_STUB_MISSING as i32);
+        a.jcc(Cc::E, missing);
+        a.shl_ri(Reg::R9, 6);
+        a.add_rr(Reg::R9, Reg::R12);
+        a.and32_ri(Reg::Rcx, 0x3FFF_FFFF);
+        a.cmp32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.jcc(Cc::Ae, proto_ov);
+        a.mov_rm64_sib(Reg::Rax, Reg::R9, Reg::Rcx, 8, 16);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.ret();
+
+        a.bind_label(missing);
+        a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.ret();
+
+        a.bind_label(proto_ov);
+        a.sub32_ri(Reg::Rcx, INLINE_SLOTS as i32);
+        a.mov_rm32(Reg::Rax, Reg::R9, 12);
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, miss);
+        a.shl_ri(Reg::Rax, 4);
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_OVERFLOW_HEADERS_PTR_OFF);
+        a.add_rr(Reg::Rax, Reg::R9);
+        a.cmp_rm64(Reg::Rcx, Reg::Rax, 8);
+        a.jcc(Cc::Ae, miss);
+        a.mov_rm64(Reg::Rax, Reg::Rax, 0);
+        a.mov_rm64_sib(Reg::Rax, Reg::Rax, Reg::Rcx, 8, 0);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.ret();
+
+        a.bind_label(miss);
+        a.mov_r_imm32(Reg::Rcx, 1);
         a.ret();
     }
 
@@ -602,6 +684,7 @@
             a.test32_ri(Reg::Rax, 0xC000_0000u32 as i32);
             a.jcc(Cc::Ne, trans[w]);
             a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rdx);
+            a.xor32_rr(Reg::Rax, Reg::Rax);
             a.jmp(wb_ret);
         }
 
@@ -626,6 +709,7 @@
         a.test32_rr(Reg::Rax, Reg::Rax);
         a.jcc(Cc::S, ov_store);
         a.mov_mr64_sib(Reg::Rdi, Reg::Rax, 1, 0, Reg::Rdx);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
         a.jmp(wb_ret);
 
         // 4. Transition (`0x4000_0000 | byte_off`), Overflow (`0x8000_0000 | ov_byte_off`),
@@ -650,6 +734,7 @@
         a.sub32_ri(Reg::Rax, 8);
         a.shr_ri(Reg::Rax, 3);
         a.mov_mr16(Reg::Rdi, 6, Reg::Rax); // obj.slot_len = slot + 1
+        a.mov_r_imm32(Reg::Rax, 2);
         a.jmp(wb_ret);
 
         // Split `0x8000_0000` (overflow overwrite) vs `0xC000_0000` (overflow shape transition)
@@ -686,9 +771,9 @@
         let ov_trans_slow = a.create_label();
         a.test32_rr(Reg::Rax, Reg::Rax);
         a.jcc(Cc::Ne, ov_trans_slow);
-        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
         a.add_ri(Reg::Rsp, 40);
-        a.jmp(wb_ret);
+        a.mov_r_imm32(Reg::Rax, 2);
+        a.ret();
 
         a.bind_label(ov_trans_slow);
         a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
@@ -714,11 +799,12 @@
         a.jcc(Cc::Ae, slow);
         a.mov_rm64(Reg::R10, Reg::R10, 0); // ov.ptr
         a.mov_mr64_sib(Reg::R10, Reg::Rax, 1, 0, Reg::Rdx);
-
-        // Shared branchless L1 `dirty_cards_ptr[(oid >> 9) & 8191] = 1` + OK return (`Eax = 0`)
-        a.bind_label(wb_ret);
-        emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rax);
         a.xor32_rr(Reg::Rax, Reg::Rax);
+
+        // Shared branchless L1 `dirty_cards_ptr[(oid >> 9) & 8191] = 1`;
+        // preserves `Eax` (`0` = shape-preserving overwrite, `2` = inline shape transition)!
+        a.bind_label(wb_ret);
+        emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rcx);
         a.ret();
 
         // 5. C-ABI `loop_set_prop_fill_ic_with_stub(vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9, stub: [rsp+0])`
@@ -742,7 +828,7 @@
         a.jcc(Cc::Ne, slow_ok);
         emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rax);
         a.bind_label(slow_ok);
-        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.mov_r_imm32(Reg::Rax, 2);
         a.add_ri(Reg::Rsp, 24);
         a.ret();
 
@@ -892,9 +978,11 @@
         a.jmp(wb_ret);
 
         a.bind_label(ov_store);
-        // Overflow overwrite (`0x8000_0000 | ov_byte_off`; `0xC000_0000` falls back to slow)
+        // Overflow overwrite (`0x8000_0000 | ov_byte_off`) OR overflow transition (`0xC000_0000 | ov_byte_off`)
+        let ov_trans = a.create_label();
+        let ov_trans_fail = a.create_label();
         a.test32_ri(Reg::Rax, 0x4000_0000);
-        a.jcc(Cc::Ne, slow);
+        a.jcc(Cc::Ne, ov_trans);
         a.and32_ri(Reg::Rax, 0x7FFF_FFFF);
         a.mov_rm32(Reg::R8, Reg::Rdi, 12);
         a.cmp32_ri(Reg::R8, -1);
@@ -910,9 +998,45 @@
         a.mov_mr64_sib(Reg::R8, Reg::Rax, 1, 0, Reg::Rcx);
 
         a.bind_label(wb_ret);
+        let skip_sse_wb = a.create_label();
+        a.mov_rr(Reg::R11, Reg::Rcx);
+        a.shr_ri(Reg::R11, 48);
+        a.cmp32_ri(Reg::R11, TAG_STR_HI);
+        a.jcc(Cc::B, skip_sse_wb);
         emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R8, Reg::Rax);
+        a.bind_label(skip_sse_wb);
         a.xor32_rr(Reg::Rax, Reg::Rax);
         a.ret();
+
+        a.bind_label(ov_trans);
+        a.mov_rm32(Reg::R9, Reg::R11, 12); // entry.new_shape
+        a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+        a.shr_ri(Reg::Rax, 3); // ov_idx
+        a.sub_ri(Reg::Rsp, 40); // RSP % 16 == 0 before C call!
+        a.mov_mr64(Reg::Rsp, 0, Reg::Rsi);
+        a.mov_mr64(Reg::Rsp, 8, Reg::Rdx);
+        a.mov_mr64(Reg::Rsp, 16, Reg::Rcx);
+        a.mov_mr64(Reg::Rsp, 24, Reg::R10);
+        a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.mov32_rr(Reg::Rsi, Reg::Rsi); // arg2: oid
+        a.mov_rr(Reg::Rdx, Reg::Rcx); // arg3: val_bits
+        a.mov32_rr(Reg::Rcx, Reg::R9); // arg4: new_shape
+        a.mov32_rr(Reg::R8, Reg::Rax); // arg5: ov_idx
+        a.call_abs(loop_set_prop_overflow_transition as *const () as usize);
+        a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ne, ov_trans_fail);
+        a.add_ri(Reg::Rsp, 40);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.ret();
+
+        a.bind_label(ov_trans_fail);
+        a.mov_rm64(Reg::Rsi, Reg::Rsp, 0);
+        a.mov_rm64(Reg::Rdx, Reg::Rsp, 8);
+        a.mov_rm64(Reg::Rcx, Reg::Rsp, 16);
+        a.mov_rm64(Reg::R10, Reg::Rsp, 24);
+        a.add_ri(Reg::Rsp, 40);
+        a.jmp(slow);
 
         a.bind_label(slow);
         a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!

@@ -70,7 +70,7 @@ const L1_HINT_SETS: usize = 1024;
 const L1_HINT_MASK: usize = L1_HINT_SETS - 1;
 const L1_HINT_MAX_LEN: usize = 1024;
 
-const LARGE_HINT_SETS: usize = 8192;
+const LARGE_HINT_SETS: usize = 32768;
 const LARGE_HINT_MASK: usize = LARGE_HINT_SETS - 1;
 const HINT_BANK_SLOTS: usize = 4;
 /// Maximum entry index storable as `(idx + 1) as u16` (`0` is reserved for empty).
@@ -99,17 +99,19 @@ fn l1_hint_set(id: u32, key_bits: u64) -> usize {
     ((lo ^ hi ^ (lo >> 10) ^ (id << 6)) as usize) & L1_HINT_MASK
 }
 
-/// Bijection-friendly 2-way set index for Tier-2 (`8192` sets × `2` ways = `16,384` entries).
+/// Zero-`imul` 2-way set-associative index for Tier-2 (`32,768` sets × `2` ways = `65,536` entries):
+/// eliminates stride-2 / stride-3 conflict misses on 12k+ entry `Map`/`Set` joins (`L2_join`)
+/// while preserving minimum instruction count on consecutive-ID joins (`12_map_set_index_join`).
 #[inline(always)]
 fn large_hint_set(key_bits: u64) -> usize {
     let lo = key_bits as u32;
     let hi = (key_bits >> 32) as u32;
-    ((lo ^ hi ^ (lo >> 10)) as usize) & LARGE_HINT_MASK
+    ((lo ^ hi ^ (lo >> 7) ^ (lo >> 14)) as usize) & LARGE_HINT_MASK
 }
 
 #[inline(always)]
-fn make_collection_tag(vm_id: u64, id: u32) -> usize {
-    ((vm_id as usize) ^ ((id as usize).rotate_left(17))) | 1
+fn make_collection_tag(vm_ref: &Vm, id: u32) -> usize {
+    ((vm_ref.vm_instance_id as usize) ^ ((id as usize).rotate_left(17))) | 1
 }
 
 #[inline(always)]
@@ -183,7 +185,7 @@ impl LargeHintSlot {
     fn init_map(&mut self, tag: usize, entries: &[(Value, Value)]) {
         self.tag = tag;
         self.table.clear();
-        self.table.resize(LARGE_HINT_SETS, 0);
+        self.table.resize(LARGE_HINT_SETS, 0u32);
         let cap = entries.len().min(HINT_MAX_IDX + 1);
         for (idx, &(k, _)) in entries[..cap].iter().enumerate() {
             if k != Value::EMPTY {
@@ -205,7 +207,7 @@ impl LargeHintSlot {
     fn init_set(&mut self, tag: usize, items: &[Value]) {
         self.tag = tag;
         self.table.clear();
-        self.table.resize(LARGE_HINT_SETS, 0);
+        self.table.resize(LARGE_HINT_SETS, 0u32);
         let cap = items.len().min(HINT_MAX_IDX + 1);
         for (idx, &v) in items[..cap].iter().enumerate() {
             if v != Value::EMPTY {
@@ -402,7 +404,7 @@ extern "C" fn jit_map_get_l1_miss(
 #[inline(never)]
 extern "C" fn jit_map_get_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
     let elen = m.entries.len();
-    let tag = make_collection_tag(vm_ref.vm_instance_id, mid);
+    let tag = make_collection_tag(vm_ref, mid);
     MAP_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_map(tag, &m.entries);
@@ -507,7 +509,7 @@ extern "C" fn jit_map_has_l1_miss(
 #[inline(never)]
 extern "C" fn jit_map_has_large(vm_ref: &Vm, mid: u32, m: &crate::heap::MapData, key_bits: u64) -> u64 {
     let elen = m.entries.len();
-    let tag = make_collection_tag(vm_ref.vm_instance_id, mid);
+    let tag = make_collection_tag(vm_ref, mid);
     MAP_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_map(tag, &m.entries);
@@ -581,7 +583,6 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
     let kbits = key.bits();
     let val = Value::from_bits(val_bits);
     vm_ref.heap.write_barrier_map(mid, key, val);
-    let vm_id = vm_ref.vm_instance_id;
     let m_is_linear = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }
         .index
         .is_empty();
@@ -618,12 +619,12 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
         }
     }
     let elen = unsafe { vm_ref.heap.maps.get_unchecked(mid as usize) }.entries.len();
+    let large_tag = make_collection_tag(vm_ref, mid);
     if elen > L1_HINT_MAX_LEN {
-        let tag = make_collection_tag(vm_id, mid);
         return MAP_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
-            let hint = bank.get_or_alloc_map(tag, &m.entries);
+            let hint = bank.get_or_alloc_map(large_tag, &m.entries);
             let set = large_hint_set(kbits);
             let packed = unsafe { *hint.table.get_unchecked(set) };
             let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
@@ -690,10 +691,9 @@ extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, va
         l1_hint_insert_map(set, packed, idx, &m.entries);
     } else if idx <= HINT_MAX_IDX {
         // Crossed 1024 -> 1025: seed Tier-2 large bank with all live entries!
-        let tag = make_collection_tag(vm_id, mid);
         MAP_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
-            let _ = bank.get_or_alloc_map(tag, &m.entries);
+            let _ = bank.get_or_alloc_map(large_tag, &m.entries);
         });
     }
     map_bits
@@ -857,7 +857,7 @@ extern "C" fn jit_set_has_l1_miss(
 #[inline(never)]
 extern "C" fn jit_set_has_large(vm_ref: &Vm, sid_set: u32, s: &crate::heap::SetData, val_bits: u64) -> u64 {
     let ilen = s.items.len();
-    let tag = make_collection_tag(vm_ref.vm_instance_id, sid_set);
+    let tag = make_collection_tag(vm_ref, sid_set);
     SET_HINT_LARGE.with(|cell| {
         let bank = unsafe { &mut *cell.get() };
         let hint = bank.get_or_alloc_set(tag, &s.items);
@@ -930,7 +930,6 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
     let val = canonicalize_zero_key(Value::from_bits(val_bits));
     let vbits = val.bits();
     vm_ref.heap.write_barrier_set(sid_set, val);
-    let vm_id = vm_ref.vm_instance_id;
     let s_is_linear = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }
         .index
         .is_empty();
@@ -958,12 +957,12 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
         }
     }
     let ilen = unsafe { vm_ref.heap.sets.get_unchecked(sid_set as usize) }.items.len();
+    let large_tag = make_collection_tag(vm_ref, sid_set);
     if ilen > L1_HINT_MAX_LEN {
-        let tag = make_collection_tag(vm_id, sid_set);
         return SET_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
             let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
-            let hint = bank.get_or_alloc_set(tag, &s.items);
+            let hint = bank.get_or_alloc_set(large_tag, &s.items);
             let set = large_hint_set(vbits);
             let packed = unsafe { *hint.table.get_unchecked(set) };
             let idx0 = (packed & 0xFFFF).wrapping_sub(1) as usize;
@@ -1013,10 +1012,9 @@ extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) ->
         let packed = SET_L1_HINT.with(|cell| unsafe { *(*cell.get()).get_unchecked(set) });
         l1_hint_insert_set(set, packed, idx, &s.items);
     } else if idx <= HINT_MAX_IDX {
-        let tag = make_collection_tag(vm_id, sid_set);
         SET_HINT_LARGE.with(|cell| {
             let bank = unsafe { &mut *cell.get() };
-            let _ = bank.get_or_alloc_set(tag, &s.items);
+            let _ = bank.get_or_alloc_set(large_tag, &s.items);
         });
     }
     set_bits
@@ -1141,7 +1139,7 @@ pub extern "C" fn jit_str_char_code_at_fast(vm: *const Vm, str_bits: u64, idx_bi
     }
 }
 
-/// Fast O(1) `String.prototype.codePointAt(idx)` for ASCII strings + integer indices!
+/// Fast O(1) `String.prototype.codePointAt(idx)` for ASCII AND cached Unicode strings + integer indices!
 pub extern "C" fn jit_str_code_point_at_fast(vm: *const Vm, str_bits: u64, idx_bits: u64) -> u64 {
     let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
         return Value::EMPTY.bits();
@@ -1156,18 +1154,24 @@ pub extern "C" fn jit_str_code_point_at_fast(vm: *const Vm, str_bits: u64, idx_b
     };
     let vm_ref = unsafe { &*vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if js.is_ascii_fast() {
+        let bytes = js.as_bytes();
+        if idx < 0 || (idx as usize) >= bytes.len() {
+            return Value::UNDEFINED.bits();
+        }
+        return Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits();
     }
-    let bytes = js.as_bytes();
-    if idx < 0 || (idx as usize) >= bytes.len() {
+    if idx < 0 {
         return Value::UNDEFINED.bits();
     }
-    Value::from_int(unsafe { *bytes.get_unchecked(idx as usize) } as i32).bits()
+    match vm_ref.utf16_cache.code_point_at(&vm_ref.heap, sid, idx as usize) {
+        Some(cp) => Value::from_int(cp as i32).bits(),
+        None => Value::UNDEFINED.bits(),
+    }
 }
 
-/// Fast O(1) `String.prototype.charAt(idx)` for ASCII strings + integer indices!
-/// Zero allocation via pre-allocated pinned `Heap::ascii_char_sids`.
+/// Fast O(1) `String.prototype.charAt(idx)` for ASCII AND cached Unicode strings + integer indices!
+/// Zero allocation for ASCII bytes via pre-allocated pinned `Heap::ascii_char_sids`.
 pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64) -> u64 {
     let Some(sid) = Value::from_bits(str_bits).as_str_id() else {
         return Value::EMPTY.bits();
@@ -1182,16 +1186,45 @@ pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64
     };
     let vm_ref = unsafe { &mut *vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
+    if js.is_ascii_fast() {
+        let bytes = js.as_bytes();
+        if idx < 0 || (idx as usize) >= bytes.len() {
+            return Value::from_str_id(0).bits();
+        }
+        let b = unsafe { *bytes.get_unchecked(idx as usize) };
+        let csid = unsafe { *vm_ref.heap.ascii_char_sids.get_unchecked(b as usize) };
+        return Value::from_str_id(csid).bits();
     }
-    let bytes = js.as_bytes();
-    if idx < 0 || (idx as usize) >= bytes.len() {
+    if idx < 0 {
         return Value::from_str_id(0).bits();
     }
-    let b = unsafe { *bytes.get_unchecked(idx as usize) };
-    let csid = unsafe { *vm_ref.heap.ascii_char_sids.get_unchecked(b as usize) };
-    Value::from_str_id(csid).bits()
+    let u16_len = vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid);
+    if (idx as usize) >= u16_len {
+        return Value::from_str_id(0).bits();
+    }
+    let (b_start, s_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, idx as usize);
+    if s_lo {
+        return Value::EMPTY.bits();
+    }
+    let b0 = unsafe {
+        *vm_ref
+            .heap
+            .strings
+            .get_unchecked(sid as usize)
+            .as_bytes()
+            .get_unchecked(b_start)
+    };
+    if b0 < 0x80 {
+        let csid = unsafe { *vm_ref.heap.ascii_char_sids.get_unchecked(b0 as usize) };
+        return Value::from_str_id(csid).bits();
+    }
+    if b0 >= 0xF0 {
+        return Value::EMPTY.bits();
+    }
+    let clen = if b0 < 0xE0 { 2 } else { 3 };
+    alloc_str_slice_fast(vm_ref, sid, b_start, b_start + clen)
 }
 
 #[inline(always)]
@@ -1286,7 +1319,7 @@ fn alloc_str_slice_fast(vm: &mut Vm, src_sid: u32, start: usize, end: usize) -> 
     Value::from_str_id(out_sid).bits()
 }
 
-/// Fast O(1) `String.prototype.slice(start, end)` for ASCII strings + integer indices!
+/// Fast O(1) `String.prototype.slice(start, end)` for ASCII AND cached Unicode strings + integer indices!
 pub extern "C" fn jit_str_slice_fast(
     vm: *mut Vm,
     str_bits: u64,
@@ -1300,24 +1333,26 @@ pub extern "C" fn jit_str_slice_fast(
     let end_v = Value::from_bits(end_bits);
     let s_raw = if start_v.is_int() {
         start_v.as_int_unchecked() as isize
-    } else if start_v.is_undefined() {
+    } else if start_v.is_undefined() || start_v == Value::EMPTY {
         0
     } else {
         return Value::EMPTY.bits();
     };
     let vm_ref = unsafe { &mut *vm };
     let js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !js.is_ascii_fast() {
-        return Value::EMPTY.bits();
-    }
-    let len = js.len();
+    let is_ascii = js.is_ascii_fast();
+    let len = if is_ascii {
+        js.len()
+    } else {
+        vm_ref.utf16_cache.utf16_len(&vm_ref.heap, sid)
+    };
     let ilen = len as isize;
     let start = if s_raw < 0 {
         (ilen + s_raw).max(0) as usize
     } else {
         (s_raw as usize).min(len)
     };
-    let end = if end_v.is_undefined() {
+    let end = if end_v.is_undefined() || end_v == Value::EMPTY {
         len
     } else if end_v.is_int() {
         let e_raw = end_v.as_int_unchecked() as isize;
@@ -1335,7 +1370,19 @@ pub extern "C" fn jit_str_slice_fast(
     if start == 0 && end == len {
         return str_bits;
     }
-    alloc_str_slice_fast(vm_ref, sid, start, end)
+    if is_ascii {
+        return alloc_str_slice_fast(vm_ref, sid, start, end);
+    }
+    let (b_start, s_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, start);
+    let (b_end, e_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, end);
+    if s_lo || e_lo {
+        return Value::EMPTY.bits();
+    }
+    alloc_str_slice_fast(vm_ref, sid, b_start, b_end)
 }
 
 /// Fast O(1) `String.prototype.substring(start[, end])` supporting ASCII AND cached Unicode
@@ -1788,7 +1835,7 @@ fn fast_find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Fast `String.prototype.indexOf(needle)` (1-arg, both strings, O(1)-verified ASCII haystack!).
+/// Fast `String.prototype.indexOf(needle)` (1-arg, both strings; ASCII + cached Unicode via `utf16_cache`).
 pub extern "C" fn jit_str_index_of_fast(vm: *const Vm, str_bits: u64, needle_bits: u64) -> u64 {
     let (Some(sid), Some(nid)) = (
         Value::from_bits(str_bits).as_str_id(),
@@ -1798,20 +1845,31 @@ pub extern "C" fn jit_str_index_of_fast(vm: *const Vm, str_bits: u64, needle_bit
     };
     let vm_ref = unsafe { &*vm };
     let hay_js = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) };
-    if !hay_js.is_ascii_fast() {
-        return Value::EMPTY.bits();
-    }
     let hay_bytes = hay_js.as_bytes();
     let needle_js = unsafe { vm_ref.heap.strings.get_unchecked(nid as usize) };
     let nb = needle_js.as_bytes();
     if nb.is_empty() {
         return Value::from_int(0).bits();
     }
-    if nb.len() > hay_bytes.len() || !needle_js.is_ascii_fast() {
+    if nb.len() > hay_bytes.len() {
         return Value::from_int(-1).bits();
     }
+    if hay_js.is_ascii_fast() {
+        if !needle_js.is_ascii_fast() {
+            return Value::from_int(-1).bits();
+        }
+        return match fast_find_bytes(hay_bytes, nb) {
+            Some(pos) => Value::from_int(pos as i32).bits(),
+            None => Value::from_int(-1).bits(),
+        };
+    }
     match fast_find_bytes(hay_bytes, nb) {
-        Some(pos) => Value::from_int(pos as i32).bits(),
+        Some(byte_pos) => Value::from_int(
+            vm_ref
+                .utf16_cache
+                .byte_to_utf16_offset(&vm_ref.heap, sid, byte_pos) as i32,
+        )
+        .bits(),
         None => Value::from_int(-1).bits(),
     }
 }
@@ -2653,11 +2711,14 @@ pub extern "C" fn jit_regexp_test_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
             0
         };
         let matched = if js.is_ascii_fast() {
-            if li <= s.len() {
-                c.find_ascii_bounds_unchecked(s.as_bytes(), li, c.flags.sticky)
-            } else {
+            let bytes = s.as_bytes();
+            if c.quick_reject_ascii(bytes, li, c.flags.sticky) {
                 None
+            } else {
+                c.find_ascii_bounds_unchecked(bytes, li, c.flags.sticky)
             }
+        } else if c.quick_reject_non_ascii_bytes(s.as_bytes(), li) {
+            None
         } else {
             c.test_str(s, li, c.flags.sticky)
         };
@@ -3483,11 +3544,12 @@ pub extern "C" fn jit_regexp_exec_fast(vm: *mut Vm, re_bits: u64, str_bits: u64)
     if !vm_ref.heap.has_regexp_compiled(ex) && vm_ref.heap.populate_regexp_compiled(ex).is_err() {
         return Value::EMPTY.bits();
     }
-    let Some(res) = crate::builtins::regexp_exec_ascii_fast_no_meta(vm_ref, ex, str_sid) else {
+    let Some(res) = crate::builtins::regexp_exec_ascii_fast_no_meta(vm_ref, ex, str_sid, false) else {
         return Value::EMPTY.bits();
     };
     vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
     vm_ref.objects_len = vm_ref.heap.objects.len();
+    vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
     vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
@@ -4234,6 +4296,7 @@ pub extern "C" fn jit_str_match_fast(vm: *mut Vm, str_bits: u64, rx_bits: u64) -
     };
     vm_ref.objects_ptr = vm_ref.heap.objects.as_ptr();
     vm_ref.objects_len = vm_ref.heap.objects.len();
+    vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
     vm_ref.array_headers_ptr = vm_ref.heap.array_headers.as_ptr();
     vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
     vm_ref.poll_jit_gc_request();
@@ -4400,6 +4463,11 @@ pub extern "C" fn jit_object_assign2_fast(vm: *mut Vm, dst_bits: u64, src_bits: 
             vm_ref.poll_jit_gc_request();
             return dst_bits;
         }
+        if crate::builtins::try_assign_clean_plain_merge_ic(vm_ref, toid, soid) {
+            vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
+            vm_ref.poll_jit_gc_request();
+            return dst_bits;
+        }
         if prop_len > 64 || !vm_ref.ensure_shape_own_keys_cache(sobj.shape) {
             return Value::EMPTY.bits();
         }
@@ -4435,6 +4503,11 @@ pub extern "C" fn jit_object_assign2_fast(vm: *mut Vm, dst_bits: u64, src_bits: 
     }
     if !vm_ref.ensure_shape_enum_keys_cache(sobj.shape) {
         return Value::EMPTY.bits();
+    }
+    if crate::builtins::try_assign_clean_plain_merge_ic(vm_ref, toid, soid) {
+        vm_ref.overflow_headers_ptr = vm_ref.heap.overflow_headers.as_ptr();
+        vm_ref.poll_jit_gc_request();
+        return dst_bits;
     }
     if prop_len > crate::heap::INLINE_SLOTS
         && (sobj.overflow == crate::heap::NO_OVERFLOW
@@ -5399,12 +5472,22 @@ pub extern "C" fn jit_str_includes_fast(
     if pos_v.is_undefined() || pos_v == Value::EMPTY {
         return Value::from_bool(fast_find_bytes(hay_js.as_bytes(), nb).is_some()).bits();
     }
-    if !pos_v.is_int() || !hay_js.is_ascii_fast() {
+    if !pos_v.is_int() {
         return Value::EMPTY.bits();
     }
     let hb = hay_js.as_bytes();
-    let p = (pos_v.as_int_unchecked().max(0) as usize).min(hb.len());
-    Value::from_bool(fast_find_bytes(&hb[p..], nb).is_some()).bits()
+    if hay_js.is_ascii_fast() {
+        let p = (pos_v.as_int_unchecked().max(0) as usize).min(hb.len());
+        return Value::from_bool(fast_find_bytes(&hb[p..], nb).is_some()).bits();
+    }
+    let pos_u16 = pos_v.as_int_unchecked().max(0) as usize;
+    let (b_pos, s_lo) = vm_ref
+        .utf16_cache
+        .utf16_to_byte_offset(&vm_ref.heap, sid, pos_u16);
+    if s_lo {
+        return Value::EMPTY.bits();
+    }
+    Value::from_bool(fast_find_bytes(&hb[b_pos..], nb).is_some()).bits()
 }
 
 /// Zero-frame C-ABI `String.prototype.search(rx)` for clean built-in RegExps.

@@ -2234,6 +2234,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GenericNot { .. }
             | Op::GenericTypeof { .. }
             | Op::IsTypeof { .. }
+            | Op::IsNumberPred { .. }
             | Op::GenericBitAnd { .. }
             | Op::GenericBitOr { .. }
             | Op::GenericBitXor { .. }
@@ -4645,7 +4646,7 @@ fn try_lower_one_lazy_empty_array(func: &mut TurboFunc) -> bool {
 
             func.blocks[bb.idx()].insts = new_insts;
 
-            let succs: Vec<BlockId> = block_succs(func, bb);
+            let succs = block_succs(func, bb);
             let mut wired: FxHashSet<BlockId> = FxHashSet::default();
             for s in succs {
                 if idf_phi.contains_key(&s) && wired.insert(s) {

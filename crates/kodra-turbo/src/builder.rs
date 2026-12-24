@@ -10,8 +10,8 @@
 //!   with `known_shape` propagation into `this.*` and sound `can_deopt_to_caller` gating.
 
 use crate::ir::{
-    BlockId, DeoptId, DeoptState, FloatCc, IntCc, Op, Repr, ShapeCase, TurboFunc, TypeofTag,
-    ValueId, ValueRange, ValueType,
+    BlockId, DeoptId, DeoptState, FloatCc, IntCc, NumPred, Op, Repr, ShapeCase, TurboFunc,
+    TypeofTag, ValueId, ValueRange, ValueType,
 };
 use kodra_ast::Atom;
 use kodra_bytecode::{Chunk, Constant, Instr, Op as BcOp, PicEntry, PropIc};
@@ -33,7 +33,7 @@ pub const MAX_TURBO_INLINE_CALLEE_OPS: usize = 180;
 
 /// Maximum bytecode ops in a single `Source 0` exact-closure-identity inlined callee
 /// (e.g. schema element validators called inside array loops!).
-pub const MAX_TURBO_INLINE_EXACT_CALLEE_OPS: usize = 300;
+pub const MAX_TURBO_INLINE_EXACT_CALLEE_OPS: usize = 400;
 
 /// Maximum total inlined bytecode ops per root function.
 pub const MAX_TURBO_INLINE_BUDGET: usize = 5000;
@@ -846,8 +846,12 @@ fn compute_handler_frontier_cuts(
     }
 
     // Forward BFS from entry block `bi == 0`, treating cut blocks as sinks.
+    // Require at least one reachable non-cut block to terminate normally (`Return` /
+    // `ReturnUndefined`) so chunks where a `FrontierCut` post-dominates entry (100% deopt!)
+    // are immediately rejected instead of compiling dead native code.
     let mut reachable = vec![false; nb];
     let mut work = Vec::with_capacity(nb);
+    let mut has_normal_return = false;
     reachable[0] = true;
     work.push(0usize);
     while let Some(u) = work.pop() {
@@ -857,12 +861,21 @@ fn compute_handler_frontier_cuts(
         if has_pop_or_end[u] {
             return None;
         }
+        if cfg.block_ends[u] > cfg.leaders[u] {
+            let last_op = ch.code[cfg.block_ends[u] - 1].op;
+            if matches!(last_op, BcOp::Return | BcOp::ReturnUndefined) {
+                has_normal_return = true;
+            }
+        }
         for &v in &cfg.succs[u] {
             if !reachable[v] {
                 reachable[v] = true;
                 work.push(v);
             }
         }
+    }
+    if !has_normal_return {
+        return None;
     }
     Some((cut_bb, reachable, true))
 }
@@ -1175,9 +1188,6 @@ fn resolve_shape_prop(vm: &Vm, shape_id: u32, atom: Atom) -> Option<ResolvedProp
             return None;
         }
         let psh = vm.heap.shapes.get(pobj.shape);
-        if psh.may_have_own_accessor(atom) {
-            return None;
-        }
         if !vm.heap.accessors.is_empty() && vm.heap.accessors.contains_key(&(cur_proto, atom)) {
             return None;
         }
@@ -1349,6 +1359,9 @@ pub struct SsaBuilder<'a> {
     /// Fresh unescaped plain `{}` objects (`Op::NewObject`) across SSA blocks (persists across
     /// internal diamond branches like `...n ? { received: n } : {}` until the object escapes!).
     fresh_plain_objs: FxHashSet<ValueId>,
+    /// True once any `Op::NewObject` has been emitted in this compilation (allows `SetPropGeneric`
+    /// on a `BlockParam` that later simplifies to `NewObject` to keep `fresh_plain = 1`).
+    seen_new_object: bool,
     /// Values proven `typeof v === "bigint"` on entry to single-predecessor blocks.
     block_known_bigints: FxHashMap<BlockId, Vec<ValueId>>,
     /// Values proven `typeof v === "number"` on entry to single-predecessor blocks.
@@ -1463,6 +1476,7 @@ impl<'a> SsaBuilder<'a> {
             vreg_lit_shapes: FxHashMap::default(),
             last_known_shape: FxHashMap::default(),
             fresh_plain_objs: FxHashSet::default(),
+            seen_new_object: false,
             block_known_bigints: FxHashMap::default(),
             block_known_numbers: FxHashMap::default(),
             block_known_strs: FxHashMap::default(),
@@ -1694,7 +1708,6 @@ impl<'a> SsaBuilder<'a> {
         let sym_key = format!("\x01sym:{sym_id}");
         let sym_atom = vm.interner.lookup(&sym_key)?;
         if rsh.lookup(sym_atom).is_some()
-            || rsh.may_have_own_accessor(sym_atom)
             || Self::has_accessor_in_chain(vm, ctor_oid, sym_atom)
         {
             return None;
@@ -1709,7 +1722,6 @@ impl<'a> SsaBuilder<'a> {
         // Verify `rhs.prototype` is an own non-writable data property pointing to `target_proto`!
         let proto_slot = rsh.lookup(kodra_ast::atoms::PROTOTYPE)?;
         if rsh.is_writable(proto_slot)
-            || rsh.may_have_own_accessor(kodra_ast::atoms::PROTOTYPE)
             || Self::has_accessor_in_chain(vm, ctor_oid, kodra_ast::atoms::PROTOTYPE)
         {
             return None;
@@ -4274,11 +4286,14 @@ impl<'a> SsaBuilder<'a> {
                     }
                     if !emitted {
                         let prop_name = self.vm.interner.resolve(ic.atom);
-                        let is_new_obj = self.func.values.get(obj_val.idx()).is_some_and(|vi| {
-                            vi.def_inst != crate::ir::InstId::INVALID
-                                && matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                        let is_new_obj_or_param = self.func.values.get(obj_val.idx()).is_some_and(|vi| {
+                            if vi.def_inst != crate::ir::InstId::INVALID {
+                                matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                            } else {
+                                self.seen_new_object && vi.param_index != u16::MAX
+                            }
                         });
-                        let fresh_plain_cand = is_new_obj
+                        let fresh_plain_cand = is_new_obj_or_param
                             && prop_name != "__proto__"
                             && !prop_name.starts_with("__kodra_priv_")
                             && !prop_name.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -4306,7 +4321,7 @@ impl<'a> SsaBuilder<'a> {
                                 atom: ic.atom,
                                 chunk_idx: chunk_idx as u32,
                                 ic_idx,
-                                fresh_plain: fresh_plain_cand,
+                                fresh_plain: if fresh_plain_cand { 1 } else { 0 },
                             },
                             pc_u32,
                         );
@@ -4669,11 +4684,14 @@ impl<'a> SsaBuilder<'a> {
                         // inline shape-transition IC (`kind == 3`) AND preserving shapes of unrelated
                         // objects when writing onto an unescaped fresh `{}` (`Op::NewObject`)!
                         let prop_name = self.vm.interner.resolve(atom);
-                        let is_new_obj = self.func.values.get(obj.idx()).is_some_and(|vi| {
-                            vi.def_inst != crate::ir::InstId::INVALID
-                                && matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                        let is_new_obj_or_param = self.func.values.get(obj.idx()).is_some_and(|vi| {
+                            if vi.def_inst != crate::ir::InstId::INVALID {
+                                matches!(self.func.insts[vi.def_inst.idx()].op, Op::NewObject)
+                            } else {
+                                self.seen_new_object && vi.param_index != u16::MAX
+                            }
                         });
-                        let fresh_plain_cand = is_new_obj
+                        let fresh_plain_cand = is_new_obj_or_param
                             && prop_name != "__proto__"
                             && !prop_name.starts_with("__kodra_priv_")
                             && !prop_name.as_bytes().first().is_some_and(u8::is_ascii_digit)
@@ -4701,7 +4719,7 @@ impl<'a> SsaBuilder<'a> {
                                 atom,
                                 chunk_idx: chunk_idx as u32,
                                 ic_idx: u16::MAX,
-                                fresh_plain: fresh_plain_cand,
+                                fresh_plain: if fresh_plain_cand { 1 } else { 0 },
                             },
                             pc_u32,
                         );
@@ -4727,6 +4745,7 @@ impl<'a> SsaBuilder<'a> {
                 BcOp::NewObject => {
                     let (_, v) = self.func.push_inst(cur_bb, Op::NewObject, pc_u32);
                     self.fresh_plain_objs.insert(v);
+                    self.seen_new_object = true;
                     env.vregs[ins.dst as usize] = v;
                     env.linked_get_prop.remove(&ins.dst);
                 }
@@ -5277,13 +5296,100 @@ impl<'a> SsaBuilder<'a> {
                             }
                         }
                     } else {
-                        Op::CallJs {
-                            callee,
-                            this_val,
-                            args: arng,
-                            is_method,
+                        let is_self_rec_call = self.inline_depth == 0
+                            && !ch.is_class_ctor
+                            && !ch.is_async
+                            && !ch.is_generator
+                            && ch.upvalues.len() <= 32
+                            && !ch.code.iter().any(|i| i.op == BcOp::LoadThis)
+                            && (self
+                                .vm
+                                .call_feedback
+                                .get(chunk_idx)
+                                .and_then(|v| v.iter().find(|f| f.pc == pc as u32))
+                                .is_some_and(|fb| {
+                                    fb.entries[..(fb.len as usize).min(4)]
+                                        .iter()
+                                        .any(|e| e.callee_chunk == chunk_idx as u32)
+                                })
+                                || ch.name.is_some_and(|sname| {
+                                    callee.is_valid()
+                                        && self.func.values[callee.idx()].def_inst
+                                            != crate::ir::InstId::INVALID
+                                        && matches!(
+                                            self.func.insts
+                                                [self.func.values[callee.idx()].def_inst.idx()]
+                                            .op,
+                                            Op::LoadGlobal { atom, .. } if atom == sname
+                                        )
+                                })
+                                || ch.name.is_some_and(|sname| {
+                                    env.linked_get_prop
+                                        .get(&ins.a)
+                                        .is_some_and(|&(_, atom, _)| atom == sname)
+                                }));
+                        if is_self_rec_call {
+                            Op::CallSelf {
+                                callee,
+                                this_val,
+                                args: arng,
+                            }
+                        } else {
+                            Op::CallJs {
+                                callee,
+                                this_val,
+                                args: arng,
+                                is_method,
+                            }
                         }
                     };
+                    // Pure inline `Number.isInteger`/`isSafeInteger`/`isNaN`/`isFinite` (1 arg):
+                    // emits `GuardExactBits + Op::IsNumberPred + BoxBool` with ZERO C-ABI calls,
+                    // ZERO caller-saved register clobbers, and ZERO heap/shape invalidation!
+                    if arg_vals.len() == 1 && self.can_speculate() && !self.pc_deopted(pc) {
+                        let num_pred_oid = fast_native_oid
+                            .or_else(|| self.known_const_objs.get(&callee).copied());
+                        let num_pred = num_pred_oid.and_then(|oid| {
+                            if oid == self.vm.orig_num_is_integer_oid {
+                                Some((oid, NumPred::IsInteger))
+                            } else if oid == self.vm.orig_num_is_safe_integer_oid {
+                                Some((oid, NumPred::IsSafeInteger))
+                            } else if oid == self.vm.orig_num_is_nan_oid {
+                                Some((oid, NumPred::IsNaN))
+                            } else if oid == self.vm.orig_num_is_finite_oid {
+                                Some((oid, NumPred::IsFinite))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((expected_oid, pred)) = num_pred {
+                            let deopt = self.make_deopt(ch, bc_bb, pc, env);
+                            let expected = Value::from_obj_id(expected_oid).bits();
+                            self.func.push_inst(
+                                cur_bb,
+                                Op::GuardExactBits {
+                                    val: callee,
+                                    expected,
+                                    deopt,
+                                },
+                                pc_u32,
+                            );
+                            let (_, bv) = self.func.push_inst(
+                                cur_bb,
+                                Op::IsNumberPred {
+                                    val: arg_vals[0],
+                                    pred,
+                                },
+                                pc_u32,
+                            );
+                            let (_, boxed) =
+                                self.func.push_inst(cur_bb, Op::BoxBool { val: bv }, pc_u32);
+                            env.vregs[ins.dst as usize] = boxed;
+                            env.linked_get_prop.remove(&ins.dst);
+                            pc += 1;
+                            continue;
+                        }
+                    }
                     // Strictly read-only native builtins (`Set.has`, `Map.get`, `Map.has`, `Array.isArray`,
                     // `Number.is{Integer,SafeInteger,NaN,Finite}`, and String-receiver `charCodeAt` on
                     // coercible primitive index) never mutate heap/shapes when `callee == expected_oid`
@@ -6002,6 +6108,7 @@ impl<'a> SsaBuilder<'a> {
         }
         let (inner, tag, is_eq) = match self.func.insts[cdi.idx()].op {
             Op::IsTypeof { val, tag, negate } => (val, tag, !negate),
+            Op::IsNumberPred { val, .. } => (val, TypeofTag::Number, true),
             _ => return,
         };
         if !matches!(tag, TypeofTag::BigInt | TypeofTag::Number | TypeofTag::String) {
@@ -7419,6 +7526,7 @@ impl<'a> SsaBuilder<'a> {
                                         )
                                         && self.is_fresh_plain_spread_src(src) => {}
                                 Op::CallJs { .. }
+                                | Op::CallSelf { .. }
                                 | Op::CallDirectChunk { .. }
                                 | Op::ConstructJs { .. }
                                 | Op::SetElemGeneric { .. }
@@ -7625,6 +7733,7 @@ impl<'a> SsaBuilder<'a> {
             for &iid in &self.func.blocks[b.idx()].insts {
                 match self.func.insts[iid.idx()].op {
                     Op::CallJs { .. }
+                    | Op::CallSelf { .. }
                     | Op::CallDirectChunk { .. }
                     | Op::ConstructJs { .. }
                     | Op::SetPropGeneric { .. }
