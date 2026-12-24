@@ -11639,6 +11639,319 @@ fn extract_single_bmp_class(ast: &Node, ignore_case: bool) -> Option<SingleBmpCl
     })
 }
 
+/// UTF-8 byte-exact fast matcher for pure-ASCII-delimited or pure-ASCII positive patterns
+/// running on non-ASCII UTF-8 strings (`!s.is_ascii()`).
+///
+/// Every variant is statically proven to match exclusively on valid UTF-8 character boundaries
+/// without any 7-bit `AsciiSet` aliasing (all byte tests check `b < 0x80` or exact ASCII bytes).
+pub(crate) enum Utf8FastRegex {
+    None,
+    /// Pure-ASCII non-empty literal (`num_captures == 0`, `!ignore_case`), e.g. `/""/g`, `/"/g`, `/\r\n/g`.
+    Literal(Box<[u8]>),
+    /// Pure-ASCII positive character class (`num_captures == 0`), optional greedy `+`,
+    /// e.g. `/[.*+?^${}()|[\]\\]/g`, `/[,;\t|]/`, `/\d+/g`.
+    AsciiClass { set: AsciiSet, plus: bool },
+    /// `<open><any*?><close>` or `<open>(<any*?>)<close>` where `<open>` and `<close>` are
+    /// non-empty pure-ASCII literals (`!ignore_case`) and `<any*?>` matches every Unicode scalar
+    /// value (`[^]*?`, `[\s\S]*?`, `[\d\D]*?`, `[\w\W]*?`, or `.*?` with `/s`),
+    /// e.g. `/"([^]*?)"/gm`, `/<!--[\s\S]*?-->/g`, `/\/\*[^]*?\*\//g`.
+    DelimitedLazyAny {
+        open: Box<[u8]>,
+        close: Box<[u8]>,
+        capture_inner: bool,
+    },
+}
+
+#[inline]
+fn find_subslice_swar(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > hay.len() {
+        return None;
+    }
+    let b0 = needle[0];
+    if nlen == 1 {
+        return find_byte_swar(hay, b0);
+    }
+    let blast = needle[nlen - 1];
+    let limit = hay.len() - nlen + 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let rel = find_byte_swar(&hay[pos..limit], b0)?;
+        let hit = pos + rel;
+        if hay[hit + nlen - 1] == blast
+            && (nlen == 2 || hay[hit + 1..hit + nlen - 1] == needle[1..nlen - 1])
+        {
+            return Some(hit);
+        }
+        pos = hit + 1;
+    }
+    None
+}
+
+fn unwrap_noncap_node(mut n: &Node) -> &Node {
+    loop {
+        match n {
+            Node::Group { index: None, body } => n = body,
+            Node::Seq(xs) if xs.len() == 1 => n = &xs[0],
+            _ => return n,
+        }
+    }
+}
+
+fn push_pure_ascii_chars(n: &Node, out: &mut Vec<u8>) -> bool {
+    match n {
+        Node::Char(c) if *c < 0x80 => {
+            out.push(*c as u8);
+            true
+        }
+        Node::Group { index: None, body } => push_pure_ascii_chars(body, out),
+        Node::Seq(xs) => xs.iter().all(|x| push_pure_ascii_chars(x, out)),
+        _ => false,
+    }
+}
+
+fn is_unconditional_any_char_node(n: &Node, dot_all: bool) -> bool {
+    match unwrap_noncap_node(n) {
+        Node::Dot => dot_all,
+        Node::CharClass(cc) => {
+            if cc.negated && cc.items.is_empty() {
+                return true;
+            }
+            if !cc.negated && cc.items.len() == 2 {
+                let a = cc.items[0];
+                let b = cc.items[1];
+                return matches!(
+                    (a, b),
+                    (ClassItem::Space(true), ClassItem::Space(false))
+                        | (ClassItem::Space(false), ClassItem::Space(true))
+                        | (ClassItem::Digit(true), ClassItem::Digit(false))
+                        | (ClassItem::Digit(false), ClassItem::Digit(true))
+                        | (ClassItem::Word(true), ClassItem::Word(false))
+                        | (ClassItem::Word(false), ClassItem::Word(true))
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_lazy_star_any_node(n: &Node, dot_all: bool) -> bool {
+    match unwrap_noncap_node(n) {
+        Node::Repeat {
+            body,
+            min: 0,
+            max: None,
+            greedy: false,
+            ..
+        } => is_unconditional_any_char_node(body, dot_all),
+        _ => false,
+    }
+}
+
+fn extract_utf8_fast_regex(ast: &Node, flags: RegExpFlags, num_captures: usize) -> Utf8FastRegex {
+    let is_uni = flags.unicode || flags.unicode_sets;
+    let root = unwrap_noncap_node(ast);
+
+    // 1. Pure-ASCII literal (`!ignore_case`, `num_captures == 0`)
+    if !flags.ignore_case && num_captures == 0 {
+        let mut lit = Vec::new();
+        if push_pure_ascii_chars(root, &mut lit) && !lit.is_empty() {
+            return Utf8FastRegex::Literal(lit.into_boxed_slice());
+        }
+    }
+
+    // 2. `<open><any*?><close>` or `<open>(<any*?>)<close>` (`!ignore_case`, `num_captures <= 1`)
+    if !flags.ignore_case && num_captures <= 1 {
+        if let Node::Seq(items) = root {
+            if items.len() >= 3 {
+                // Find the unique middle lazy-any item (or sole capture group wrapping lazy-any)
+                let mut mid_idx: Option<(usize, bool)> = None;
+                let mut ok_shape = true;
+                for (idx, item) in items.iter().enumerate() {
+                    let u = unwrap_noncap_node(item);
+                    if is_lazy_star_any_node(u, flags.dot_all) && num_captures == 0 {
+                        if mid_idx.is_some() {
+                            ok_shape = false;
+                            break;
+                        }
+                        mid_idx = Some((idx, false));
+                    } else if let Node::Group {
+                        index: Some(1),
+                        body,
+                    } = u
+                    {
+                        if num_captures == 1 && is_lazy_star_any_node(body, flags.dot_all) {
+                            if mid_idx.is_some() {
+                                ok_shape = false;
+                                break;
+                            }
+                            mid_idx = Some((idx, true));
+                        } else {
+                            ok_shape = false;
+                            break;
+                        }
+                    }
+                }
+                if ok_shape {
+                    if let Some((mid, cap_inner)) = mid_idx {
+                        if mid > 0 && mid + 1 < items.len() {
+                            let mut open = Vec::new();
+                            let mut close = Vec::new();
+                            let open_ok =
+                                items[..mid].iter().all(|x| push_pure_ascii_chars(x, &mut open));
+                            let close_ok = items[mid + 1..]
+                                .iter()
+                                .all(|x| push_pure_ascii_chars(x, &mut close));
+                            if open_ok && close_ok && !open.is_empty() && !close.is_empty() {
+                                return Utf8FastRegex::DelimitedLazyAny {
+                                    open: open.into_boxed_slice(),
+                                    close: close.into_boxed_slice(),
+                                    capture_inner: cap_inner,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pure-ASCII positive character class (with optional greedy `+`), `num_captures == 0`
+    if num_captures == 0 {
+        let (inner, plus) = match root {
+            Node::Repeat {
+                body,
+                min: 1,
+                max: None,
+                greedy: true,
+                ..
+            } => (unwrap_noncap_node(body), true),
+            other => (other, false),
+        };
+        let ic = flags.ignore_case;
+        let iu = ic && is_uni;
+        let has_iu_fold_hazard = |c: u32| -> bool {
+            iu && matches!(c, 0x53 | 0x73 | 0x4B | 0x6B) // 'S', 's' <-> 'ſ'; 'K', 'k' <-> 'K'
+        };
+        match inner {
+            Node::BuiltinClass(ClassItem::Digit(true)) => {
+                return Utf8FastRegex::AsciiClass {
+                    set: AsciiSet::DIGITS,
+                    plus,
+                };
+            }
+            Node::BuiltinClass(ClassItem::Word(true)) if !iu => {
+                return Utf8FastRegex::AsciiClass {
+                    set: AsciiSet::WORD,
+                    plus,
+                };
+            }
+            Node::CharClass(cc) if !cc.negated && !cc.items.is_empty() => {
+                let mut set = AsciiSet::EMPTY;
+                let mut all_pure_ascii = true;
+                for &it in &cc.items {
+                    match it {
+                        ClassItem::Single(c) if c < 0x80 && !has_iu_fold_hazard(c) => {
+                            set = set.union(AsciiSet::from_char(c, ic, is_uni));
+                        }
+                        ClassItem::Range(lo, hi)
+                            if lo <= hi && hi < 0x80 && !(lo..=hi).any(has_iu_fold_hazard) =>
+                        {
+                            for c in lo..=hi {
+                                set = set.union(AsciiSet::from_char(c, ic, is_uni));
+                            }
+                        }
+                        ClassItem::Digit(true) => {
+                            set = set.union(AsciiSet::DIGITS);
+                        }
+                        ClassItem::Word(true) if !iu => {
+                            set = set.union(AsciiSet::WORD);
+                        }
+                        _ => {
+                            all_pure_ascii = false;
+                            break;
+                        }
+                    }
+                }
+                if all_pure_ascii && set != AsciiSet::EMPTY {
+                    return Utf8FastRegex::AsciiClass { set, plus };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Utf8FastRegex::None
+}
+
+#[inline]
+fn count_utf16_in_utf8_prefix(bytes: &[u8]) -> usize {
+    let mut u16_len = 0usize;
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b = unsafe { *bytes.get_unchecked(i) };
+        if b < 0x80 {
+            u16_len += 1;
+            i += 1;
+        } else if b < 0xE0 {
+            u16_len += 1;
+            i += 2;
+        } else if b < 0xF0 {
+            u16_len += 1;
+            i += 3;
+        } else {
+            u16_len += 2;
+            i += 4;
+        }
+    }
+    u16_len
+}
+
+/// Convert UTF-16 code unit offset `start_u16` in valid UTF-8 `src` to `(byte_offset, is_low_surrogate)`.
+/// Returns `None` iff `start_u16 > utf16_len(src)`.
+#[inline]
+fn utf16_to_utf8_byte_pos(src: &str, start_u16: usize) -> Option<(usize, bool)> {
+    if start_u16 == 0 {
+        return Some((0, false));
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut u16_pos = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        if u16_pos == start_u16 {
+            return Some((i, false));
+        }
+        let b = unsafe { *bytes.get_unchecked(i) };
+        if b < 0x80 {
+            u16_pos += 1;
+            i += 1;
+        } else if b < 0xE0 {
+            u16_pos += 1;
+            i += 2;
+        } else if b < 0xF0 {
+            u16_pos += 1;
+            i += 3;
+        } else {
+            if u16_pos + 1 == start_u16 {
+                return Some((i, true));
+            }
+            u16_pos += 2;
+            i += 4;
+        }
+    }
+    if u16_pos == start_u16 {
+        Some((len, false))
+    } else {
+        None
+    }
+}
+
 // ============================================================================
 // CompiledRegex (Rc-backed, Cached, Deref to CompiledRegexInner)
 // ============================================================================
@@ -12174,6 +12487,9 @@ pub struct CompiledRegexInner {
     /// Optional fast single-char BMP class table (e.g. `/[\u0300-\u036f]/g`, `/[áàâã...]/g`)
     /// enabling zero-Match-Array single-pass UTF-8 string & callback replacements!
     pub single_bmp_class: Option<SingleBmpClass>,
+    /// UTF-8 byte-exact fast matcher for pure-ASCII literals, positive ASCII classes, and
+    /// ASCII-delimited lazy-any spans (`/"([^]*?)"/gm`, `/""/g`, etc.) on non-ASCII strings.
+    pub(crate) utf8_fast: Utf8FastRegex,
     has_named: bool,
     pub(crate) force_unicode_engine: bool,
     /// Flat static ASCII Trie for anchored literal-alternation patterns (`^(?:lit1|lit2|...)$`).
@@ -12483,6 +12799,7 @@ impl CompiledRegex {
         let requires_non_ascii =
             node_requires_non_ascii(&ast, flags.ignore_case, is_unicode, flags.unicode_sets);
         let single_bmp_class = extract_single_bmp_class(&ast, flags.ignore_case);
+        let utf8_fast = extract_utf8_fast_regex(&ast, flags, num_captures);
         let (ast_needs_follow_spec, ast_has_backrefs) = ast_analyze_compile_needs(&ast);
         // 1. Compile ASCII fast bytecode + peephole superinstruction fusion
         let mut ascii_comp = AsciiCompiler::new(
@@ -12623,6 +12940,7 @@ impl CompiledRegex {
             unique_named_groups,
             requires_non_ascii,
             single_bmp_class,
+            utf8_fast,
             has_named,
             force_unicode_engine,
             ascii_trie,
@@ -12729,6 +13047,258 @@ impl CompiledRegexInner {
         self.find_units(&units, start_pos, sticky)
     }
 
+    #[inline(always)]
+    pub fn has_utf8_fast(&self) -> bool {
+        !matches!(self.utf8_fast, Utf8FastRegex::None)
+    }
+
+    /// Ultra-fast inline O(1) rejection for ASCII haystacks before entering `find_ascii_bounds_*`.
+    #[inline(always)]
+    pub fn quick_reject_ascii(&self, bytes: &[u8], start_pos: usize, sticky: bool) -> bool {
+        if self.requires_non_ascii || start_pos > bytes.len() {
+            return true;
+        }
+        if !self.force_unicode_engine {
+            if matches!(self.prefilter, Prefilter::AnchoredStart) {
+                return start_pos != 0 || self.start_guard_rejects(bytes, 0);
+            }
+            if sticky && self.start_guard_rejects(bytes, start_pos) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ultra-fast inline O(1) rejection on non-ASCII UTF-8 bytes (`!src.is_ascii()`):
+    /// safely checks ASCII start-of-string bytes `< 0x80` against `start_guard_first`/`second`
+    /// without building `InputText` or `Vec<u32>`.
+    #[inline(always)]
+    pub fn quick_reject_non_ascii_bytes(&self, bytes: &[u8], start_u16: usize) -> bool {
+        if self.ascii_trie.is_some() && !(self.flags.ignore_case && self.is_unicode_mode()) {
+            return true;
+        }
+        if !self.force_unicode_engine && matches!(self.prefilter, Prefilter::AnchoredStart) {
+            if start_u16 != 0 {
+                return true;
+            }
+            if self.has_start_guard {
+                if bytes.is_empty() {
+                    return !self.start_guard_allow_eof;
+                }
+                let b0 = bytes[0];
+                if b0 < 0x80 {
+                    if !self.start_guard_first.contains(b0) {
+                        return true;
+                    }
+                    if self.has_second_guard {
+                        if bytes.len() < 2 {
+                            return true;
+                        }
+                        let b1 = bytes[1];
+                        if b1 < 0x80 && !self.start_guard_second.contains(b1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Execute `self.utf8_fast` directly on valid UTF-8 `bytes` starting at `start_byte`
+    /// (with `at_low_surrogate = true` if `lastIndex` pointed to the low surrogate of a 4-byte UTF-8 char).
+    ///
+    /// Returns:
+    /// - `None` if `self.utf8_fast` is `Utf8FastRegex::None` (caller must use full Unicode/UTF-16 engine).
+    /// - `Some(None)` if `self.utf8_fast` handled the regex and no match exists.
+    /// - `Some(Some((ms_byte, me_byte)))` on match, writing `cap1_out` if `num_captures == 1`.
+    #[inline]
+    pub fn find_utf8_fast_bytes(
+        &self,
+        bytes: &[u8],
+        start_byte: usize,
+        at_low_surrogate: bool,
+        sticky: bool,
+        cap1_out: &mut Option<(usize, usize)>,
+    ) -> Option<Option<(usize, usize)>> {
+        *cap1_out = None;
+        let eff_start = if at_low_surrogate {
+            if sticky {
+                return match self.utf8_fast {
+                    Utf8FastRegex::None => None,
+                    _ => Some(None),
+                };
+            }
+            start_byte.saturating_add(4)
+        } else {
+            start_byte
+        };
+        match self.utf8_fast {
+            Utf8FastRegex::None => None,
+            Utf8FastRegex::Literal(ref lit) => {
+                if eff_start > bytes.len() || bytes.len() - eff_start < lit.len() {
+                    return Some(None);
+                }
+                if sticky {
+                    if &bytes[eff_start..eff_start + lit.len()] == &lit[..] {
+                        Some(Some((eff_start, eff_start + lit.len())))
+                    } else {
+                        Some(None)
+                    }
+                } else {
+                    match find_subslice_swar(&bytes[eff_start..], lit) {
+                        Some(rel) => {
+                            let ms = eff_start + rel;
+                            Some(Some((ms, ms + lit.len())))
+                        }
+                        None => Some(None),
+                    }
+                }
+            }
+            Utf8FastRegex::AsciiClass { set, plus } => {
+                let len = bytes.len();
+                if eff_start >= len {
+                    return Some(None);
+                }
+                if sticky {
+                    let b = bytes[eff_start];
+                    if b >= 0x80 || !set.contains(b) {
+                        return Some(None);
+                    }
+                    let mut me = eff_start + 1;
+                    if plus {
+                        while me < len {
+                            let nb = bytes[me];
+                            if nb >= 0x80 || !set.contains(nb) {
+                                break;
+                            }
+                            me += 1;
+                        }
+                    }
+                    Some(Some((eff_start, me)))
+                } else {
+                    let mut i = eff_start;
+                    while i < len {
+                        let b = bytes[i];
+                        if b < 0x80 && set.contains(b) {
+                            let ms = i;
+                            let mut me = i + 1;
+                            if plus {
+                                while me < len {
+                                    let nb = bytes[me];
+                                    if nb >= 0x80 || !set.contains(nb) {
+                                        break;
+                                    }
+                                    me += 1;
+                                }
+                            }
+                            return Some(Some((ms, me)));
+                        }
+                        i += 1;
+                    }
+                    Some(None)
+                }
+            }
+            Utf8FastRegex::DelimitedLazyAny {
+                ref open,
+                ref close,
+                capture_inner,
+            } => {
+                let len = bytes.len();
+                let min_need = open.len() + close.len();
+                if eff_start > len || len - eff_start < min_need {
+                    return Some(None);
+                }
+                let ms = if sticky {
+                    if &bytes[eff_start..eff_start + open.len()] != &open[..] {
+                        return Some(None);
+                    }
+                    eff_start
+                } else {
+                    let Some(rel_open) = find_subslice_swar(&bytes[eff_start..], open) else {
+                        return Some(None);
+                    };
+                    eff_start + rel_open
+                };
+                let inner_s = ms + open.len();
+                let Some(rel_close) = find_subslice_swar(&bytes[inner_s..], close) else {
+                    return Some(None);
+                };
+                let inner_e = inner_s + rel_close;
+                let me = inner_e + close.len();
+                if capture_inner {
+                    *cap1_out = Some((inner_s, inner_e));
+                }
+                Some(Some((ms, me)))
+            }
+        }
+    }
+
+    /// Single-pass UTF-8 replacement for `self.utf8_fast` when `repl` has no `$` substitutions!
+    /// Returns:
+    /// - `None` if `!self.has_utf8_fast()`
+    /// - `Some(Err(overflow_len))` if output exceeds `budget`
+    /// - `Some(Ok(None))` if zero matches occurred (caller resets `lastIndex` if needed & returns `arg0`)
+    /// - `Some(Ok(Some((out_string, last_match_end_byte))))` if >= 1 match occurred
+    pub fn replace_utf8_fast_no_dollar(
+        &self,
+        s: &str,
+        start_byte: usize,
+        at_low_surrogate: bool,
+        repl: &str,
+        budget: usize,
+    ) -> Option<Result<Option<(String, usize)>, usize>> {
+        if !self.has_utf8_fast() {
+            return None;
+        }
+        let bytes = s.as_bytes();
+        let global = self.flags.global;
+        let sticky = self.flags.sticky;
+        let mut cap1 = None;
+        let first = self.find_utf8_fast_bytes(bytes, start_byte, at_low_surrogate, sticky, &mut cap1)?;
+        let Some((mut ms, mut me)) = first else {
+            return Some(Ok(None));
+        };
+        let init_cap = if repl.len() <= (me - ms) {
+            s.len()
+        } else {
+            s.len().saturating_add(repl.len() * 4).min(budget)
+        };
+        let mut out = String::with_capacity(init_cap);
+        let mut cursor = 0usize;
+        let mut last_end: usize;
+        loop {
+            let next_len = out
+                .len()
+                .saturating_add(ms - cursor)
+                .saturating_add(repl.len());
+            if next_len > budget {
+                return Some(Err(next_len));
+            }
+            out.push_str(&s[cursor..ms]);
+            out.push_str(repl);
+            cursor = me;
+            last_end = me;
+            if !global {
+                break;
+            }
+            // All `Utf8FastRegex` variants consume >= 1 byte (`me > ms`), so `cursor` strictly advances.
+            match self.find_utf8_fast_bytes(bytes, cursor, false, sticky, &mut cap1) {
+                Some(Some((nms, nme))) => {
+                    ms = nms;
+                    me = nme;
+                }
+                _ => break,
+            }
+        }
+        let final_len = out.len().saturating_add(s.len() - cursor);
+        if final_len > budget {
+            return Some(Err(final_len));
+        }
+        out.push_str(&s[cursor..]);
+        Some(Ok(Some((out, last_end))))
+    }
+
     /// Zero-allocation test directly on `&str` (works for BOTH ASCII and Unicode!).
     #[inline]
     pub fn test_str(&self, src: &str, start_u16: usize, sticky: bool) -> Option<(usize, usize)> {
@@ -12737,6 +13307,31 @@ impl CompiledRegexInner {
                 return None;
             }
             return self.find_ascii_bounds(src.as_bytes(), start_u16, sticky);
+        }
+        let bytes = src.as_bytes();
+        if self.quick_reject_non_ascii_bytes(bytes, start_u16) {
+            return None;
+        }
+        if self.has_utf8_fast() {
+            let (b_start, s_lo) = utf16_to_utf8_byte_pos(src, start_u16)?;
+            let mut cap1 = None;
+            if let Some(res) = self.find_utf8_fast_bytes(bytes, b_start, s_lo, sticky, &mut cap1) {
+                return res.map(|(ms, me)| {
+                    let base_u16 = if s_lo {
+                        start_u16 + 1 + count_utf16_in_utf8_prefix(&bytes[b_start + 4..ms])
+                    } else {
+                        start_u16 + count_utf16_in_utf8_prefix(&bytes[b_start..ms])
+                    };
+                    // Every `Utf8FastRegex` match except `DelimitedLazyAny` is pure ASCII (`1 byte == 1 u16`).
+                    let span_u16 = match self.utf8_fast {
+                        Utf8FastRegex::DelimitedLazyAny { .. } => {
+                            count_utf16_in_utf8_prefix(&bytes[ms..me])
+                        }
+                        _ => me - ms,
+                    };
+                    (base_u16, base_u16 + span_u16)
+                });
+            }
         }
         let uni = self.is_unicode_mode();
         if self.ascii_trie.is_some() && !(self.flags.ignore_case && uni) {
@@ -13867,6 +14462,15 @@ impl CompiledRegexInner {
         if self.requires_non_ascii || start_pos > bytes.len() {
             return None;
         }
+        if !self.force_unicode_engine {
+            if matches!(self.prefilter, Prefilter::AnchoredStart) {
+                if start_pos != 0 || self.start_guard_rejects(bytes, 0) {
+                    return None;
+                }
+            } else if sticky && self.start_guard_rejects(bytes, start_pos) {
+                return None;
+            }
+        }
         if enforced_limit == 0 {
             if let Some(direct) = self.direct_fast.try_match_bounds(bytes, start_pos, sticky) {
                 return direct;
@@ -13878,13 +14482,6 @@ impl CompiledRegexInner {
         if self.force_unicode_engine {
             let m = self.find_ascii_via_unicode(bytes, start_pos, sticky)?;
             return Some((m.start, m.end));
-        }
-        if matches!(self.prefilter, Prefilter::AnchoredStart) {
-            if start_pos != 0 || self.start_guard_rejects(bytes, 0) {
-                return None;
-            }
-        } else if sticky && self.start_guard_rejects(bytes, start_pos) {
-            return None;
         }
         if let Some(ref re_sharp) = self.resharp {
             if enforced_limit == 0
