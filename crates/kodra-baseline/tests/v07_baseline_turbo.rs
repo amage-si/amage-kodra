@@ -492,7 +492,7 @@ fn inline_ascii_str_indexing_and_set_elem_str_ic() {
                     getIdx(sSlice, 0) + getIdx(sSlice, 61),
                     getIdx(sUtfShort, 3),
                     getIdx(sUtf24TailAscii, 0) + getIdx(sUtf24TailAscii, 1),
-                    getIdx(sUtfHeap, 15)
+                    getIdx(sUtfHeap, 30)
                 ].join("|");
 
                 // 2. 3-way SetElem IC for Plain[str] = val (transitions + overwrites + GC rooting!)

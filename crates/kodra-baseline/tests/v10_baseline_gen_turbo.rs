@@ -717,8 +717,8 @@ fn direct_jit_gen_entries_ptr_bypasses_tls_and_preserves_pipeline_and_yield_star
     // Bump `ic_valid_epoch` so `FusedCalleeSlot` for `NumDelegator.leafNum` resolves freshly
     // through `vm.jit_gen_entries_ptr[leaf_num_chunk]` (picking up our trampoline)!
     jvm.ic_valid_epoch = jvm.ic_valid_epoch.wrapping_add(1);
-    jvm.jit_gen_entries_ptr = raw_table.as_ptr();
-    jvm.jit_gen_entries_len = raw_table.len();
+    let saved_gen_raw_ptrs = std::mem::replace(&mut jvm.jit_gen_raw_ptrs, raw_table);
+    jvm.sync_jit_ptrs();
     jvm.jit_depth = 1;
 
     let pipe_arg = [pipe_val.bits()];
@@ -729,10 +729,6 @@ fn direct_jit_gen_entries_ptr_bypasses_tls_and_preserves_pipeline_and_yield_star
         1,
     ));
 
-    // Re-arm `jit_gen_entries_ptr` before `direct_num` (early return in `takeGen` invokes
-    // `baseline_iter_close` -> `sync_jit_ptrs()`, which resets to empty `jit_gen_raw_ptrs` pre-W1-C).
-    jvm.jit_gen_entries_ptr = raw_table.as_ptr();
-    jvm.jit_gen_entries_len = raw_table.len();
     let num_arg = [num_gen_val.bits()];
     let direct_num = Value::from_bits(drain_fn(
         &mut jvm as *mut Vm,
@@ -742,8 +738,8 @@ fn direct_jit_gen_entries_ptr_bypasses_tls_and_preserves_pipeline_and_yield_star
     ));
 
     jvm.jit_depth = 0;
-    jvm.jit_gen_entries_ptr = std::ptr::null();
-    jvm.jit_gen_entries_len = 0;
+    jvm.jit_gen_raw_ptrs = saved_gen_raw_ptrs;
+    jvm.sync_jit_ptrs();
 
     assert_eq!(
         direct_pipe, expected_pipe,

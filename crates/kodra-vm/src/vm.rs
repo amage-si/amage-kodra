@@ -951,7 +951,7 @@ pub struct Vm {
     /// eliminating TLS/Mutex lookup in `lookup_gen_entry_fast` and enabling JIT-to-JIT generator resume.
     pub jit_gen_entries_ptr: *const usize,
     pub jit_gen_entries_len: usize,
-    pub(crate) jit_gen_raw_ptrs: Vec<usize>,
+    pub jit_gen_raw_ptrs: Vec<usize>,
     // v1.0 W1-C O(1) pre-cached built-in native OIDs (strictly at VERY END of Vm; offsets 0..=72 NEVER move!).
     pub orig_fn_call_oid: u32,
     pub orig_num_is_integer_oid: u32,
@@ -7320,11 +7320,8 @@ impl Vm {
                         }
                         return Ok(Value::UNDEFINED);
                     }
-                    let s = js.as_str();
-                    if let Some(ch) = s.chars().nth(u) {
-                        let mut buf = [0u8; 4];
-                        let cs = ch.encode_utf8(&mut buf);
-                        return Ok(Value::from_str_id(self.heap.alloc_str(cs)));
+                    if let Some(ch_val) = crate::builtins::utf16_char_at_sid(self, sid, u) {
+                        return Ok(ch_val);
                     }
                 }
                 return Ok(Value::UNDEFINED);
@@ -7358,11 +7355,8 @@ impl Vm {
                     }
                     return Ok(Value::UNDEFINED);
                 }
-                let s = js.as_str();
-                if let Some(ch) = s.chars().nth(u) {
-                    let mut buf = [0u8; 4];
-                    let cs = ch.encode_utf8(&mut buf);
-                    return Ok(Value::from_str_id(self.heap.alloc_str(cs)));
+                if let Some(ch_val) = crate::builtins::utf16_char_at_sid(self, sid, u) {
+                    return Ok(ch_val);
                 }
                 let fallback_atom = if let Some(ksid) = key_val.as_str_id() {
                     self.str_id_to_atom(ksid)
