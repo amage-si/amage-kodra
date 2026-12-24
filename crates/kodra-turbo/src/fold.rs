@@ -12,7 +12,10 @@
 //!   `I32ToF64`, `F64ToI32`, `TruncToI32`, `ToBool`, `StrictEqConstI32`, `GenericNot`).
 //! - Constant & identical-target `Op::Branch` -> `Op::Jump` folding.
 
-use crate::ir::{BlockId, FloatCc, Inst, InstId, IntCc, Op, Repr, TurboFunc, TypeofTag, ValueId, ValueInfo, ValueType};
+use crate::ir::{
+    BlockId, FloatCc, Inst, InstId, IntCc, NumPred, Op, Repr, TurboFunc, TypeofTag, ValueId,
+    ValueInfo, ValueType,
+};
 use crate::verify::{compute_domtree, dominates};
 use kodra_vm::{Value, TAG_INT};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -868,6 +871,81 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                     }
                     _ => FoldAction::None,
                 },
+                Op::IsNumberPred { val, pred } => {
+                    let known = match def_op(func, val) {
+                        Some(Op::BoxI32 { .. } | Op::UshrI32ToVal { .. }) => Some(match pred {
+                            NumPred::IsInteger | NumPred::IsSafeInteger | NumPred::IsFinite => true,
+                            NumPred::IsNaN => false,
+                        }),
+                        Some(Op::BoxF64 { val: fv }) => const_f64(func, fv).map(|f| match pred {
+                            NumPred::IsFinite => f.is_finite(),
+                            NumPred::IsNaN => f.is_nan(),
+                            NumPred::IsInteger => f.is_finite() && f.trunc() == f,
+                            NumPred::IsSafeInteger => {
+                                f.is_finite()
+                                    && f.trunc() == f
+                                    && f.abs() <= 9_007_199_254_740_991.0
+                            }
+                        }),
+                        Some(Op::ConstTagged(bits)) => {
+                            let tv = Value::from_bits(bits);
+                            if tv.as_int().is_some() {
+                                Some(!matches!(pred, NumPred::IsNaN))
+                            } else if let Some(f) = tv.as_f64() {
+                                Some(match pred {
+                                    NumPred::IsFinite => f.is_finite(),
+                                    NumPred::IsNaN => f.is_nan(),
+                                    NumPred::IsInteger => f.is_finite() && f.trunc() == f,
+                                    NumPred::IsSafeInteger => {
+                                        f.is_finite()
+                                            && f.trunc() == f
+                                            && f.abs() <= 9_007_199_254_740_991.0
+                                    }
+                                })
+                            } else {
+                                Some(false)
+                            }
+                        }
+                        Some(
+                            Op::BoxBool { .. }
+                            | Op::LoadConstStr { .. }
+                            | Op::ConcatStr { .. }
+                            | Op::GenericTypeof { .. }
+                            | Op::GenericNot { .. }
+                            | Op::GenericEq { .. }
+                            | Op::GenericNeq { .. }
+                            | Op::GenericStrictEq { .. }
+                            | Op::GenericStrictNeq { .. }
+                            | Op::GenericLt { .. }
+                            | Op::GenericLte { .. }
+                            | Op::GenericGt { .. }
+                            | Op::GenericGte { .. }
+                            | Op::GenericIn { .. }
+                            | Op::GenericInstanceof { .. }
+                            | Op::NewObject
+                            | Op::NewObjectLiteral { .. }
+                            | Op::NewEmptyArray
+                            | Op::NewArray { .. }
+                            | Op::CreateClosure { .. }
+                            | Op::NewRegExp { .. },
+                        ) => Some(false),
+                        _ => match func.values[val.idx()].ty {
+                            ValueType::Int32 => Some(!matches!(pred, NumPred::IsNaN)),
+                            ValueType::Undefined
+                            | ValueType::Null
+                            | ValueType::Bool
+                            | ValueType::String
+                            | ValueType::Object
+                            | ValueType::PlainShape(_)
+                            | ValueType::DenseArray => Some(false),
+                            ValueType::Number | ValueType::Any => None,
+                        },
+                    };
+                    match known {
+                        Some(b) => FoldAction::RewriteOp(Op::ConstBool(b)),
+                        None => FoldAction::None,
+                    }
+                }
                 Op::IsTypeof { val, tag, negate } => {
                     let known_tag = match func.values[val.idx()].ty {
                         ValueType::Undefined => Some(TypeofTag::Undefined),
