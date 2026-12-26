@@ -822,3 +822,48 @@ fn test_local_self_assign_spread_array_object_class_update_no_clobber() {
         "local self-assignment must never clobber dst before reading RHS subexpressions"
     );
 }
+
+// ============================================================================
+// P0-11: BigInt fused MulMod `(a * b) % m` must still reduce `% m` when a or b is 1n
+// ============================================================================
+
+#[test]
+fn test_bigint_mul_mod_by_one_still_reduces_modulo() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval(
+            r#"
+            function mulmod(a, b, m) {
+                return (a * b) % m;
+            }
+            const big = (1n << 80n) + 7n;
+            const bigMod = 97n;
+            const expectedBig = big % bigMod;
+            let ok = true;
+            for (let i = 0; i < 200; i++) {
+                const one = i % 2 === 0 ? 1n : (2n - 1n);
+                if (mulmod(10n, one, 3n) !== 1n) { ok = false; break; }
+                if (mulmod(one, 10n, 3n) !== 1n) { ok = false; break; }
+                if (mulmod(-10n, one, 3n) !== -1n) { ok = false; break; }
+                if (mulmod(one, -10n, 3n) !== -1n) { ok = false; break; }
+                if (mulmod(10n, one, -3n) !== 1n) { ok = false; break; }
+                if (mulmod(one, 10n, -3n) !== 1n) { ok = false; break; }
+                if (mulmod(3n, one, 3n) !== 0n) { ok = false; break; }
+                if (mulmod(one, 3n, 3n) !== 0n) { ok = false; break; }
+                if (mulmod(big, one, bigMod) !== expectedBig) { ok = false; break; }
+                if (mulmod(one, big, bigMod) !== expectedBig) { ok = false; break; }
+                // Division by zero must still throw RangeError even when one operand is 1n
+                let threw = false;
+                try { mulmod(10n, one, 0n); } catch (e) { threw = e instanceof RangeError; }
+                if (!threw) { ok = false; break; }
+            }
+            ok
+            "#,
+        )
+        .expect("bigint mulmod eval failed");
+    assert_eq!(
+        res.as_bool(),
+        Some(true),
+        "fused BigInt (a * b) % m must reduce modulo m even when a === 1n or b === 1n"
+    );
+}

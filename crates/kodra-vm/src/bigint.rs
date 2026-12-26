@@ -3672,12 +3672,12 @@ pub(crate) fn bigint_mul_mod_ids(
     if bid == vm.heap.bigint_one_id
         || (!b_neg && b_len == 1 && vm.heap.bigints[bid as usize].limbs[0] == 1)
     {
-        return Ok(Value::from_bigint_id(aid));
+        return bigint_mod_ids(vm, aid, mid);
     }
     if aid == vm.heap.bigint_one_id
         || (!a_neg && a_len == 1 && vm.heap.bigints[aid as usize].limbs[0] == 1)
     {
-        return Ok(Value::from_bigint_id(bid));
+        return bigint_mod_ids(vm, bid, mid);
     }
     if a_len <= 8
         && b_len <= 8
