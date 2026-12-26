@@ -20736,6 +20736,11 @@ pub fn fast_map_has(vm: &Vm, mid: usize, key: Value) -> bool {
 /// and indexed `FxHashMap` mode.
 #[inline(always)]
 pub fn fast_map_set(vm: &mut Vm, mid: usize, key: Value, val: Value) {
+    crate::heap::Heap::track_map_resize(vm, mid, |vm| fast_map_set_untracked(vm, mid, key, val))
+}
+
+#[inline(always)]
+fn fast_map_set_untracked(vm: &mut Vm, mid: usize, key: Value, val: Value) {
     let key = canonicalize_zero(key);
     if vm.heap.maps[mid].index.is_empty() {
         if let Some(idx) = map_find_linear_idx(&vm.heap, mid, key) {
@@ -20781,6 +20786,11 @@ pub fn fast_map_set(vm: &mut Vm, mid: usize, key: Value, val: Value) {
 /// Fast direct `Map.prototype.delete` helper supporting both linear and indexed modes.
 #[inline]
 pub(crate) fn fast_map_delete(vm: &mut Vm, mid: usize, key: Value) -> bool {
+    crate::heap::Heap::track_map_resize(vm, mid, |vm| fast_map_delete_untracked(vm, mid, key))
+}
+
+#[inline(always)]
+fn fast_map_delete_untracked(vm: &mut Vm, mid: usize, key: Value) -> bool {
     if vm.heap.maps[mid].live_count == 0 {
         return false;
     }
@@ -20822,6 +20832,11 @@ pub fn fast_set_has(vm: &Vm, sid: usize, val: Value) -> bool {
 /// and indexed `FxHashMap` mode.
 #[inline(always)]
 pub fn fast_set_add(vm: &mut Vm, sid: usize, val: Value) {
+    crate::heap::Heap::track_set_resize(vm, sid, |vm| fast_set_add_untracked(vm, sid, val))
+}
+
+#[inline(always)]
+fn fast_set_add_untracked(vm: &mut Vm, sid: usize, val: Value) {
     let val = canonicalize_zero(val);
     if vm.heap.sets[sid].index.is_empty() {
         if set_find_linear_idx(&vm.heap, sid, val).is_some() {
@@ -20860,6 +20875,11 @@ pub fn fast_set_add(vm: &mut Vm, sid: usize, val: Value) {
 /// Fast direct `Set.prototype.delete` helper supporting both linear and indexed modes.
 #[inline]
 pub(crate) fn fast_set_delete(vm: &mut Vm, sid: usize, val: Value) -> bool {
+    crate::heap::Heap::track_set_resize(vm, sid, |vm| fast_set_delete_untracked(vm, sid, val))
+}
+
+#[inline(always)]
+fn fast_set_delete_untracked(vm: &mut Vm, sid: usize, val: Value) -> bool {
     if vm.heap.sets[sid].live_count == 0 {
         return false;
     }
@@ -21094,10 +21114,12 @@ fn map_delete(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 
 fn map_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let mid = get_map_id(vm, this)?;
-    let m = &mut vm.heap.maps[mid];
-    m.entries.clear();
-    m.index.clear();
-    m.live_count = 0;
+    crate::heap::Heap::track_map_resize(vm, mid, |vm| {
+        let m = &mut vm.heap.maps[mid];
+        m.entries.clear();
+        m.index.clear();
+        m.live_count = 0;
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -21377,10 +21399,12 @@ fn set_delete(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 
 fn set_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let sid = get_set_id(vm, this)?;
-    let s = &mut vm.heap.sets[sid];
-    s.items.clear();
-    s.index.clear();
-    s.live_count = 0;
+    crate::heap::Heap::track_set_resize(vm, sid, |vm| {
+        let s = &mut vm.heap.sets[sid];
+        s.items.clear();
+        s.index.clear();
+        s.live_count = 0;
+    });
     Ok(Value::UNDEFINED)
 }
 

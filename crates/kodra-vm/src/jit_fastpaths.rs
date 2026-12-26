@@ -578,6 +578,15 @@ pub extern "C" fn jit_map_has_fast(vm: *const Vm, map_bits: u64, key_bits: u64) 
 #[inline(never)]
 extern "C" fn jit_map_set_slow(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, val_bits: u64) -> u64 {
     let oid = Value::from_bits(map_bits).as_obj_id().unwrap();
+    let mid = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra as usize;
+    crate::heap::Heap::track_map_resize(vm_ref, mid, |vm| {
+        map_set_slow_untracked(vm, map_bits, key_bits, val_bits)
+    })
+}
+
+#[inline(always)]
+fn map_set_slow_untracked(vm_ref: &mut Vm, map_bits: u64, key_bits: u64, val_bits: u64) -> u64 {
+    let oid = Value::from_bits(map_bits).as_obj_id().unwrap();
     let mid = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra;
     let key = canonicalize_zero_key(Value::from_bits(key_bits));
     let kbits = key.bits();
@@ -746,9 +755,11 @@ pub extern "C" fn jit_map_set_fast(
                 .len()
                 < crate::builtins::MAP_SMALL_LINEAR_LIMIT
         {
-            let m = unsafe { vm_ref.heap.maps.get_unchecked_mut(mid as usize) };
-            m.entries.push((key, val));
-            m.live_count += 1;
+            crate::heap::Heap::track_map_resize(vm_ref, mid as usize, |vm| {
+                let m = unsafe { vm.heap.maps.get_unchecked_mut(mid as usize) };
+                m.entries.push((key, val));
+                m.live_count += 1;
+            });
             vm_ref.heap.write_barrier_map(mid, key, val);
             return map_bits;
         }
@@ -926,6 +937,15 @@ pub extern "C" fn jit_set_has_fast(vm: *const Vm, set_bits: u64, val_bits: u64) 
 #[inline(never)]
 extern "C" fn jit_set_add_slow(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) -> u64 {
     let oid = Value::from_bits(set_bits).as_obj_id().unwrap();
+    let sid = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra as usize;
+    crate::heap::Heap::track_set_resize(vm_ref, sid, |vm| {
+        set_add_slow_untracked(vm, set_bits, val_bits)
+    })
+}
+
+#[inline(always)]
+fn set_add_slow_untracked(vm_ref: &mut Vm, set_bits: u64, val_bits: u64) -> u64 {
+    let oid = Value::from_bits(set_bits).as_obj_id().unwrap();
     let sid_set = unsafe { vm_ref.heap.objects.get_unchecked(oid as usize) }.extra;
     let val = canonicalize_zero_key(Value::from_bits(val_bits));
     let vbits = val.bits();
@@ -1051,9 +1071,11 @@ pub extern "C" fn jit_set_add_fast(vm: *mut Vm, set_bits: u64, val_bits: u64) ->
                 .len()
                 < crate::builtins::MAP_SMALL_LINEAR_LIMIT
         {
-            let s = unsafe { vm_ref.heap.sets.get_unchecked_mut(sid_set as usize) };
-            s.items.push(val);
-            s.live_count += 1;
+            crate::heap::Heap::track_set_resize(vm_ref, sid_set as usize, |vm| {
+                let s = unsafe { vm.heap.sets.get_unchecked_mut(sid_set as usize) };
+                s.items.push(val);
+                s.live_count += 1;
+            });
             vm_ref.heap.write_barrier_set(sid_set, val);
             return set_bits;
         }

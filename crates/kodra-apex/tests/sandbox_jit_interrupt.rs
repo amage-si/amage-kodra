@@ -442,3 +442,68 @@ fn jit_object_prop_loop_killed_by_fuel() {
     assert_eq!(vm.jit_depth, 0);
     assert_eq!(err.code, Some(codes::E8002_FUEL_EXHAUSTED));
 }
+
+/// The Map/Set byte total the memory limit charges is maintained incrementally at every resize:
+/// it must equal a full recount after growth, deletes, `clear`, copies, GC and slot reuse, in the
+/// interpreter and in JIT code, and uncontrolled Map growth must still hit the limit.
+#[test]
+fn collection_byte_accounting_stays_exact_under_a_heap_limit() {
+    let churn = r#"
+        function fill(n) {
+            const m = new Map(), s = new Set();
+            for (let i = 0; i < n; i++) { m.set('k' + i, i); s.add(i * 1.5); }
+            for (let i = 0; i < n; i += 3) { m.delete('k' + i); s.delete(i * 1.5); }
+            for (let i = 0; i < n; i++) { m.set(i, i); m.delete(i); s.add(-i); }
+            return [m, s];
+        }
+        globalThis.keep = globalThis.keep || [];
+        let total = 0;
+        for (let r = 0; r < 60; r++) {
+            for (const n of [0, 1, 7, 8, 9, 40, 1100]) {
+                const [m, s] = fill(n);
+                const copy = new Map(m), copySet = new Set(s);
+                const groups = Map.groupBy([1, 2, 3, 4], (x) => x % 2);
+                const cloned = structuredClone(m), union = s.union(new Set([1, 2]));
+                total += copy.size + copySet.size + groups.size + cloned.size + union.size;
+                if (r % 3 === 0) { m.clear(); s.clear(); m.set('again', 1); s.add('again'); }
+                if (r % 10 === 0) keep.push(m, s);
+            }
+            if (keep.length > 40) keep.length = 0;
+        }
+        total;
+    "#;
+    let mut totals = Vec::new();
+    for jit in [false, true] {
+        let mut vm = jit_vm(0);
+        vm.jit_enabled = jit;
+        vm.eval("globalThis.keep = [new Map([[1, 2]]), new Set([1])];").unwrap();
+        vm.configure_sandbox(SandboxConfig {
+            max_heap_bytes: Some(64 * 1024 * 1024),
+            ..SandboxConfig::unrestricted()
+        });
+        assert!(vm.heap.collection_accounting_is_exact(), "after the limit is set");
+        for _ in 0..3 {
+            let total = vm.eval(churn).unwrap();
+            totals.push(vm.val_to_rust_string(total));
+            assert!(vm.heap.collection_accounting_is_exact(), "jit={jit}, after churn");
+            vm.collect_garbage();
+            assert!(vm.heap.collection_accounting_is_exact(), "jit={jit}, after GC");
+        }
+        for grow in [
+            "const m = new Map(); for (let i = 0; ; i++) m.set(i, i);",
+            "const s = new Set(); for (let i = 0; ; i++) s.add(i);",
+            "const a = Array.from({ length: 50000 }, (_, i) => [i, i]); const k = []; for (;;) k.push(new Map(a));",
+        ] {
+            let mut vm = jit_vm(0);
+            vm.jit_enabled = jit;
+            vm.configure_sandbox(SandboxConfig {
+                max_heap_bytes: Some(16 * 1024 * 1024),
+                ..SandboxConfig::unrestricted()
+            });
+            let err = vm.eval(grow).expect_err("unbounded growth must hit the limit");
+            assert_eq!(err.code, Some(codes::E8003_OUT_OF_MEMORY), "jit={jit}: {grow}");
+        }
+    }
+    totals.dedup();
+    assert_eq!(totals.len(), 1, "every run must agree: {totals:?}");
+}

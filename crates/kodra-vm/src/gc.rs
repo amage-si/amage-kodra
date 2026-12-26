@@ -1704,6 +1704,7 @@ impl Vm {
         live_objects: usize,
         live_strings: usize,
     ) {
+        self.heap.recount_strong_collection_bytes();
         let heap = &self.heap;
         let mut live_bytes = 0usize;
 

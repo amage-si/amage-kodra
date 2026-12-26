@@ -4148,6 +4148,7 @@ impl Vm {
         }
         self.max_output_bytes = cfg.max_output_bytes;
         self.heap.max_heap_bytes = cfg.max_heap_bytes.unwrap_or(0);
+        self.heap.recount_strong_collection_bytes();
         self.heap.max_string_bytes = cfg.max_string_bytes.unwrap_or(0);
         self.heap.max_regexp_steps = cfg.max_regexp_steps.unwrap_or(0);
         self.heap.max_bigint_bits = cfg.max_bigint_bits.unwrap_or(0);
@@ -22697,6 +22698,7 @@ impl Vm {
             bytes_since_gc: 0,
             gc_byte_budget: 0,
             tracked_collection_bytes: 0,
+            strong_collection_bytes: 0,
             base_shape_bytes: 0,
             tracked_shape_bytes: 0,
             base_interner_bytes: 0,
@@ -23752,6 +23754,7 @@ impl Vm {
         self.heap.bytes_since_gc = ckpt.bytes_since_gc;
         self.heap.gc_byte_budget = ckpt.gc_byte_budget;
         self.heap.tracked_collection_bytes = ckpt.tracked_collection_bytes;
+        self.heap.recount_strong_collection_bytes();
         // Prune request-local prototype roots (`proto >= obj_wm`) so recycled OIDs are NEVER pinned
         // by GC `root_protos()` across requests, parking up to 64 roots for zero-growth ShapeId reuse.
         self.heap.shapes.prune_local_protos(obj_wm as u32, same_lineage);

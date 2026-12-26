@@ -1757,6 +1757,15 @@ pub struct SetData {
 }
 
 impl MapData {
+    /// Bytes owned by the entry vector and the hash index (what the sandbox memory limit charges).
+    #[inline(always)]
+    pub fn backing_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Value, Value)>())
+            .saturating_add(self.index.capacity().saturating_mul(16))
+    }
+
     /// Linear SameValueZero lookup over `entries` (used when `index.is_empty()` on small Maps `<= 16`).
     #[inline]
     pub fn find_linear(&self, heap: &Heap, key: Value) -> Option<usize> {
@@ -1874,6 +1883,15 @@ impl MapData {
 }
 
 impl SetData {
+    /// Bytes owned by the item vector and the hash index (what the sandbox memory limit charges).
+    #[inline(always)]
+    pub fn backing_bytes(&self) -> usize {
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(self.index.capacity().saturating_mul(16))
+    }
+
     /// Linear SameValueZero lookup over `items` (used when `index.is_empty()` on small Sets `<= 16`).
     #[inline]
     pub fn find_linear(&self, heap: &Heap, key: Value) -> Option<usize> {
@@ -2597,6 +2615,10 @@ pub struct Heap {
     pub(crate) gc_byte_budget: usize,
     /// Last observed backing bytes of dynamic collections (`maps`, `sets`, `weak_maps`, `weak_sets`, `accessors`).
     pub(crate) tracked_collection_bytes: usize,
+    /// Running backing-byte total of every `maps` / `sets` slot, maintained at each site that can
+    /// resize one while `max_heap_bytes != 0`, so the per-native-call sandbox check stays O(1) in
+    /// the number of live collections. Recounted after every GC, snapshot restore and limit change.
+    pub(crate) strong_collection_bytes: usize,
     /// Baseline & last-charged `ShapeTable` bytes (enables exact O(N^2) shape OOM accounting
     /// under `max_heap_bytes` without penalizing pre-configured bootstrap shapes).
     pub(crate) base_shape_bytes: usize,
@@ -2820,6 +2842,7 @@ impl Heap {
             bytes_since_gc: 0,
             gc_byte_budget: 0,
             tracked_collection_bytes: 0,
+            strong_collection_bytes: 0,
             base_shape_bytes: 0,
             tracked_shape_bytes: 0,
             base_interner_bytes: 0,
@@ -2922,26 +2945,10 @@ impl Heap {
     }
 
     /// Current backing bytes of dynamic collections (`maps`, `sets`, `weak_maps`, `weak_sets`, `accessors`).
+    /// `strong_collection_bytes` already holds the `maps` + `sets` share; weak collections are few
+    /// and still walked.
     pub fn live_collection_bytes(&self) -> usize {
-        let mut total = 0usize;
-        for m in &self.maps {
-            total = total
-                .saturating_add(
-                    m.entries
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(Value, Value)>()),
-                )
-                .saturating_add(m.index.capacity().saturating_mul(16));
-        }
-        for s in &self.sets {
-            total = total
-                .saturating_add(
-                    s.items
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Value>()),
-                )
-                .saturating_add(s.index.capacity().saturating_mul(16));
-        }
+        let mut total = self.strong_collection_bytes;
         for wm in &self.weak_maps {
             total = total.saturating_add(wm.entries.capacity().saturating_mul(24));
         }
@@ -2950,6 +2957,74 @@ impl Heap {
         }
         total = total.saturating_add(self.accessors.capacity().saturating_mul(32));
         total
+    }
+
+    /// Walk every `maps` / `sets` slot (free slots included: they keep recycled capacity).
+    pub(crate) fn count_strong_collection_bytes(&self) -> usize {
+        let maps = self
+            .maps
+            .iter()
+            .fold(0usize, |sum, m| sum.saturating_add(m.backing_bytes()));
+        self.sets
+            .iter()
+            .fold(maps, |sum, s| sum.saturating_add(s.backing_bytes()))
+    }
+
+    /// Whether the running Map/Set byte total equals a full recount (test hook).
+    #[doc(hidden)]
+    pub fn collection_accounting_is_exact(&self) -> bool {
+        self.strong_collection_bytes == self.count_strong_collection_bytes()
+    }
+
+    /// Resynchronize `strong_collection_bytes` after `maps` / `sets` changed wholesale.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn recount_strong_collection_bytes(&mut self) {
+        if self.max_heap_bytes != 0 {
+            self.strong_collection_bytes = self.count_strong_collection_bytes();
+        }
+    }
+
+    /// Run `f`, which may resize `maps[mid]`, and account for the size difference.
+    #[inline(always)]
+    pub(crate) fn track_map_resize<R>(
+        vm: &mut crate::vm::Vm,
+        mid: usize,
+        f: impl FnOnce(&mut crate::vm::Vm) -> R,
+    ) -> R {
+        if vm.heap.max_heap_bytes == 0 {
+            return f(vm);
+        }
+        let before = vm.heap.maps[mid].backing_bytes();
+        let out = f(vm);
+        let after = vm.heap.maps[mid].backing_bytes();
+        vm.heap.collection_resized(before, after);
+        out
+    }
+
+    /// Run `f`, which may resize `sets[sid]`, and account for the size difference.
+    #[inline(always)]
+    pub(crate) fn track_set_resize<R>(
+        vm: &mut crate::vm::Vm,
+        sid: usize,
+        f: impl FnOnce(&mut crate::vm::Vm) -> R,
+    ) -> R {
+        if vm.heap.max_heap_bytes == 0 {
+            return f(vm);
+        }
+        let before = vm.heap.sets[sid].backing_bytes();
+        let out = f(vm);
+        let after = vm.heap.sets[sid].backing_bytes();
+        vm.heap.collection_resized(before, after);
+        out
+    }
+
+    #[inline(always)]
+    fn collection_resized(&mut self, before: usize, after: usize) {
+        self.strong_collection_bytes = self
+            .strong_collection_bytes
+            .saturating_add(after)
+            .saturating_sub(before);
     }
 
     /// Reconcile dynamic collection growth (`Map.set`, `Set.add`, `WeakMap.set`, `WeakSet.add`)
@@ -5654,11 +5729,7 @@ impl Heap {
     #[inline]
     pub fn alloc_map(&mut self, data: MapData) -> u32 {
         if self.max_heap_bytes != 0 {
-            let dyn_b = data
-                .entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(Value, Value)>())
-                .saturating_add(data.index.capacity().saturating_mul(16));
+            let dyn_b = data.backing_bytes();
             self.tracked_collection_bytes = self.tracked_collection_bytes.saturating_add(dyn_b);
             self.charge_bytes_cold(std::mem::size_of::<MapData>().saturating_add(dyn_b));
         }
@@ -5675,11 +5746,14 @@ impl Heap {
                 slot.index.clear();
                 slot.live_count = 0;
             } else {
+                let (before, after) = (self.maps[idx].backing_bytes(), data.backing_bytes());
                 self.maps[idx] = data;
+                self.collection_resized(before, after);
             }
             id
         } else {
             let id = self.maps.len() as u32;
+            self.collection_resized(0, data.backing_bytes());
             self.maps.push(data);
             id
         };
@@ -5689,11 +5763,7 @@ impl Heap {
     #[inline]
     pub fn alloc_set(&mut self, data: SetData) -> u32 {
         if self.max_heap_bytes != 0 {
-            let dyn_b = data
-                .items
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Value>())
-                .saturating_add(data.index.capacity().saturating_mul(16));
+            let dyn_b = data.backing_bytes();
             self.tracked_collection_bytes = self.tracked_collection_bytes.saturating_add(dyn_b);
             self.charge_bytes_cold(std::mem::size_of::<SetData>().saturating_add(dyn_b));
         }
@@ -5710,11 +5780,14 @@ impl Heap {
                 slot.index.clear();
                 slot.live_count = 0;
             } else {
+                let (before, after) = (self.sets[idx].backing_bytes(), data.backing_bytes());
                 self.sets[idx] = data;
+                self.collection_resized(before, after);
             }
             id
         } else {
             let id = self.sets.len() as u32;
+            self.collection_resized(0, data.backing_bytes());
             self.sets.push(data);
             id
         };
