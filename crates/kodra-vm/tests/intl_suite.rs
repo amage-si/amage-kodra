@@ -655,3 +655,66 @@ fn intl_datetime_iso_ymd_locales_en_ca_fr_ca_sv_se() {
     assert!(out.contains(r#""svSeIso":"2026-01-05""#), "got: {out}");
     assert!(out.contains(r#""svShort":"2026-01-05""#), "got: {out}");
 }
+
+#[test]
+fn intl_diff_fuzz_structural_locale_regressions() {
+    let out = eval_js(
+        r#"
+        const d = new Date("2026-01-05T15:30:00Z");
+        const ymd2 = { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" };
+        JSON.stringify({
+            // lt-LT must be in SUPPORTED_LOCALES and format ISO YYYY-MM-DD (not en-US MDY!)
+            ltResolved: new Intl.DateTimeFormat("lt-LT").resolvedOptions().locale,
+            ltDef: new Intl.DateTimeFormat("lt-LT", { timeZone: "UTC" }).format(d),
+            ltShort: new Intl.DateTimeFormat("lt-LT", { timeZone: "UTC", dateStyle: "short" }).format(d),
+            ltMed: new Intl.DateTimeFormat("lt-LT", { timeZone: "UTC", dateStyle: "medium" }).format(d),
+            ltYmd2: new Intl.DateTimeFormat("lt-LT", ymd2).format(d),
+            ltDec: new Intl.NumberFormat("lt-LT").format(1234.56),
+            // hu-HU uses dotted YMD with trailing dot and comma decimal / space min2 grouping
+            huDef: new Intl.DateTimeFormat("hu-HU", { timeZone: "UTC" }).format(d),
+            huYmd2: new Intl.DateTimeFormat("hu-HU", ymd2).format(d),
+            huDec: [new Intl.NumberFormat("hu-HU").format(1234.56), new Intl.NumberFormat("hu-HU").format(1234567.89)],
+            // ko-KR uses dotted YMD with trailing dot
+            koDef: new Intl.DateTimeFormat("ko-KR", { timeZone: "UTC" }).format(d),
+            koShort: new Intl.DateTimeFormat("ko-KR", { timeZone: "UTC", dateStyle: "short" }).format(d),
+            koYmd2: new Intl.DateTimeFormat("ko-KR", ymd2).format(d),
+            // nl-NL (-), da-DK (.), cs-CZ (. ), en-GB/AU (2-digit default), de-DE (unpadded default)
+            nlYmd2: new Intl.DateTimeFormat("nl-NL", ymd2).format(d),
+            daYmd2: new Intl.DateTimeFormat("da-DK", ymd2).format(d),
+            csYmd2: new Intl.DateTimeFormat("cs-CZ", ymd2).format(d),
+            enGbDef: new Intl.DateTimeFormat("en-GB", { timeZone: "UTC" }).format(d),
+            enAuDef: new Intl.DateTimeFormat("en-AU", { timeZone: "UTC" }).format(d),
+            deDef: new Intl.DateTimeFormat("de-DE", { timeZone: "UTC" }).format(d),
+            // NumberFormat grouping & currency sign
+            nbDec: new Intl.NumberFormat("nb-NO").format(1234.56),
+            itDec: [new Intl.NumberFormat("it-IT").format(1234.56), new Intl.NumberFormat("it-IT").format(1234567.89)],
+            frCaDec: new Intl.NumberFormat("fr-CA").format(1234.56),
+            nlCurNeg: new Intl.NumberFormat("nl-NL", { style: "currency", currency: "EUR" }).format(-42.9),
+            arCur: new Intl.NumberFormat("ar-SA", { style: "currency", currency: "EUR" }).format(1234.56),
+        });
+        "#,
+    );
+    assert!(out.contains(r#""ltResolved":"lt-LT""#), "got: {out}");
+    assert!(out.contains(r#""ltDef":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""ltShort":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""ltMed":"2026-01-05""#), "got: {out}");
+    assert!(out.contains(r#""ltYmd2":"2026-01-05""#), "got: {out}");
+    assert!(out.contains("\"ltDec\":\"1\u{00A0}234,56\""), "got: {out}");
+    assert!(out.contains(r#""huDef":"2026. 01. 05.""#), "got: {out}");
+    assert!(out.contains(r#""huYmd2":"2026. 01. 05.""#), "got: {out}");
+    assert!(out.contains("\"huDec\":[\"1234,56\",\"1\u{00A0}234\u{00A0}567,89\"]"), "got: {out}");
+    assert!(out.contains(r#""koDef":"2026. 1. 5.""#), "got: {out}");
+    assert!(out.contains(r#""koShort":"26. 1. 5.""#), "got: {out}");
+    assert!(out.contains(r#""koYmd2":"2026. 01. 05.""#), "got: {out}");
+    assert!(out.contains(r#""nlYmd2":"05-01-2026""#), "got: {out}");
+    assert!(out.contains(r#""daYmd2":"05.01.2026""#), "got: {out}");
+    assert!(out.contains(r#""csYmd2":"05. 01. 2026""#), "got: {out}");
+    assert!(out.contains(r#""enGbDef":"05/01/2026""#), "got: {out}");
+    assert!(out.contains(r#""enAuDef":"05/01/2026""#), "got: {out}");
+    assert!(out.contains(r#""deDef":"5.1.2026""#), "got: {out}");
+    assert!(out.contains("\"nbDec\":\"1\u{00A0}234,56\""), "got: {out}");
+    assert!(out.contains(r#""itDec":["1234,56","1.234.567,89"]"#), "got: {out}");
+    assert!(out.contains("\"frCaDec\":\"1\u{00A0}234,56\""), "got: {out}");
+    assert!(out.contains("\"nlCurNeg\":\"€\u{00A0}-42,90\""), "got: {out}");
+    assert!(out.contains("\"arCur\":\"1,234.56\u{00A0}€\""), "got: {out}");
+}

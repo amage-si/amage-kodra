@@ -789,6 +789,7 @@ const SUPPORTED_LOCALES: &[&str] = &[
     "pl", "pl-PL",
     "tr", "tr-TR",
     "sv", "sv-SE",
+    "lt", "lt-LT",
     "da", "da-DK",
     "nb", "nb-NO",
     "fi", "fi-FI",
@@ -956,6 +957,16 @@ fn number_symbols_for(locale: &str) -> NumberLocaleSymbols {
             percent_space: "\u{00A0}",
             neg_before_currency: true,
         },
+        ("fr", Some("CA")) => NumberLocaleSymbols {
+            decimal: ",",
+            group: "\u{00A0}",
+            min_group_digits: 1,
+            secondary_group: 3,
+            currency_prefix: false,
+            currency_space: "\u{00A0}",
+            percent_space: "\u{00A0}",
+            neg_before_currency: true,
+        },
         ("fr", _) => NumberLocaleSymbols {
             decimal: ",",
             group: "\u{202F}",
@@ -999,24 +1010,26 @@ fn number_symbols_for(locale: &str) -> NumberLocaleSymbols {
         ("it", _) => NumberLocaleSymbols {
             decimal: ",",
             group: ".",
-            min_group_digits: 1,
+            min_group_digits: 2,
             secondary_group: 3,
             currency_prefix: false,
             currency_space: "\u{00A0}",
             percent_space: "",
             neg_before_currency: true,
         },
-        ("ru", _) | ("uk", _) | ("sv", _) | ("fi", _) | ("cs", _) => NumberLocaleSymbols {
-            decimal: ",",
-            group: "\u{00A0}",
-            min_group_digits: 1,
-            secondary_group: 3,
-            currency_prefix: false,
-            currency_space: "\u{00A0}",
-            percent_space: "\u{00A0}",
-            neg_before_currency: true,
-        },
-        ("pl", _) => NumberLocaleSymbols {
+        ("ru", _) | ("uk", _) | ("sv", _) | ("fi", _) | ("cs", _) | ("nb", _) | ("lt", _) => {
+            NumberLocaleSymbols {
+                decimal: ",",
+                group: "\u{00A0}",
+                min_group_digits: 1,
+                secondary_group: 3,
+                currency_prefix: false,
+                currency_space: "\u{00A0}",
+                percent_space: "\u{00A0}",
+                neg_before_currency: true,
+            }
+        }
+        ("pl", _) | ("hu", _) => NumberLocaleSymbols {
             decimal: ",",
             group: "\u{00A0}",
             min_group_digits: 2,
@@ -1026,7 +1039,7 @@ fn number_symbols_for(locale: &str) -> NumberLocaleSymbols {
             percent_space: "",
             neg_before_currency: true,
         },
-        ("nl", _) | ("tr", _) | ("da", _) | ("nb", _) | ("ro", _) | ("el", _) | ("id", _) | ("vi", _) => {
+        ("nl", _) | ("tr", _) | ("da", _) | ("ro", _) | ("el", _) | ("id", _) | ("vi", _) => {
             NumberLocaleSymbols {
                 decimal: ",",
                 group: ".",
@@ -1035,9 +1048,19 @@ fn number_symbols_for(locale: &str) -> NumberLocaleSymbols {
                 currency_prefix: matches!(lang, "nl" | "tr" | "id"),
                 currency_space: "\u{00A0}",
                 percent_space: "",
-                neg_before_currency: true,
+                neg_before_currency: lang != "nl",
             }
         }
+        ("ar", _) => NumberLocaleSymbols {
+            decimal: ".",
+            group: ",",
+            min_group_digits: 1,
+            secondary_group: 3,
+            currency_prefix: false,
+            currency_space: "\u{00A0}",
+            percent_space: "",
+            neg_before_currency: true,
+        },
         ("en", Some("IN")) | ("hi", _) => NumberLocaleSymbols {
             decimal: ".",
             group: ",",
@@ -3342,12 +3365,43 @@ fn push_date_parts(
 
     let month_is_text = matches!(month, Some("long" | "short" | "narrow"));
 
-    if matches!(lang, "ja" | "zh" | "ko") {
+    if !month_is_text && matches!(lang, "ko" | "hu") {
+        // Numeric dotted YMD with trailing dot (ko-KR: "2026. 1. 5.", hu-HU: "2026. 01. 05.")
+        let mut need_sep = false;
+        if let Some(y) = year {
+            parts.push(FormatPart::new("year", format_year_str(dt.year, y, nu)));
+            need_sep = true;
+        }
+        if let Some(m) = month {
+            if need_sep {
+                parts.push(FormatPart::new("literal", ". "));
+            }
+            parts.push(FormatPart::new("month", format_num_field(dt.month, m, nu)));
+            need_sep = true;
+        }
+        if let Some(d) = day {
+            if need_sep {
+                parts.push(FormatPart::new("literal", ". "));
+            }
+            parts.push(FormatPart::new("day", format_num_field(dt.day, d, nu)));
+            need_sep = true;
+        }
+        if need_sep {
+            parts.push(FormatPart::new("literal", "."));
+        }
+        if let Some(wd) = weekday && lang == "ko" {
+            parts.push(FormatPart::new("literal", " "));
+            parts.push(FormatPart::new(
+                "weekday",
+                weekday_name(locale, dt.dow as usize, wd),
+            ));
+        }
+    } else if matches!(lang, "ja" | "zh" | "ko") {
         // YMD CJK order
         if let Some(y) = year {
             parts.push(FormatPart::new("year", format_year_str(dt.year, y, nu)));
             if month.is_some() || day.is_some() {
-                let sep = if month_is_text || is_style_mode {
+                let sep = if month_is_text {
                     if lang == "ko" { "년 " } else { "年" }
                 } else {
                     "/"
@@ -3360,17 +3414,14 @@ fn push_date_parts(
                 parts.push(FormatPart::new("month", month_name(locale, dt.month as usize, m)));
             } else {
                 parts.push(FormatPart::new("month", format_num_field(dt.month, m, nu)));
-                if is_style_mode {
-                    parts.push(FormatPart::new("literal", if lang == "ko" { "월 " } else { "月" }));
-                }
             }
-            if day.is_some() && !month_is_text && !is_style_mode {
+            if day.is_some() && !month_is_text {
                 parts.push(FormatPart::new("literal", "/"));
             }
         }
         if let Some(d) = day {
             parts.push(FormatPart::new("day", format_num_field(dt.day, d, nu)));
-            if month_is_text || is_style_mode {
+            if month_is_text {
                 parts.push(FormatPart::new("literal", if lang == "ko" { "일" } else { "日" }));
             }
         }
@@ -3482,10 +3533,11 @@ fn push_date_parts(
                 parts.push(FormatPart::new("year", format_year_str(dt.year, y, nu)));
             }
         } else {
-            let sep = if matches!(lang, "de" | "ru" | "cs" | "fi" | "nb" | "pl" | "tr") {
-                "."
-            } else {
-                "/"
+            let sep = match lang {
+                "nl" => "-",
+                "cs" => ". ",
+                "de" | "ru" | "da" | "fi" | "nb" | "pl" | "tr" => ".",
+                _ => "/",
             };
             let mut need_sep = false;
             if let Some(d) = day {
@@ -3661,12 +3713,23 @@ fn format_datetime_parts(ms: f64, cfg: &DateTimeFormatConfig) -> Result<Vec<Form
                 "full" => (Some("long"), Some("numeric"), Some("long"), Some("numeric")),
                 "long" => (None, Some("numeric"), Some("long"), Some("numeric")),
                 "medium" => {
-                    let ms = if matches!(lang, "ja" | "zh") { "2-digit" } else { "short" };
-                    (None, Some("numeric"), Some(ms), Some("numeric"))
+                    if lang == "lt" {
+                        (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
+                    } else if lang == "ja" {
+                        (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
+                    } else if matches!(lang, "zh" | "ko") {
+                        (None, Some("numeric"), Some("numeric"), Some("numeric"))
+                    } else {
+                        (None, Some("numeric"), Some("short"), Some("numeric"))
+                    }
                 }
                 // "short"
                 _ => {
                     if is_iso_ymd_locale(lang, reg) {
+                        (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
+                    } else if lang == "ko" {
+                        (None, Some("2-digit"), Some("numeric"), Some("numeric"))
+                    } else if lang == "ja" || lang == "hu" {
                         (None, Some("numeric"), Some("2-digit"), Some("2-digit"))
                     } else if lang == "en" && !matches!(reg, Some("GB" | "AU")) {
                         (None, Some("2-digit"), Some("numeric"), Some("numeric"))
@@ -6767,8 +6830,11 @@ fn parse_dtf_config(
             // "date" or constructor default
             _ => {
                 if !has_date_fields && !has_time_fields {
-                    let pt_or_dmy2 = matches!(lang_of(&base_locale), "pt" | "fr" | "de" | "it" | "ru")
-                        || is_iso_ymd_locale(lang_of(&base_locale), region_of(&base_locale));
+                    let lang = lang_of(&base_locale);
+                    let reg = region_of(&base_locale);
+                    let pt_or_dmy2 = matches!(lang, "pt" | "fr" | "it" | "ru" | "tr" | "hu")
+                        || (lang == "en" && matches!(reg, Some("GB" | "AU")))
+                        || is_iso_ymd_locale(lang, reg);
                     eff_year = Some("numeric".to_owned());
                     eff_month = Some(if pt_or_dmy2 { "2-digit" } else { "numeric" }.to_owned());
                     eff_day = Some(if pt_or_dmy2 { "2-digit" } else { "numeric" }.to_owned());
