@@ -4837,3 +4837,101 @@ fn sec_d20_exec_mem_and_apex_backend_repeated_eval_eviction_and_recompilation_st
     assert_eq!(final_got, final_want);
     restore_and_verify(&mut vm, &ckpt, "exec_mem final restore");
 }
+
+#[test]
+fn sec_d21_triggers_class_field_arrow_singleton_across_checkpoints() {
+    // Module-level `Triggers` singleton created BEFORE RequestCheckpoint (exact Convex lifecycle):
+    // detached `triggers.wrapDB` must keep lexical `this` across 30 request checkpoint restores + GC.
+    let setup = r#"
+        class Triggers {
+            registered = {};
+            register(table, fn) {
+                if (!this.registered[table]) this.registered[table] = [];
+                this.registered[table].push(fn);
+            }
+            wrapDB = (ctx) => ({
+                ...ctx,
+                db: {
+                    patch: (table, id, val) => {
+                        let out = id + ":" + val;
+                        for (const cb of (this.registered[table] || [])) {
+                            out += "|" + cb(id, val);
+                        }
+                        return out;
+                    },
+                },
+            });
+        }
+        const triggers = new Triggers();
+        triggers.register("comercialProdutos", (id, v) => "T(" + id + "=" + v + ")");
+        globalThis.applyTriggers = (ctx) => (triggers.wrapDB)(ctx);
+    "#;
+    let mut vm = make_apex_vm(setup);
+    let ckpt = vm.capture_request_checkpoint();
+
+    for round in 1..=30i32 {
+        let src = format!(
+            r#"(() => {{
+                const c = applyTriggers({{ req: {round} }});
+                return c.db.patch("comercialProdutos", "p{round}", {round})
+                    + "/" + c.db.patch("comercialErpBatimentos", "b{round}", {round});
+            }})()"#
+        );
+        let want = format!("p{round}:{round}|T(p{round}={round})/b{round}:{round}");
+        assert_eq!(eval_ok_str(&mut vm, &src), want, "round {round} diverged");
+        if round % 5 == 0 {
+            let _ = force_major_gc(&mut vm);
+        }
+        restore_and_verify(&mut vm, &ckpt, &format!("triggers checkpoint round {round}"));
+    }
+}
+
+#[test]
+fn sec_d22_set_home_proto_derived_static_fields_checkpoint_isolation() {
+    // Verifies `LoadSuperCtor(flags=32, SetHomeProto)` inside requests marks
+    // `closures_home_proto_dirty` cleanly and restores checkpoint state with zero leaks.
+    let setup = r#"
+        class RootBase {
+            who() { return "RB:" + this.v; }
+            static swho() { return "SRB:" + this.tag; }
+        }
+        globalThis.RootBase = RootBase;
+    "#;
+    let mut vm = make_apex_vm(setup);
+    let ckpt = vm.capture_request_checkpoint();
+
+    for round in 1..=20i32 {
+        let src = format!(
+            r#"(() => {{
+                class Mid extends RootBase {{
+                    v = {round};
+                    d = super.who();
+                    a = () => super.who();
+                    static tag = "M{round}";
+                    static sd = super.swho();
+                    static sa = () => super.swho();
+                    static bd;
+                    static ba;
+                    static {{
+                        this.bd = super.swho();
+                        this.ba = () => super.swho();
+                    }}
+                }}
+                class Leaf extends Mid {{
+                    who() {{ return "LEAF_BAD"; }}
+                }}
+                const x = new Leaf();
+                const fa = x.a;
+                const sfa = Mid.sa;
+                const bfa = Mid.ba;
+                return [x.d, fa(), Mid.sd, sfa(), Mid.bd, bfa()].join("|");
+            }})()"#
+        );
+        let want = format!("RB:{round}|RB:{round}|SRB:M{round}|SRB:M{round}|SRB:M{round}|SRB:M{round}");
+        assert_eq!(eval_ok_str(&mut vm, &src), want, "home_proto round {round}");
+        if round % 4 == 0 {
+            let _ = force_major_gc(&mut vm);
+        }
+        restore_and_verify(&mut vm, &ckpt, &format!("set_home_proto round {round}"));
+    }
+}

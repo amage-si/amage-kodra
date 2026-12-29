@@ -4893,3 +4893,296 @@ fn sec_f_20_grand_gauntlet_compiler_semantics_torture() {
         "gauntlet:400:211598",
     );
 }
+
+// ============================================================================
+// BUG-33 & BUG-34 Regression Suite: ES2022 Class Field Lexical `this` & `super`
+// ============================================================================
+
+#[test]
+fn e21_class_field_arrow_this_no_ctor_triggers_pattern() {
+    // Exact `convex-helpers/server/triggers` pattern that failed in production (BUG-33):
+    // a class with no explicit constructor defines an arrow function field capturing `this`,
+    // then passes `triggers.wrapDB` detached (standalone call with `this === undefined`).
+    assert_tiers_str(
+        r##"
+        class Triggers {
+            registered = {};
+            register(table, fn) {
+                if (!this.registered[table]) this.registered[table] = [];
+                this.registered[table].push(fn);
+            }
+            wrapDB = (ctx) => {
+                const self = this;
+                return {
+                    ...ctx,
+                    db: {
+                        patch(table, id, val) {
+                            const list = self.registered[table] || [];
+                            let hits = 0;
+                            for (const cb of list) hits += cb(id, val);
+                            return hits;
+                        },
+                    },
+                };
+            };
+        }
+        function customCtx(modifyCtx) {
+            return (ctx) => modifyCtx(ctx);
+        }
+        const triggers = new Triggers();
+        triggers.register("produtos", (id, val) => id + val);
+        triggers.register("produtos", (id, val) => val * 2);
+        const apply = customCtx(triggers.wrapDB);
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            const wrapped = apply({ user: "u" + i, db: {} });
+            sum += wrapped.db.patch("produtos", i, 3);
+            sum += wrapped.db.patch("batimentos", i, 5);
+        }
+        "triggers:" + sum;
+        "##,
+        "triggers:83400",
+    );
+}
+
+#[test]
+fn e22_class_field_arrow_this_explicit_ctor() {
+    assert_tiers_str(
+        r##"
+        class Box {
+            scale = 3;
+            compute = (x) => this.base + x * this.scale;
+            constructor(base) {
+                this.base = base;
+            }
+        }
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            const b = new Box(i);
+            const fn = b.compute;
+            sum += fn(2);
+        }
+        "explicit:" + sum;
+        "##,
+        "explicit:82200",
+    );
+}
+
+#[test]
+fn e23_class_field_arrow_inside_outer_method_no_this_leak() {
+    // Regression: when a class sits inside a method whose own `\x01this` IS captured,
+    // a field arrow `() => this.tag` must capture the INNER instance, never the outer method's `this`.
+    assert_tiers_str(
+        r##"
+        const host = {
+            tag: "OUTER",
+            run(i) {
+                const keepOuter = () => this.tag;
+                class Inner {
+                    tag = "INNER_" + i;
+                    read = () => this.tag;
+                }
+                const f = new Inner().read;
+                return keepOuter() + "|" + f();
+            },
+        };
+        let last = "";
+        for (let i = 0; i < 400; i++) {
+            last = host.run(i);
+        }
+        last;
+        "##,
+        "OUTER|INNER_399",
+    );
+}
+
+#[test]
+fn e24_derived_class_field_arrow_this_default_and_explicit_ctor() {
+    assert_tiers_str(
+        r##"
+        class Base {
+            base = 10;
+            constructor(a) { this.a = a; }
+        }
+        class SubDefault extends Base {
+            delta = 5;
+            read = () => this.base + this.a + this.delta;
+        }
+        class SubExplicit extends Base {
+            delta = 7;
+            read = () => this.base + this.a + this.delta + this.extra;
+            constructor(a, extra) {
+                super(a);
+                this.extra = extra;
+            }
+        }
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            const f1 = new SubDefault(i).read;
+            const f2 = new SubExplicit(i, 3).read;
+            sum += f1() + f2();
+        }
+        "derived:" + sum;
+        "##,
+        "derived:173600",
+    );
+}
+
+#[test]
+fn e25_nested_arrow_and_private_field_in_class_field() {
+    assert_tiers_str(
+        r##"
+        class Vault {
+            #pin = 11;
+            make = () => () => (k) => this.#pin + k;
+            constructor(bump) { this.#pin += bump; }
+        }
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            const f = new Vault(i).make;
+            sum += f()()(4);
+        }
+        "vault:" + sum;
+        "##,
+        "vault:85800",
+    );
+}
+
+#[test]
+fn e26_derived_3level_instance_field_super_prop_direct_and_arrow() {
+    // BUG-34: `init_fields` must have `home_proto = B.prototype` so `super.label()`
+    // inside B's instance field resolves to A.prototype even when instantiated via `new C()`.
+    assert_tiers_str(
+        r##"
+        class A {
+            label() { return "A:" + this.id; }
+        }
+        class B extends A {
+            id = 0;
+            direct = super.label();
+            deferred = () => super.label();
+            constructor(id) {
+                super();
+                this.id = id;
+            }
+        }
+        class C extends B {
+            label() { return "C_WRONG:" + this.id; }
+        }
+        let last = "";
+        for (let i = 0; i < 400; i++) {
+            const c = new C(i);
+            const f = c.deferred;
+            last = c.direct + "|" + f();
+        }
+        last;
+        "##,
+        "A:0|A:399",
+    );
+}
+
+#[test]
+fn e27_derived_3level_static_field_and_static_block_super_prop() {
+    // BUG-34: static field initializers & static blocks must have `home_proto = Sub`
+    // so `super.who()` resolves `get_proto(Sub) === Base` (1 hop, not 2!).
+    assert_tiers_str(
+        r##"
+        let last = "";
+        for (let i = 0; i < 400; i++) {
+            class Base {
+                static who() { return "Base:" + this.tag + ":" + i; }
+            }
+            class Sub extends Base {
+                static tag = "Sub";
+                static fDirect = super.who();
+                static fArrow = () => super.who();
+                static bDirect;
+                static bArrow;
+                static {
+                    this.bDirect = super.who();
+                    this.bArrow = () => super.who();
+                }
+            }
+            const fa = Sub.fArrow;
+            const ba = Sub.bArrow;
+            last = Sub.fDirect + "|" + fa() + "|" + Sub.bDirect + "|" + ba();
+        }
+        last;
+        "##,
+        "Base:Sub:399|Base:Sub:399|Base:Sub:399|Base:Sub:399",
+    );
+}
+
+#[test]
+fn e28_non_derived_class_instance_and_static_field_super_prop() {
+    assert_tiers_str(
+        r##"
+        class Plain {
+            hasOwn = () => super.hasOwnProperty;
+            static bindFn = () => super.bind;
+        }
+        let ok = 0;
+        for (let i = 0; i < 400; i++) {
+            const p = new Plain();
+            const h = p.hasOwn;
+            const b = Plain.bindFn;
+            if (h() === Object.prototype.hasOwnProperty && b() === Function.prototype.bind) {
+                ok++;
+            }
+        }
+        "plain:" + ok;
+        "##,
+        "plain:400",
+    );
+}
+
+#[test]
+fn e29_computed_field_key_arrow_captures_outer_this_not_instance() {
+    assert_tiers_str(
+        r##"
+        const maker = {
+            prefix: "k_",
+            make(i) {
+                class Dyn {
+                    [(() => this.prefix + i)()] = () => this.val;
+                    val = i * 2;
+                }
+                const inst = new Dyn();
+                const fn = inst["k_" + i];
+                return fn();
+            },
+        };
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            sum += maker.make(i);
+        }
+        "comp:" + sum;
+        "##,
+        "comp:159600",
+    );
+}
+
+#[test]
+fn e30_class_field_arrow_nested_in_object_array_and_wrapper() {
+    assert_tiers_str(
+        r##"
+        const wrap = (fn) => (x) => fn(x) + 1;
+        class Service {
+            offset = 10;
+            handlers = {
+                inc: wrap((x) => this.offset + x),
+                list: [(x) => this.offset * 2 + x],
+            };
+        }
+        let sum = 0;
+        for (let i = 0; i < 400; i++) {
+            const s = new Service();
+            const inc = s.handlers.inc;
+            const dbl = s.handlers.list[0];
+            sum += inc(i) + dbl(i);
+        }
+        "nested:" + sum;
+        "##,
+        "nested:172000",
+    );
+}

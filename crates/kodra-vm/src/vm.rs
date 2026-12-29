@@ -10237,6 +10237,21 @@ impl Vm {
                         };
                         self.regs[base + ins.dst as usize] = Value::from_obj_id(oid);
                     }
+                    32 => {
+                        // SetHomeProto (a = closure reg, b = home_proto object reg)
+                        let fn_val = self.regs[base + ins.a as usize];
+                        let home_val = self.regs[base + ins.b as usize];
+                        if let (Some(fn_oid), Some(home_oid)) =
+                            (fn_val.as_obj_id(), home_val.as_obj_id())
+                        {
+                            let fn_obj = self.heap.objects[fn_oid as usize];
+                            if fn_obj.kind == ObjKind::Closure {
+                                self.heap.closures[fn_obj.extra as usize].home_proto = home_oid;
+                                self.heap.mark_card_dirty(fn_oid);
+                                self.closures_home_proto_dirty = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 Op::LoadSuperProto => {

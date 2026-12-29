@@ -1413,9 +1413,22 @@ impl<'a> Compiler<'a> {
 
         // Single-pass AST scan for both implicit `arguments` binding and lexical captures of
         // inner arrow functions (eliminates walking every non-arrow function body twice!).
+        // Also scan class instance field initializers compiled into this constructor / `init_fields`
+        // helper so arrow functions in class fields (e.g. `wrapDB = (ctx) => ... this ...`)
+        // lexically capture THIS class instance (`\x01this` / `\x01super_proto`) instead of
+        // leaking to an outer scope or resolving to `undefined`.
         if !func.is_arrow {
             let check_args = !params_bind_atom(&func.params, atoms::ARGUMENTS);
-            let arrow_uses = scan_fn_non_arrow_meta(&func.body, &func.params, check_args);
+            let mut arrow_uses = scan_fn_non_arrow_meta(&func.body, &func.params, check_args);
+            if let Some((fields, _)) = opts.instance_fields {
+                for f in fields {
+                    if !f.is_static {
+                        if let Some(init) = &f.init {
+                            scan_expr_meta(init, false, false, &mut arrow_uses);
+                        }
+                    }
+                }
+            }
             if check_args && arrow_uses.uses_arguments {
                 fc.chunk.uses_arguments = true;
                 let args_reg = fc.declare_local(atoms::ARGUMENTS, false);
@@ -6942,7 +6955,7 @@ impl<'a> Compiler<'a> {
         };
         // For derived classes with instance fields, compile a helper closure bound to `\x01init_fields`
         // so `super(...)` runs instance field initializers right after initializing `this`!
-        if is_derived && has_inst_fields {
+        let init_fields_reg = if is_derived && has_inst_fields {
             let init_fn = Function {
                 name: None,
                 params: Vec::new(),
@@ -6963,7 +6976,10 @@ impl<'a> Compiler<'a> {
             let init_atom = self.interner.intern("\x01init_fields");
             let init_reg = self.cur_mut().declare_local(init_atom, true);
             self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, init_reg, init_ci));
-        }
+            Some(init_reg)
+        } else {
+            None
+        };
 
         let ctor_name = cls.name.or(name_override);
         let ctor_fn = if let Some(c) = &cls.constructor {
@@ -7057,6 +7073,26 @@ impl<'a> Compiler<'a> {
         let proto_ic = self.cur_mut().add_prop_ic(atoms::PROTOTYPE);
         self.cur_mut().emit(Instr::new(Op::GetProp, proto_reg, out, proto_ic));
 
+        if let Some(init_reg) = init_fields_reg {
+            let mut inst_uses = InnerArrowUses::default();
+            for f in &cls.fields {
+                if !f.is_static {
+                    if let Some(init) = &f.init {
+                        scan_expr_meta(init, true, false, &mut inst_uses);
+                    }
+                }
+            }
+            if inst_uses.uses_super_prop {
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::LoadSuperCtor,
+                    32,
+                    0,
+                    init_reg,
+                    proto_reg,
+                ));
+            }
+        }
+
         for m in &cls.methods {
             let m_saved = self.cur().next_reg;
             let ci = self.compile_function_ex(&m.func, !m.func.is_generator)?;
@@ -7122,6 +7158,17 @@ impl<'a> Compiler<'a> {
                     let ci = self.compile_function(&init_fn)?;
                     let fn_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
+                    let mut sf_uses = InnerArrowUses::default();
+                    scan_expr_meta(init, true, false, &mut sf_uses);
+                    if sf_uses.uses_super_prop {
+                        self.cur_mut().emit(Instr::with_flags(
+                            Op::LoadSuperCtor,
+                            32,
+                            0,
+                            fn_reg,
+                            out,
+                        ));
+                    }
                     let this_reg = self.cur_mut().alloc_reg();
                     self.cur_mut().emit(Instr::new(Op::Move, this_reg, out, 0));
                     self.cur_mut().emit(Instr::with_flags(Op::CallThis, 0, v, fn_reg, this_reg));
@@ -7149,6 +7196,19 @@ impl<'a> Compiler<'a> {
             let ci = self.compile_function(&blk_fn)?;
             let fn_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::imm_u32(Op::CreateClosure, fn_reg, ci));
+            let mut blk_uses = InnerArrowUses::default();
+            for s in blk {
+                scan_stmt_meta(s, true, false, &mut blk_uses);
+            }
+            if blk_uses.uses_super_prop {
+                self.cur_mut().emit(Instr::with_flags(
+                    Op::LoadSuperCtor,
+                    32,
+                    0,
+                    fn_reg,
+                    out,
+                ));
+            }
             let this_reg = self.cur_mut().alloc_reg();
             self.cur_mut().emit(Instr::new(Op::Move, this_reg, out, 0));
             let res_reg = self.cur_mut().alloc_reg();
