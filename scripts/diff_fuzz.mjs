@@ -6,15 +6,16 @@
  *   1. `cold`  (--no-jit, interpreter only)
  *   2. `auto`  (default JIT tiers, hot loops)
  *   3. `turbo` (KODRA_TURBO=all, aggressive Tier-3 CFG-SSA)
- * against Node V8 across 4 deterministic, PRNG-seeded test families:
+ * against Node V8 across 5 deterministic, PRNG-seeded test families:
  *   1. `selfassign` — local/member/destructuring/class self-assignment & register clobber
  *   2. `bigint`     — exhaustive BigInt ops, edge limbs, fused MulMod/PowMod, RangeErrors
  *   3. `intl`       — 28 real locales x DateTimeFormat / NumberFormat / Collator
  *   4. `strings`    — <=24B vs >=25B intern boundary, UTF-8/UTF-16 accents & surrogate pairs
+ *   5. `async`      — async/await & generator lexical blocks, captured closures, CloseUpvalues & register reuse
  *
  * Usage:
  *   node scripts/diff_fuzz.mjs [--seed=20261226] [--iters=250] [--modes=cold,auto,turbo]
- *                              [--families=selfassign,bigint,intl,strings] [--strict-cldr]
+ *                              [--families=selfassign,bigint,intl,strings,async] [--strict-cldr]
  *                              [--kodra=/path/to/kodra] [--node=/path/to/node] [--json]
  */
 
@@ -29,7 +30,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const ALL_MODES = ["cold", "auto", "turbo"];
-const ALL_FAMILIES = ["selfassign", "bigint", "intl", "strings"];
+const ALL_FAMILIES = ["selfassign", "bigint", "intl", "strings", "async"];
 
 // ---------------------------------------------------------------------------
 // Explicitly audited cosmetic CLDR gaps ONLY.
@@ -217,7 +218,7 @@ function parseArgs(argv) {
   --seed=<int>         PRNG seed (default: 20261226)
   --iters=<int>        Random case multiplier per family (default: 250)
   --modes=<csv>        cold,auto,turbo (default: all 3)
-  --families=<csv>     selfassign,bigint,intl,strings (default: all 4)
+  --families=<csv>     selfassign,bigint,intl,strings,async (default: all 5)
   --kodra=<path>       Path to kodra binary (default: ./target/release/kodra)
   --node=<path>        Path to Node V8 binary (default: auto-detected)
   --strict-cldr        Fail even on KNOWN_CLDR_GAPS
@@ -1238,6 +1239,365 @@ __run("str:surrogate_indexing_and_templates", () => {
 }
 
 // ---------------------------------------------------------------------------
+// Family 5: Async/Await & Generators — lexical blocks, captured closures,
+//           CloseUpvalues, register reuse, yield_dst writeback, try/catch bailout
+// ---------------------------------------------------------------------------
+
+function generateAsyncUpvalueScript(seed, iters) {
+  const rng = makeRng(seed ^ 0x55555555);
+  const parts = [HARNESS_PRELUDE];
+  let caseCount = 0;
+  let assertionCount = 0;
+
+  parts.push(`
+const __tick = (v) => new Promise((r) => Promise.resolve().then(() => r(v)));
+const __tickRej = (msg) => new Promise((_, rej) => Promise.resolve().then(() => rej(new Error(msg))));
+async function __runAsync(id, fn) {
+  try {
+    const out = await fn();
+    __lines.push(id + "\\tOK\\t" + __ser(out));
+  } catch (e) {
+    const name = (e && e.name) ? String(e.name) : typeof e;
+    __lines.push(id + "\\tERR\\t" + name);
+  }
+}
+
+// 1. Exact previewOrderDraft / materializeDraft pattern:
+//    else-if lexical block captures row across await -> block exits (CloseUpvalues) ->
+//    sibling block declares uninitialized let reusing same register -> subsequent await!
+async function __asyncPreviewOrderDraft(flag, kind) {
+  let picked = null;
+  let savedFinder = null;
+  if (flag === 1) {
+    picked = "branch1";
+  } else if (flag === 2) {
+    const row = await __tick({ id: "row_42", tag: "LEAKED_ROW", pct: 99 });
+    const finder = (items) => items.find((x) => x.id === row.id);
+    savedFinder = () => row.tag;
+    const list = await __tick([{ id: "row_42", ok: true }]);
+    picked = finder(list);
+  }
+  if (kind !== "skip") {
+    let customerIndustryCommissionRate;
+    const extra = await __tick(kind === "rate" ? 12.5 : undefined);
+    if (extra !== undefined) {
+      customerIndustryCommissionRate = extra;
+    }
+    const beforeMut = customerIndustryCommissionRate;
+    customerIndustryCommissionRate = "MUTATED_LOCAL";
+    return [picked, beforeMut, typeof beforeMut, customerIndustryCommissionRate, savedFinder ? savedFinder() : null];
+  }
+  return [picked];
+}
+
+// 2. yield_dst register reuse after closed lexical block
+async function __asyncYieldDstReuse(tag) {
+  let getter;
+  {
+    const captured = await __tick("ORIG_" + tag);
+    getter = () => captured;
+    await __tick(1);
+  }
+  {
+    const reused = await __tick("NEW_" + tag);
+    const second = await __tick("SECOND_" + tag);
+    return [getter(), reused, second];
+  }
+}
+
+// 3. Partial close: outer captured local stays alive while inner block captures, awaits & closes
+async function __asyncNestedPartialClose(base) {
+  let outer = await __tick(base);
+  const readOuter = () => outer;
+  const innerReaders = [];
+  {
+    let inner1 = await __tick({ k: "in1", v: base + 1 });
+    innerReaders.push(() => inner1.k + ":" + inner1.v + ":" + outer);
+    outer = outer + 10;
+    await __tick(0);
+    inner1 = { k: "in1_upd", v: base + 2 };
+    await __tick(0);
+  }
+  {
+    let cleanA;
+    let cleanB;
+    const r = await __tick("mid_" + base);
+    outer = outer + 100;
+    const r2 = await __tick("mid2_" + base);
+    innerReaders.push(() => typeof cleanA + ":" + typeof cleanB + ":" + r + ":" + r2);
+  }
+  return [readOuter(), innerReaders.map((f) => f())];
+}
+
+// 4. Per-iteration for/for..of lexical captures across await + post-loop register reuse
+async function __asyncLoopsAndForOf(seed) {
+  const fns = [];
+  for (let i = 0; i < 4; i++) {
+    const snap = await __tick(seed * 10 + i);
+    fns.push(() => i + ":" + snap);
+    await __tick(i);
+  }
+  const ofFns = [];
+  for (const item of [seed + 1, seed + 2, seed + 3]) {
+    const doubled = await __tick(item * 2);
+    ofFns.push(() => item + "->" + doubled);
+    await __tick(item);
+  }
+  {
+    let postLoopA;
+    let postLoopB;
+    const done = await __tick("after_loops");
+    return [fns.map((f) => f()), ofFns.map((f) => f()), typeof postLoopA, typeof postLoopB, done];
+  }
+}
+
+// 5. Try/catch/finally interpreter bailout handoff AFTER closed lexical blocks
+async function __asyncTryCatchBailout(shouldThrow, seed) {
+  let reader;
+  {
+    const blockVal = await __tick({ label: "B" + seed });
+    reader = () => blockVal.label;
+    await __tick(1);
+  }
+  const trace = [];
+  try {
+    let localInTry;
+    const v1 = await __tick("ok_" + seed);
+    trace.push([typeof localInTry, v1]);
+    if (shouldThrow) {
+      await __tickRej("boom_" + seed);
+    }
+    trace.push("no_throw");
+  } catch (e) {
+    let localInCatch;
+    const v2 = await __tick("caught_" + e.message);
+    trace.push([typeof localInCatch, v2]);
+  } finally {
+    let localInFin;
+    const v3 = await __tick("fin_" + seed);
+    trace.push([typeof localInFin, v3]);
+  }
+  return [reader(), trace];
+}
+
+// 6. Sync generators (direct + yield* delegation) with lexical block capture + register reuse
+function* __genLeaf(seed) {
+  let g;
+  {
+    const secret = { s: "GEN_" + seed };
+    g = () => secret.s;
+    yield "a:" + seed;
+  }
+  {
+    let clean;
+    const sent = yield "b:" + seed;
+    return [g(), typeof clean, sent];
+  }
+}
+function* __genOuter(seed) {
+  let outerFn;
+  {
+    const x = "OUTER_" + seed;
+    outerFn = () => x;
+    const sub = yield* __genLeaf(seed);
+    yield sub;
+  }
+  {
+    let afterDelegate;
+    const sent2 = yield "c:" + seed;
+    return [outerFn(), typeof afterDelegate, sent2];
+  }
+}
+
+// 7. Promise.all fanout with shared mutable captured local + post-Promise.all block reuse
+async function __asyncPromiseAllFanout(mult) {
+  let shared = mult;
+  const fns = [];
+  const res = await Promise.all(
+    [1, 2, 3, 4].map(async (n) => {
+      const local = await __tick(n * 10);
+      fns.push(() => shared + local);
+      await __tick(n);
+      return local + n;
+    })
+  );
+  shared = shared + 50;
+  {
+    let unusedRate;
+    const finalTick = await __tick("fanout_done");
+    return [res, fns.map((f) => f()), typeof unusedRate, finalTick];
+  }
+}
+`);
+
+  // Generate randomized async functions stressing varied lexical block layouts,
+  // closure captures, mutations, register reuse, loops, and try/catch bailouts.
+  const randCount = Math.min(iters, 160);
+  const randCallLines = [];
+  for (let c = 0; c < randCount; c++) {
+    const phases = rng.int(4, 7);
+    const body = [];
+    body.push(`  let shared = seed + ${rng.int(1, 20)};`);
+    body.push(`  const getters = [];`);
+    body.push(`  const out = [];`);
+    for (let p = 0; p < phases; p++) {
+      const kind = rng.int(0, 5);
+      const tag = `p${p}`;
+      switch (kind) {
+        case 0: {
+          // Capturing lexical block with 1-2 awaits and optional mutation
+          const mutateBefore = (rng.u32() & 1) !== 0;
+          const mutateAfter = (rng.u32() & 1) !== 0;
+          body.push(`  {`);
+          body.push(`    let v = await __tick({ k: "${tag}", n: seed + ${rng.int(1, 99)} });`);
+          body.push(`    getters.push(() => v.k + ":" + v.n + ":" + shared);`);
+          if (mutateBefore) body.push(`    v = { k: v.k + "_b", n: v.n + 1 };`);
+          body.push(`    const w = await __tick(v.n + ${rng.int(1, 9)});`);
+          if (mutateAfter) body.push(`    v = { k: v.k + "_a", n: w };`);
+          body.push(`    out.push([v.k, w]);`);
+          body.push(`  }`);
+          break;
+        }
+        case 1: {
+          // Uninitialized let(s) reusing closed registers across await + post-await mutation
+          const nVars = rng.int(1, 3);
+          const decls = Array.from({ length: nVars }, (_, k) => `u${k}`).join(", ");
+          const checks = Array.from({ length: nVars }, (_, k) => `typeof u${k}`).join(", ");
+          body.push(`  {`);
+          body.push(`    let ${decls};`);
+          body.push(`    const r = await __tick("${tag}_" + seed);`);
+          body.push(`    out.push([${checks}, r]);`);
+          body.push(`    u0 = "mut_${tag}";`);
+          body.push(`    out.push(u0);`);
+          body.push(`  }`);
+          break;
+        }
+        case 2: {
+          // yield_dst reuse: await directly into freshly declared block locals
+          body.push(`  {`);
+          body.push(`    const r0 = await __tick("yd0_${tag}_" + seed);`);
+          body.push(`    const r1 = await __tick("yd1_${tag}_" + (seed + 1));`);
+          body.push(`    out.push([r0, r1]);`);
+          body.push(`  }`);
+          break;
+        }
+        case 3: {
+          // Per-iteration loop capturing lexical local across await
+          const nLoop = rng.int(2, 4);
+          body.push(`  for (let i = 0; i < ${nLoop}; i++) {`);
+          body.push(`    const lv = await __tick(seed * 10 + i + ${p});`);
+          body.push(`    getters.push(() => "${tag}:" + i + ":" + lv);`);
+          body.push(`    await __tick(i);`);
+          body.push(`  }`);
+          break;
+        }
+        case 4: {
+          // Nested blocks: outer captured local stays alive while inner closes & sibling reuses
+          body.push(`  {`);
+          body.push(`    let outerV = await __tick(${rng.int(10, 50)} + seed);`);
+          body.push(`    getters.push(() => "o_${tag}:" + outerV);`);
+          body.push(`    {`);
+          body.push(`      const innerV = await __tick("in_${tag}_" + seed);`);
+          body.push(`      getters.push(() => innerV + ":" + outerV);`);
+          body.push(`      await __tick(1);`);
+          body.push(`    }`);
+          body.push(`    {`);
+          body.push(`      let sib;`);
+          body.push(`      const sr = await __tick("sib_${tag}");`);
+          body.push(`      outerV += 3;`);
+          body.push(`      out.push([typeof sib, sr, outerV]);`);
+          body.push(`    }`);
+          body.push(`  }`);
+          break;
+        }
+        case 5: {
+          // try/catch/finally bailout handoff after previous blocks closed
+          const doThrow = (rng.u32() & 1) !== 0;
+          body.push(`  try {`);
+          body.push(`    let tb;`);
+          body.push(`    const tv = await __tick("try_${tag}_" + seed);`);
+          body.push(`    out.push([typeof tb, tv]);`);
+          if (doThrow) body.push(`    if ((seed & 1) === 0) await __tickRej("err_${tag}");`);
+          body.push(`  } catch (e) {`);
+          body.push(`    let cb;`);
+          body.push(`    const cv = await __tick(e.message);`);
+          body.push(`    out.push([typeof cb, cv]);`);
+          body.push(`  } finally {`);
+          body.push(`    shared += 1;`);
+          body.push(`  }`);
+          break;
+        }
+      }
+    }
+    body.push(`  return [out, getters.map((g) => g()), shared];`);
+
+    parts.push(`
+async function __asyncRand_${c}(seed) {
+${body.join("\n")}
+}
+`);
+    randCallLines.push(
+      `  await __runAsync("async:rand_${c}", async () => [await __asyncRand_${c}(0), await __asyncRand_${c}(1), await __asyncRand_${c}(2)]);`
+    );
+    caseCount += 1;
+    assertionCount += phases * 3 * 3;
+  }
+
+  parts.push(`
+(async () => {
+  await __runAsync("async:core_preview_order_draft", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncPreviewOrderDraft(2, i % 2 === 0 ? "none" : "rate"));
+    return r;
+  });
+  await __runAsync("async:core_yield_dst_reuse", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncYieldDstReuse(i));
+    return r;
+  });
+  await __runAsync("async:core_nested_and_sibling_blocks", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncNestedPartialClose(i));
+    return r;
+  });
+  await __runAsync("async:core_loops_and_for_of", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncLoopsAndForOf(i));
+    return r;
+  });
+  await __runAsync("async:core_try_catch_finally_bailout", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncTryCatchBailout(i % 2 === 0, i));
+    return r;
+  });
+  await __runAsync("async:core_sync_generators", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) {
+      const g = __genOuter(i);
+      const s1 = g.next();
+      const s2 = g.next("sent_inner_" + i);
+      const s3 = g.next("sent_mid_" + i);
+      const s4 = g.next("sent_outer_" + i);
+      r.push([s1, s2, s3, s4]);
+    }
+    return r;
+  });
+  await __runAsync("async:core_promise_all_fanout", async () => {
+    const r = [];
+    for (let i = 0; i < 6; i++) r.push(await __asyncPromiseAllFanout(i + 1));
+    return r;
+  });
+${randCallLines.join("\n")}
+  console.log(__lines.join("\\n"));
+})();
+`);
+  caseCount += 7;
+  assertionCount += 7 * 6 * 6;
+
+  return { code: parts.join("\n"), caseCount, assertionCount };
+}
+
+// ---------------------------------------------------------------------------
 // Runner & Comparator
 // ---------------------------------------------------------------------------
 
@@ -1303,6 +1663,7 @@ function main() {
     bigint: () => generateBigIntScript(opts.seed, opts.iters),
     intl: () => generateIntlScript(),
     strings: () => generateStringsScript(opts.seed, opts.iters),
+    async: () => generateAsyncUpvalueScript(opts.seed, opts.iters),
   };
 
   const summary = {
