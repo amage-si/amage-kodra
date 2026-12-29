@@ -2438,13 +2438,24 @@ impl<'a> Compiler<'a> {
             (lv, ir)
         });
 
+        let is_lex_decl = matches!(
+            lhs,
+            ForLhs::VarDecl(
+                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                _
+            )
+        );
         let loop_pc = self.cur().current_pc();
+        let iter_locals_mark = self.cur().locals.len();
+        if is_lex_decl {
+            self.cur_mut().begin_scope();
+        }
         let scope_depth = self.cur().scope_depth;
         let with_depth = self.cur().with_depth;
         let cslen = self.cur().completion_stack.len();
         self.cur_mut().loops.push(LoopCtx {
             label,
-            continue_target: Some(loop_pc),
+            continue_target: if is_lex_decl { None } else { Some(loop_pc) },
             continue_patches: Vec::new(),
             break_patches: Vec::new(),
             scope_depth,
@@ -2488,6 +2499,17 @@ impl<'a> Compiler<'a> {
         }
         self.cur_mut().iter_close_stack.pop();
 
+        let upd_pc = self.cur().current_pc();
+        if is_lex_decl {
+            let lowest_cap = self.cur().locals[iter_locals_mark..]
+                .iter()
+                .filter(|l| l.captured)
+                .map(|l| l.reg)
+                .min();
+            if let Some(from_reg) = lowest_cap {
+                self.cur_mut().emit(Instr::new(Op::CloseUpvalues, 0, from_reg, 0));
+            }
+        }
         self.cur_mut().emit(Instr::imm_u32(Op::Jump, 0, loop_pc as u32));
         let break_close_pc = self.cur().current_pc();
         self.cur_mut().emit(Instr::with_flags(Op::IterClose, close_flag, 0, iter_reg, done_reg));
@@ -2495,7 +2517,11 @@ impl<'a> Compiler<'a> {
         self.cur_mut().patch_jump(exit_jump, exit_pc);
 
         let lctx = self.cur_mut().loops.pop().unwrap();
+        for cp in lctx.continue_patches { self.cur_mut().patch_jump(cp, upd_pc); }
         for bp in lctx.break_patches { self.cur_mut().patch_jump(bp, break_close_pc); }
+        if is_lex_decl {
+            self.cur_mut().end_scope();
+        }
         if let (Some(res), Some((lv, _))) = (script_result, loop_res) {
             self.cur_mut().emit(Instr::new(Op::Move, res, lv, 0));
         }

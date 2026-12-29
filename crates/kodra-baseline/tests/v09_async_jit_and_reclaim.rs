@@ -478,3 +478,227 @@ fn string_normalize_portuguese_nfd_nfc_nfkd_nfkc_and_eval_order() {
     assert!(s.contains("\"order\":\"this,form\""), "got {s}");
     assert!(s.contains("\"ordLen\":2"), "got {s}");
 }
+
+#[test]
+fn async_jit_closed_block_upvalue_does_not_corrupt_reused_register_after_await() {
+    // Exact regression for incident 94e1fafa (`previewOrderDraft.ts` / `materializeDraft`):
+    // 1. Inside an `else if` lexical block, `row` is captured by a closure before an `await`.
+    // 2. Exiting the block emits `Op::CloseUpvalues`, detaching `cells_off[r_row] = -1`.
+    // 3. A subsequent lexical block declares `let customerIndustryCommissionRate;` which reuses
+    //    `r_row`, followed by another `await`.
+    // 4. On resume, `baseline_gen_load_cells` MUST NOT revive the closed `row` upvalue into
+    //    `customerIndustryCommissionRate`, nor re-link `r_row` to the closed closure cell!
+    let src = r#"
+        const tick = (v) => new Promise((r) => Promise.resolve().then(() => r(v)));
+
+        async function materializeDraft(flag, kind) {
+            let picked = null;
+            let savedFinder = null;
+            if (flag === 1) {
+                picked = "branch1";
+            } else if (flag === 2) {
+                const row = await tick({ id: "row_42", tag: "LEAKED_ROW", pct: 99 });
+                const finder = (items) => items.find((x) => x.id === row.id);
+                savedFinder = () => row.tag;
+                const list = await tick([{ id: "row_42", ok: true }]);
+                picked = finder(list);
+            }
+            if (kind !== "skip") {
+                let customerIndustryCommissionRate;
+                const extra = await tick(kind === "rate" ? 12.5 : undefined);
+                if (extra !== undefined) {
+                    customerIndustryCommissionRate = extra;
+                }
+                const afterMutate = customerIndustryCommissionRate;
+                // Mutating the reused register MUST NOT corrupt the closed closure `savedFinder`!
+                customerIndustryCommissionRate = "LOCAL_MUTATION";
+                return {
+                    picked,
+                    rate: afterMutate,
+                    typeofRate: typeof afterMutate,
+                    finalLocal: customerIndustryCommissionRate,
+                    closureStillSeesRow: savedFinder ? savedFinder() : null,
+                };
+            }
+            return { picked };
+        }
+
+        globalThis.__out = "pending";
+        (async () => {
+            const runs = [];
+            for (let i = 0; i < 6; i++) {
+                runs.push(await materializeDraft(2, i % 2 === 0 ? "none" : "rate"));
+            }
+            globalThis.__out = JSON.stringify(runs);
+        })();
+    "#;
+    let (out, compiled_async) = eval_async_parity(src);
+    assert!(
+        compiled_async >= 1,
+        "expected materializeDraft to compile in Async Baseline JIT, got {compiled_async}"
+    );
+    assert!(
+        !out.contains("\"typeofRate\":\"object\""),
+        "stale upvalue leaked into local: {out}"
+    );
+    assert!(out.contains("\"typeofRate\":\"undefined\""), "got {out}");
+    assert!(
+        out.contains("\"closureStillSeesRow\":\"LEAKED_ROW\""),
+        "got {out}"
+    );
+}
+
+#[test]
+fn async_jit_closed_block_upvalue_survives_yield_dst_register_reuse() {
+    // Regression for stale `saved_upvalues` + `try_step_gen_jit` `yield_dst` writeback:
+    // If a subsequent `const reused = await ...` reuses the closed local's register as
+    // `yield_dst`, resuming MUST NOT overwrite the previously closed closure's upvalue cell!
+    let src = r#"
+        const tick = (v) => new Promise((r) => Promise.resolve().then(() => r(v)));
+
+        async function variantYieldDst(tag) {
+            let getter;
+            {
+                const captured = await tick("ORIGINAL_" + tag);
+                getter = () => captured;
+                await tick(1);
+            }
+            {
+                const reused = await tick("OVERWRITTEN_" + tag);
+                const second = await tick("SECOND_" + tag);
+                return { fromClosure: getter(), reused, second };
+            }
+        }
+
+        globalThis.__out = "pending";
+        (async () => {
+            const res = [];
+            for (let i = 0; i < 5; i++) {
+                res.push(await variantYieldDst(i));
+            }
+            globalThis.__out = JSON.stringify(res);
+        })();
+    "#;
+    let (out, compiled_async) = eval_async_parity(src);
+    assert!(compiled_async >= 1, "got {compiled_async}");
+    assert!(
+        out.contains("\"fromClosure\":\"ORIGINAL_0\",\"reused\":\"OVERWRITTEN_0\""),
+        "got {out}"
+    );
+    assert!(
+        out.contains("\"fromClosure\":\"ORIGINAL_4\",\"reused\":\"OVERWRITTEN_4\""),
+        "got {out}"
+    );
+}
+
+#[test]
+fn async_jit_sequential_blocks_loops_bailout_and_sync_gen_upvalue_isolation() {
+    // Covers:
+    // 1. Multiple sequential sibling blocks (capturing -> non-capturing -> capturing -> non-capturing)
+    // 2. Per-iteration `for (let i = ...)` lexical captures across `await` + post-loop reuse
+    // 3. Bailout to interpreter (`try/catch/finally`) AFTER closing a block upvalue across `await`
+    // 4. Sync generator (`function*`) with lexical block capture + `yield` + sibling reuse + `yield`
+    let src = r#"
+        const tick = (v) => new Promise((r) => Promise.resolve().then(() => r(v)));
+
+        async function multiBlockAndLoop(seed) {
+            const readers = [];
+            {
+                let a = await tick(seed + 1);
+                readers.push(() => a);
+                a = a + 10;
+                await tick(0);
+            }
+            let midUnset;
+            {
+                let b;
+                const x = await tick(seed + 2);
+                midUnset = [typeof b, x];
+            }
+            {
+                let c = await tick("C" + seed);
+                readers.push(() => c);
+                await tick(0);
+                c = c + "!";
+            }
+            const loopGetters = [];
+            for (let i = 0; i < 4; i++) {
+                const snap = await tick(seed * 10 + i);
+                loopGetters.push(() => `${i}:${snap}`);
+                await tick(i);
+            }
+            const forOfGetters = [];
+            for (const item of [seed + 1, seed + 2, seed + 3, seed + 4]) {
+                const doubled = await tick(item * 2);
+                forOfGetters.push(() => `${item}->${doubled}`);
+                if (item === seed + 2) continue;
+                await tick(item);
+            }
+            let afterLoop;
+            {
+                let d;
+                const y = await tick("after");
+                afterLoop = [typeof d, y];
+            }
+            // Now trigger interpreter bailout via `try/catch/finally` AFTER all previous blocks closed!
+            let bailoutResult = null;
+            try {
+                let e;
+                const z = await tick("in_try");
+                if (typeof e !== "undefined") throw new Error("CORRUPTED_E:" + JSON.stringify(e));
+                bailoutResult = [typeof e, z];
+            } catch (err) {
+                bailoutResult = ["ERR", err.message];
+            } finally {
+                bailoutResult.push("fin");
+            }
+            return {
+                readers: readers.map((f) => f()),
+                midUnset,
+                loopVals: loopGetters.map((f) => f()),
+                forOfVals: forOfGetters.map((f) => f()),
+                afterLoop,
+                bailoutResult,
+            };
+        }
+
+        function* syncGenClosedBlock(seed) {
+            let fn;
+            {
+                const secret = { s: "GEN_" + seed };
+                fn = () => secret.s;
+                yield "y1";
+            }
+            {
+                let clean;
+                const sent = yield "y2";
+                return { fromClosure: fn(), typeofClean: typeof clean, sent };
+            }
+        }
+
+        globalThis.__out = "pending";
+        (async () => {
+            const asyncOut = [];
+            for (let i = 0; i < 4; i++) {
+                asyncOut.push(await multiBlockAndLoop(i));
+            }
+            const genOut = [];
+            for (let i = 0; i < 4; i++) {
+                const g = syncGenClosedBlock(i);
+                const s1 = g.next();
+                const s2 = g.next("ignored");
+                const s3 = g.next("SENT_" + i);
+                genOut.push([s1, s2, s3]);
+            }
+            globalThis.__out = JSON.stringify({ asyncOut, genOut });
+        })();
+    "#;
+    let (out, compiled_async) = eval_async_parity(src);
+    assert!(
+        compiled_async >= 2,
+        "expected async + sync gen compiled, got {compiled_async}"
+    );
+    assert!(!out.contains("CORRUPTED_E"), "got {out}");
+    assert!(out.contains("\"typeofClean\":\"undefined\""), "got {out}");
+    assert!(out.contains("\"fromClosure\":\"GEN_3\""), "got {out}");
+}

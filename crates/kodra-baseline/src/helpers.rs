@@ -3603,34 +3603,44 @@ fn find_executing_gen_idx_cold(vm: &Vm, target: usize, slot: usize) -> Option<us
 
 /// Hydrate `cells_off` on entry to a resumed `BaselineGenFn` (`resume_pc != 0`) from
 /// `GeneratorData.saved_upvalues`, returning `1` iff at least one captured-local cell was loaded.
+///
+/// Ownership transfers from `GeneratorData.saved_upvalues` into the active stack frame's
+/// `cells_off` array (matching `Vm::step_generator`'s `std::mem::take`), so `Op::CloseUpvalues`
+/// clearing `cells_off[r] = u32::MAX` permanently detaches closed block locals instead of leaving
+/// stale `(r, uv_id)` entries behind across subsequent suspends/resumes.
 pub extern "C" fn baseline_gen_load_cells(
     vm: *mut Vm,
     regs_ptr: *mut u64,
     cell_ids: *mut u32,
     num_regs: u32,
 ) -> u64 {
-    let vm_ref = unsafe { &*vm };
+    let vm_ref = unsafe { &mut *vm };
     let gid = vm_ref.jit_active_gen_gid as usize;
     if gid >= vm_ref.heap.generators.len() || cell_ids.is_null() {
         return 0;
     }
-    let g = &vm_ref.heap.generators[gid];
-    if g.saved_upvalues.is_empty() {
+    if !matches_gen_regs(&vm_ref.heap.generators[gid], regs_ptr as usize) {
+        return 0;
+    }
+    if vm_ref.heap.generators[gid].saved_upvalues.is_empty() {
         return 0;
     }
     let n = num_regs as usize;
     let mut loaded = 0u64;
+    let upvalues = &vm_ref.heap.upvalues;
+    let g = &mut vm_ref.heap.generators[gid];
     for &(r, uv_id) in &g.saved_upvalues {
         if r < n {
             unsafe {
                 *cell_ids.add(r) = uv_id;
-                if let Some(UpvalueState::Closed(v)) = vm_ref.heap.upvalues.get(uv_id as usize) {
+                if let Some(UpvalueState::Closed(v)) = upvalues.get(uv_id as usize) {
                     *regs_ptr.add(r) = v.bits();
                 }
             }
             loaded = 1;
         }
     }
+    g.saved_upvalues.clear();
     loaded
 }
 
@@ -3685,9 +3695,12 @@ pub extern "C" fn baseline_gen_flush_cells(
         });
     let n = num_regs as usize;
     if is_lazy {
-        if !cell_ids.is_null() {
-            LAZY_PENDING_UPVALUES.with(|buf| {
-                let mut v = buf.borrow_mut();
+        LAZY_PENDING_UPVALUES.with(|buf| {
+            let mut v = buf.borrow_mut();
+            if !v.is_empty() {
+                v.retain(|&(rp, _, _)| rp != target);
+            }
+            if !cell_ids.is_null() {
                 for r in 0..n {
                     let uv_id = unsafe { *cell_ids.add(r) };
                     if uv_id != u32::MAX {
@@ -3701,8 +3714,8 @@ pub extern "C" fn baseline_gen_flush_cells(
                         v.push((target, r, uv_id));
                     }
                 }
-            });
-        }
+            }
+        });
         return;
     }
     let active_gid = vm_ref.jit_active_gen_gid as usize;
@@ -3717,8 +3730,8 @@ pub extern "C" fn baseline_gen_flush_cells(
     };
     let Some(gid) = gid_opt else {
         // Initial stack-buffered `async` call before `GeneratorData` exists: flush into `vm.jit_flushed_upvalues`!
+        vm_ref.jit_flushed_upvalues.clear();
         if !cell_ids.is_null() {
-            vm_ref.jit_flushed_upvalues.clear();
             for r in 0..n {
                 let uv_id = unsafe { *cell_ids.add(r) };
                 if uv_id != u32::MAX {
@@ -3736,6 +3749,7 @@ pub extern "C" fn baseline_gen_flush_cells(
         return;
     };
     let mut flushed_any = false;
+    vm_ref.heap.generators[gid].saved_upvalues.clear();
     if !cell_ids.is_null() {
         for r in 0..n {
             let uv_id = unsafe { *cell_ids.add(r) };
