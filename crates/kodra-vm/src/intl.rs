@@ -4038,21 +4038,85 @@ enum CollationToken {
     Char(u32, u16, bool, u32),
 }
 
+const PRIMARY_DIGIT_BASE: u32 = 0x0020_0000;
+const PRIMARY_LATIN_BASE: u32 = 0x0030_0000;
+
 fn primary_weight_for(c: char) -> u32 {
-    // UCA-inspired primary ordering: whitespace/punctuation < digits < Latin letters < other scripts
+    // Unicode UCA / ICU primary ordering:
+    // whitespace < punctuation < symbols & emoji < currency < digits < Latin < other scripts.
     if c.is_whitespace() {
-        return 0x0100 + (c as u32 & 0xFF);
-    }
-    if c.is_ascii_punctuation() {
-        return 0x0200 + (c as u32);
+        return 0x0001_0000 + (c as u32 & 0xFFFF);
     }
     if c.is_ascii_digit() {
-        return 0x0400 + (c as u32 - '0' as u32);
+        return PRIMARY_DIGIT_BASE + (c as u32 - '0' as u32);
     }
     if c.is_ascii_lowercase() {
-        return 0x0500 + (c as u32 - 'a' as u32) * 16;
+        return PRIMARY_LATIN_BASE + (c as u32 - 'a' as u32) * 16;
     }
-    0x1000 + (c as u32)
+    // Exact UCA/CLDR order for ASCII punctuation + common Unicode punctuation/symbols/currency.
+    match c {
+        '_' => return 0x0002_0010,
+        '-' => return 0x0002_0020,
+        '\u{2013}' => return 0x0002_0021, // –
+        '\u{2014}' => return 0x0002_0022, // —
+        ',' => return 0x0002_0030,
+        ';' => return 0x0002_0031,
+        ':' => return 0x0002_0032,
+        '!' => return 0x0002_0033,
+        '?' => return 0x0002_0034,
+        '.' => return 0x0002_0035,
+        '\u{2026}' => return 0x0002_0036, // …
+        '\'' => return 0x0002_0037,
+        '"' => return 0x0002_0038,
+        '(' => return 0x0002_0040,
+        ')' => return 0x0002_0041,
+        '[' => return 0x0002_0042,
+        ']' => return 0x0002_0043,
+        '{' => return 0x0002_0044,
+        '}' => return 0x0002_0045,
+        '\u{00A7}' => return 0x0002_0050, // §
+        '@' => return 0x0002_0051,
+        '*' => return 0x0002_0052,
+        '/' => return 0x0002_0053,
+        '\\' => return 0x0002_0054,
+        '&' => return 0x0002_0055,
+        '#' => return 0x0002_0056,
+        '%' => return 0x0002_0057,
+        '`' => return 0x0002_0060,
+        '^' => return 0x0002_0061,
+        '\u{00B0}' => return 0x0002_0062, // °
+        '\u{2192}' => return 0x0002_0063, // →
+        '+' => return 0x0002_0070,
+        '<' => return 0x0002_0071,
+        '=' => return 0x0002_0072,
+        '>' => return 0x0002_0073,
+        '|' => return 0x0002_0074,
+        '~' => return 0x0002_0075,
+        '$' => return 0x0018_0010,
+        '\u{00A2}' => return 0x0018_0011, // ¢
+        '\u{00A3}' => return 0x0018_0012, // £
+        '\u{00A4}' => return 0x0018_0013, // ¤
+        '\u{00A5}' => return 0x0018_0014, // ¥
+        '\u{20AC}' => return 0x0018_0020, // €
+        _ => {}
+    }
+    let cp = c as u32;
+    if matches!(cp, 0x20A0..=0x20CF) {
+        return 0x0018_0100 + (cp - 0x20A0);
+    }
+    if matches!(
+        cp,
+        0x00A1..=0x00BF | 0x2000..=0x206F | 0x3000..=0x303F | 0xFE50..=0xFE6F
+    ) {
+        return 0x0003_0000 + cp;
+    }
+    if matches!(
+        cp,
+        0x2100..=0x2BFF | 0x1F000..=0x1FFFF | 0xFE00..=0xFE0F
+    ) {
+        return 0x0004_0000 + cp;
+    }
+    0x0040_0000 + cp
 }
 
 fn tokenize_for_collation(s: &str, cfg: &CollatorConfig) -> Vec<CollationToken> {
@@ -4123,7 +4187,7 @@ fn tokenize_for_collation(s: &str, cfg: &CollatorConfig) -> Vec<CollationToken> 
         // Spanish `ñ` / `Ñ` sorts after `n` as a primary letter in standard Spanish collation!
         if spanish_trad && matches!(c, 'ñ' | 'Ñ') {
             out.push(CollationToken::Char(
-                0x0500 + (b'n' - b'a') as u32 * 16 + 8,
+                PRIMARY_LATIN_BASE + (b'n' - b'a') as u32 * 16 + 8,
                 0,
                 c == 'Ñ',
                 c as u32,
@@ -4162,8 +4226,8 @@ fn compare_tokens_primary(a: &CollationToken, b: &CollationToken) -> std::cmp::O
         (CollationToken::Num(na, _), CollationToken::Num(nb, _)) => {
             na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
         }
-        (CollationToken::Num(_, _), CollationToken::Char(pb, _, _, _)) => 0x0400u32.cmp(pb),
-        (CollationToken::Char(pa, _, _, _), CollationToken::Num(_, _)) => pa.cmp(&0x0400u32),
+        (CollationToken::Num(_, _), CollationToken::Char(pb, _, _, _)) => PRIMARY_DIGIT_BASE.cmp(pb),
+        (CollationToken::Char(pa, _, _, _), CollationToken::Num(_, _)) => pa.cmp(&PRIMARY_DIGIT_BASE),
         (CollationToken::Char(pa, _, _, _), CollationToken::Char(pb, _, _, _)) => pa.cmp(pb),
     }
 }
@@ -7056,9 +7120,11 @@ fn ensure_coll_proto(vm: &mut Vm) -> u32 {
     proto
 }
 
-fn intl_coll_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+fn parse_collator_config(
+    vm: &mut Vm,
+    locales_arg: Value,
+    options_arg: Value,
+) -> Result<CollatorConfig, Value> {
     let requested = canonicalize_locale_list(vm, locales_arg)?;
     let opts = coerce_options_to_object(vm, options_arg, false)?;
 
@@ -7135,7 +7201,7 @@ fn intl_coll_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         }
     }
 
-    let cfg = CollatorConfig {
+    Ok(CollatorConfig {
         locale: base_locale,
         usage,
         sensitivity,
@@ -7143,7 +7209,56 @@ fn intl_coll_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         collation,
         numeric,
         case_first,
-    };
+    })
+}
+
+/// ECMA-402 `String.prototype.localeCompare(that [, locales [, options]])` entry point.
+pub(crate) fn locale_compare_ecma402(
+    vm: &mut Vm,
+    a: &str,
+    b: &str,
+    locales_arg: Value,
+    options_arg: Value,
+) -> Result<i32, Value> {
+    // Fast zero-alloc path for the pervasive `a.localeCompare(b)` and `a.localeCompare(b, "pt-BR")` calls
+    // without options or Unicode `-u-` locale extensions.
+    if options_arg.is_undefined() {
+        if locales_arg.is_undefined() {
+            let cfg = CollatorConfig {
+                locale: "en-US".to_owned(),
+                usage: "sort".to_owned(),
+                sensitivity: "variant".to_owned(),
+                ignore_punctuation: false,
+                collation: "default".to_owned(),
+                numeric: false,
+                case_first: "false".to_owned(),
+            };
+            return Ok(collate_strings(a, b, &cfg));
+        }
+        if let Some(lsid) = locales_arg.as_str_id() {
+            let lstr = vm.heap.strings[lsid as usize].as_str();
+            if matches!(lstr, "pt-BR" | "pt" | "en-US" | "en" | "fr-FR" | "fr" | "it" | "de-DE" | "de" | "es" | "es-ES") {
+                let cfg = CollatorConfig {
+                    locale: lstr.to_owned(),
+                    usage: "sort".to_owned(),
+                    sensitivity: "variant".to_owned(),
+                    ignore_punctuation: false,
+                    collation: "default".to_owned(),
+                    numeric: false,
+                    case_first: "false".to_owned(),
+                };
+                return Ok(collate_strings(a, b, &cfg));
+            }
+        }
+    }
+    let cfg = parse_collator_config(vm, locales_arg, options_arg)?;
+    Ok(collate_strings(a, b, &cfg))
+}
+
+fn intl_coll_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let cfg = parse_collator_config(vm, locales_arg, options_arg)?;
 
     let default_proto = ensure_coll_proto(vm);
     let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;

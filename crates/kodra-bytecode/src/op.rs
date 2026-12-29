@@ -438,6 +438,18 @@ pub struct CallSiteInfo {
     pub prop_span: Span,
 }
 
+/// Zero-overhead unwind metadata for a `for..of` / `for await..of` loop body.
+/// Stored inner-to-outer so exception / `generator.return()` unwinding closes
+/// every exited active iterator in exact ECMA-262 order without per-loop handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterCloseRegion {
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub iter_reg: u16,
+    pub done_reg: u16,
+    pub is_async: bool,
+}
+
 /// A compiled function or top-level script chunk.
 #[derive(Debug, Clone)]
 pub struct Chunk {
@@ -469,6 +481,10 @@ pub struct Chunk {
     pub local_names: Vec<Atom>,
     /// Sparse `obj.prop(...)` call-site metadata (sorted ascending by `call_pc`).
     pub call_sites: Vec<CallSiteInfo>,
+    /// Zero-overhead unwind regions for `for..of` / `for await..of` (inner-to-outer).
+    pub iter_close_regions: Vec<IterCloseRegion>,
+    /// Tagged template callsite `(cooked, raw)` string lists.
+    pub template_sites: Vec<(Box<[Box<str>]>, Box<[Box<str>]>)>,
     /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
     pub hot_count: u32,
     /// Optional TypeScript type hints preserved by `kodra-ts` for guarded Tier-2 specialization.
@@ -503,6 +519,8 @@ impl Chunk {
             spans: Vec::new(),
             local_names: Vec::new(),
             call_sites: Vec::new(),
+            iter_close_regions: Vec::new(),
+            template_sites: Vec::new(),
             hot_count: 0,
             type_hints: None,
         }

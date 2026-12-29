@@ -3957,12 +3957,16 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         .heap_gvn
                         .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_) | HeapKey::ObjLength(_)));
                 }
-                Op::StoreGlobal { atom, val } => {
+                Op::StoreGlobal { atom, val, mode } => {
                     facts.heap_gvn.remove(&HeapKey::GlobalSlot(atom));
-                    facts.heap_gvn.insert(HeapKey::GlobalSlot(atom), val);
-                    // Note: global stores on `globalThis` could hit a setter; conservatively clear
-                    // mutable shapes/heap just like CallOrControl.
-                    facts.heap_gvn.retain(|k, _| matches!(*k, HeapKey::GlobalSlot(a) if a == atom));
+                    if mode == 0 {
+                        facts.heap_gvn.insert(HeapKey::GlobalSlot(atom), val);
+                        facts.heap_gvn.retain(|k, _| matches!(*k, HeapKey::GlobalSlot(a) if a == atom));
+                    } else {
+                        facts.heap_gvn.clear();
+                    }
+                    // Note: global stores on `globalThis` could hit a setter or be ignored if non-writable;
+                    // conservatively clear mutable shapes/heap just like CallOrControl.
                     facts.known_shapes.clear();
                     facts.known_dense_arrays.clear();
                     facts.proto_epoch_checked = None;

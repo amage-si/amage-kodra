@@ -3104,6 +3104,7 @@ impl<'a> MutationScanner<'a> {
                     self.scan_expr(e);
                 }
             }
+            ExprKind::TemplateObject { .. } => {}
             ExprKind::FnExpr(f) | ExprKind::Arrow(f) => self.scan_function(f),
             ExprKind::ClassExpr(c) => self.scan_class(c),
             ExprKind::Unary { arg, .. } => self.scan_expr(arg),
@@ -4219,6 +4220,7 @@ impl<'a> AstLowerer<'a> {
                     .map(|e| self.rewrite_expr(e, false))
                     .collect(),
             },
+            ExprKind::TemplateObject { cooked, raw } => ExprKind::TemplateObject { cooked, raw },
             ExprKind::FnExpr(f) => ExprKind::FnExpr(Box::new(self.rewrite_function(*f))),
             ExprKind::Arrow(f) => ExprKind::Arrow(Box::new(self.rewrite_function(*f))),
             ExprKind::ClassExpr(c) => ExprKind::ClassExpr(Box::new(self.rewrite_class(*c))),

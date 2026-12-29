@@ -791,6 +791,10 @@ impl GcScratch {
     #[inline]
     fn trace_old_generator(&mut self, heap: &Heap, gid: u32) {
         let g = &heap.generators[gid as usize];
+        for item in &g.async_gen_queue {
+            self.mark_value(item.arg);
+            self.mark_obj(item.out_prom_oid);
+        }
         if g.state == GeneratorState::Completed {
             return;
         }
@@ -1080,6 +1084,17 @@ impl GcScratch {
             for (&eid, &v) in &heap.prepared_error_stacks {
                 if self.old_marked_errors.get(eid as usize) {
                     self.mark_value(v);
+                }
+            }
+        }
+        if !heap.arguments_map.is_empty() {
+            for (&arg_oid, uvs) in &heap.arguments_map {
+                if self.old_marked_objects.get(arg_oid as usize) {
+                    for &uv_opt in uvs {
+                        if let Some(uv_id) = uv_opt {
+                            self.mark_upvalue(heap, uv_id);
+                        }
+                    }
                 }
             }
         }
@@ -1395,6 +1410,10 @@ impl GcScratch {
             }
             for &(_, uv_id) in &g.saved_upvalues {
                 self.mark_upvalue(heap, uv_id);
+            }
+            for item in &g.async_gen_queue {
+                self.mark_value(item.arg);
+                self.mark_obj(item.out_prom_oid);
             }
         }
     }
@@ -2235,6 +2254,11 @@ impl Vm {
                 ms.mark_obj(oid);
             }
         }
+        for &toid in self.heap.template_cache.values() {
+            if toid != INVALID_OBJ {
+                ms.mark_obj(toid);
+            }
+        }
 
         // Open upvalues on the active register stack
         for &(stack_idx, uv_id) in &self.open_upvalues {
@@ -2419,6 +2443,7 @@ impl Vm {
         if !ms.live_weak_maps.is_empty()
             || !self.heap.finalization_registry_by_oid.is_empty()
             || !self.heap.disposable_stack_by_oid.is_empty()
+            || !self.heap.arguments_map.is_empty()
             || !self.heap.accessors.is_empty()
         {
             loop {
@@ -2496,6 +2521,25 @@ impl Vm {
                         }
                         if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
                             progressed = true;
+                        }
+                    }
+                }
+                // Live mapped sloppy `arguments` objects root their parameter upvalues
+                if !self.heap.arguments_map.is_empty() {
+                    for (&arg_oid, uvs) in &self.heap.arguments_map {
+                        if ms.marked_objects.get(arg_oid as usize) {
+                            let before_o = ms.obj_worklist.len();
+                            let before_p = ms.promise_worklist.len();
+                            for &uv_opt in uvs {
+                                if let Some(uv_id) = uv_opt {
+                                    ms.mark_upvalue(&self.heap, uv_id);
+                                }
+                            }
+                            if ms.obj_worklist.len() > before_o
+                                || ms.promise_worklist.len() > before_p
+                            {
+                                progressed = true;
+                            }
                         }
                     }
                 }
@@ -2914,6 +2958,12 @@ impl Vm {
                     self.heap.disposable_stacks[ds_idx].entries.clear();
                 }
             }
+        }
+        // Drop dead mapped sloppy `arguments` entries
+        if !self.heap.arguments_map.is_empty() {
+            self.heap
+                .arguments_map
+                .retain(|&arg_oid, _| ms.marked_objects.get(arg_oid as usize));
         }
 
         // --- 3. Sweep phase ---

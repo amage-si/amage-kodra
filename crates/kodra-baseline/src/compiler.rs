@@ -24,6 +24,7 @@ use crate::helpers::{
     baseline_gen_fused_inline_bailout, baseline_gen_fused_inline_tail_attach,
     baseline_gen_fused_inline_yield, baseline_gen_load_cells, baseline_gen_yield_star, baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic,
     baseline_get_super_prop, baseline_gt_checked, baseline_gte_checked, baseline_iter_close,
+    baseline_iter_close_abrupt_preserving_exc,
     baseline_iter_init, baseline_iter_init_warm, baseline_iter_next, baseline_load_str_const_cached,
     baseline_load_super_ctor, baseline_load_super_proto, baseline_lt_checked, baseline_lte_checked,
     baseline_materialize_fast_iter, baseline_record_call_feedback, baseline_resolve_obj_lit_shape,
@@ -7456,8 +7457,12 @@ impl<'a> Emitter<'a> {
                 self.load_reg_val(Reg::Rsi, ins.a);
                 self.load_reg_val(Reg::Rdx, ins.b);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a
-                    .call_abs(jit_v06_helpers::jit_in as *const () as usize);
+                let helper = if ins.flags != 0 {
+                    jit_v06_helpers::jit_for_in_key_alive as *const () as usize
+                } else {
+                    jit_v06_helpers::jit_in as *const () as usize
+                };
+                self.a.call_abs(helper);
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.store_reg_val(ins.dst, Reg::Rax);
@@ -8639,6 +8644,12 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ae, slow);
 
                 self.a.mov_rm64(Reg::R8, Reg::R8, 0); // hdr.ptr
+                // Check for array hole (`Value::EMPTY`) so inherited Array.prototype
+                // numeric setters or non-writable properties are never bypassed!
+                self.a.mov_rm64_sib(Reg::Rax, Reg::R8, Reg::R9, 8, 0);
+                self.a.mov_r_imm64(Reg::R10, Value::EMPTY.bits());
+                self.a.cmp_rr(Reg::Rax, Reg::R10);
+                self.a.jcc(Cc::E, slow);
                 self.a.mov_mr64_sib(Reg::R8, Reg::R9, 8, 0, Reg::Rcx);
                 self.a.jmp(dirty_and_done);
 
@@ -9843,6 +9854,117 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Abruptly close any live sync `for..of` iterator regions not enclosing `target_rip`
+    /// (`Some(stack_off)` when catching into `catch`/`finally`, or `None` when unwinding
+    /// out of the function). Preserves `vm.pending_exception`.
+    fn emit_abrupt_close_iter_regions(&mut self, target_rip_slot: Option<i32>) {
+        if self.chunk.iter_close_regions.is_empty() {
+            return;
+        }
+        let regions: Vec<_> = self
+            .chunk
+            .iter_close_regions
+            .iter()
+            .rev()
+            .filter(|r| !r.is_async)
+            .copied()
+            .collect();
+        if regions.is_empty() {
+            return;
+        }
+        for reg in regions {
+            let skip = self.a.create_label();
+            // 1. Only close if `done_reg == Value::FALSE` (active inside loop body).
+            self.load_reg_val(Reg::Rdx, reg.done_reg);
+            self.a.mov_r_imm64(Reg::Rcx, Value::FALSE.bits());
+            self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+            self.a.jcc(Cc::Ne, skip);
+
+            // 2. If jumping to a local `catch`/`finally` inside `[start_pc, end_pc)`, keep open!
+            if let Some(tgt_off) = target_rip_slot {
+                let start_pc = reg.start_pc as usize;
+                let end_pc = reg.end_pc as usize;
+                if start_pc < self.pc_labels.len() && end_pc < self.pc_labels.len() {
+                    let do_close = self.a.create_label();
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rsp, tgt_off);
+                    self.a.lea_rip_label(Reg::R8, self.pc_labels[start_pc]);
+                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.a.jcc(Cc::B, do_close);
+                    self.a.lea_rip_label(Reg::R8, self.pc_labels[end_pc]);
+                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.a.jcc(Cc::B, skip);
+                    self.a.bind_label(do_close);
+                }
+            }
+
+            // 3. Mark done = TRUE BEFORE calling `.return()` (prevents double-closing).
+            self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
+            self.store_reg_val(reg.done_reg, Reg::Rcx);
+
+            let slot = self.fast_iter_slot_for(reg.iter_reg);
+            if slot >= 0 {
+                let it_off = self.iters_off + (slot as i32) * 16;
+                let str_guard = self.a.create_label();
+                let clean_fast = self.a.create_label();
+                let mat_and_close = self.a.create_label();
+                let slow_obj_close = self.a.create_label();
+                let call_close = self.a.create_label();
+
+                self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
+                self.a.test_rr(Reg::R8, Reg::R8);
+                self.a.jcc(Cc::E, slow_obj_close);
+
+                self.a.mov_rr(Reg::Rcx, Reg::R8);
+                self.a.shr_ri(Reg::Rcx, 48);
+                self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
+                self.a.jcc(Cc::Ne, str_guard);
+
+                self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                self.a
+                    .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
+                self.a.jcc(Cc::Ne, mat_and_close);
+                self.a.jmp(clean_fast);
+
+                self.a.bind_label(str_guard);
+                self.emit_guard_str_iter_clean(mat_and_close);
+
+                self.a.bind_label(clean_fast);
+                self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                self.a.jmp(skip);
+
+                self.a.bind_label(mat_and_close);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_rr(Reg::Rsi, Reg::R8);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                self.a
+                    .call_abs(baseline_materialize_fast_iter as *const () as usize);
+                self.reload_objs_ptr();
+                self.store_reg_val(reg.iter_reg, Reg::Rax);
+                self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                self.a.jmp(call_close);
+
+                self.a.bind_label(slow_obj_close);
+                self.load_reg_val(Reg::Rsi, reg.iter_reg);
+
+                self.a.bind_label(call_close);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
+                self.a
+                    .call_abs(baseline_iter_close_abrupt_preserving_exc as *const () as usize);
+                self.reload_objs_ptr();
+            } else {
+                self.load_reg_val(Reg::Rsi, reg.iter_reg);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
+                self.a
+                    .call_abs(baseline_iter_close_abrupt_preserving_exc as *const () as usize);
+                self.reload_objs_ptr();
+            }
+            self.a.bind_label(skip);
+        }
+    }
+
     /// Emit shared cold stubs: stack overflow, exception dispatcher (`try/catch/finally`),
     /// return-unwind (`finally`), and epilogue.
     fn emit_tails(&mut self) {
@@ -9958,6 +10080,8 @@ impl<'a> Emitter<'a> {
             }
 
             self.a.bind_label(jump_catch);
+            self.emit_abrupt_close_iter_regions(Some(TMP_SLOT_OFF));
+            self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
             self.a.jmp_r(Reg::Rdx);
 
             if self.plan.has_finally {
@@ -9974,6 +10098,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::R10, 8, Reg::Rcx); // pending_ret = EMPTY
                 self.a.add_ri(Reg::R11, 1);
                 self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
+                self.emit_abrupt_close_iter_regions(Some(TMP_SLOT3_OFF));
                 self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT3_OFF);
                 self.a.jmp_r(Reg::Rdx);
             }
@@ -10015,6 +10140,7 @@ impl<'a> Emitter<'a> {
 
         // Uncaught exception return
         self.a.bind_label(self.exc_ret_lbl);
+        self.emit_abrupt_close_iter_regions(None);
         if self.mode == CompileMode::Generator {
             self.a.mov_rm64(Reg::R8, Reg::Rsp, GEN_OUT_STATUS_OFF);
             self.a.mov_mi32(Reg::R8, 0, GEN_STATUS_EXCEPTION as i32);

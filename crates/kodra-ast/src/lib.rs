@@ -746,6 +746,10 @@ pub enum ExprKind {
         quasis: Vec<Box<str>>,
         exprs: Vec<Expr>,
     },
+    TemplateObject {
+        cooked: Vec<Box<str>>,
+        raw: Vec<Box<str>>,
+    },
     FnExpr(Box<Function>),
     Arrow(Box<Function>),
     ClassExpr(Box<Class>),

@@ -934,7 +934,7 @@ fn eval_pow(vm: &mut Vm, av: Value, bv: Value) -> Result<Value, Value> {
     }
     let a = vm.try_to_number(av)?;
     let b = vm.try_to_number(bv)?;
-    Ok(Value::from_f64(a.powf(b)))
+    Ok(Value::from_f64(kodra_vm::jit_v06_helpers::js_pow(a, b)))
 }
 
 fn eval_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Value> {

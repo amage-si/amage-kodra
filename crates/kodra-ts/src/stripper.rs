@@ -30,6 +30,7 @@ struct Checkpoint {
     prev_end: u32,
     patch_mark: PatchMark,
     depth: u16,
+    block_depth: u16,
     table_lens: (usize, usize, usize, usize),
 }
 
@@ -218,6 +219,8 @@ pub struct Stripper<'a> {
     prev_end: u32,
     patches: PatchBuilder,
     depth: u16,
+    block_depth: u16,
+    enum_scopes: Vec<HashSet<String>>,
     type_table: TsTypeTable,
 }
 
@@ -232,6 +235,8 @@ impl<'a> Stripper<'a> {
             prev_end: 0,
             patches: PatchBuilder::new(),
             depth: 0,
+            block_depth: 0,
+            enum_scopes: Vec::new(),
             type_table: TsTypeTable::default(),
         };
         s.walk_program()?;
@@ -265,6 +270,7 @@ impl<'a> Stripper<'a> {
             prev_end: self.prev_end,
             patch_mark: self.patches.mark(),
             depth: self.depth,
+            block_depth: self.block_depth,
             table_lens: self.type_table.checkpoint_lens(),
         }
     }
@@ -276,6 +282,8 @@ impl<'a> Stripper<'a> {
         self.prev_end = cp.prev_end;
         self.patches.rollback(cp.patch_mark);
         self.depth = cp.depth;
+        self.block_depth = cp.block_depth;
+        self.enum_scopes.truncate(cp.block_depth as usize);
         self.type_table.rollback_lens(cp.table_lens);
     }
 
@@ -411,11 +419,15 @@ impl<'a> Stripper<'a> {
 
     fn walk_block(&mut self) -> Result<(), TsError> {
         self.enter_depth()?;
+        self.block_depth += 1;
+        self.enum_scopes.push(HashSet::new());
         self.expect(TokKind::LBrace)?;
         while self.cur.kind != TokKind::RBrace && self.cur.kind != TokKind::Eof {
             self.walk_stmt()?;
         }
         let _ = self.eat(TokKind::RBrace)?;
+        self.enum_scopes.pop();
+        self.block_depth -= 1;
         self.leave_depth();
         Ok(())
     }
@@ -1546,6 +1558,16 @@ impl<'a> Stripper<'a> {
         let mut pieces: Vec<ReplacePiece> = Vec::new();
         let prefix = if is_export {
             format!("export var {enum_name};(function({enum_name}){{{header_gap}")
+        } else if self.block_depth > 0 {
+            let already_declared = self
+                .enum_scopes
+                .last_mut()
+                .is_some_and(|scope| !scope.insert(enum_name.clone()));
+            if already_declared {
+                format!("(function({enum_name}){{{header_gap}")
+            } else {
+                format!("let {enum_name};(function({enum_name}){{{header_gap}")
+            }
         } else {
             format!("var {enum_name};(function({enum_name}){{{header_gap}")
         };

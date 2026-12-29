@@ -1853,7 +1853,7 @@ mod x64_impl {
                             c.n_obj_lit += 1;
                         }
                     }
-                    Op::In => c.n_in += 1,
+                    Op::In if ins.flags == 0 => c.n_in += 1,
                     Op::Instanceof => c.n_instanceof += 1,
                     Op::Construct => c.n_construct += 1,
                     Op::ConstructSpread if ins.flags == 1 => c.n_super += 1,

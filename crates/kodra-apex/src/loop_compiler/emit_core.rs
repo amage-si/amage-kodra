@@ -7879,6 +7879,18 @@ impl<'a> LoopEmitter<'a> {
                         self.a.leave_cold();
                     }
                 }
+                Op::In if ins.flags != 0 => {
+                    self.emit_clear_cse_and_inline_on_slow(pc);
+                    self.load_reg_canon(Reg::Rsi, ins.a, Reg::Rcx);
+                    self.load_reg_canon(Reg::Rdx, ins.b, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.call_abs(
+                        jit_v06_helpers::jit_for_in_key_alive as *const () as usize,
+                    );
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                    self.store_reg_raw(ins.dst, Reg::Rax);
+                }
                 Op::In => {
                     debug_assert!(self.in_arena_idx < self.in_arena_len);
                     let cell_ptr =

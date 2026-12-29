@@ -565,6 +565,7 @@ enum AsyncIterRes {
 
 const ASYNC_SUSPEND_AWAIT: u16 = u16::MAX;
 const ASYNC_SUSPEND_ITER_CLOSE: u16 = u16::MAX - 1;
+const ASYNC_SUSPEND_YIELD: u16 = u16::MAX - 2;
 
 #[derive(Debug, Clone, Copy)]
 enum GenResume {
@@ -6618,12 +6619,26 @@ impl Vm {
             }
             return Ok(());
         }
-        // ECMA-262 §10.4.5.5: TypedArray exotic [[Set]] on prototype chain intercepts canonical numeric indices!
+        // ECMA-262 §10.1.9.2 & §10.4.5.5: Proxy and TypedArray exotic [[Set]] on prototype chain!
         if !has_own {
             let mut cur = self.heap.get_proto(oid);
             let mut depth = 0usize;
             while cur != INVALID_OBJ && depth < 64 {
-                if self.heap.objects[cur as usize].kind == ObjKind::TypedArray {
+                let ckind = self.heap.objects[cur as usize].kind;
+                if ckind == ObjKind::Proxy {
+                    if op_pc != PC_UNKNOWN {
+                        self.set_top_frame_pc(op_pc);
+                    }
+                    let key_val = self.atom_to_str_val(atom);
+                    let ok = crate::proxy_reflect::proxy_set_normalized(
+                        self, cur, key_val, val, obj_val,
+                    )?;
+                    if !ok && is_strict {
+                        return Err(self.throw_type_error("'set' on proxy returned falsish"));
+                    }
+                    return Ok(());
+                }
+                if ckind == ObjKind::TypedArray {
                     let s = self.interner.resolve(atom);
                     let is_canonical_num = s == "-0"
                         || s == "NaN"
@@ -7076,6 +7091,11 @@ impl Vm {
         if obj_val.is_nullish() {
             return Err(self.throw_type_error("Cannot read properties of null/undefined"));
         }
+        let key_val = if key_val.is_obj() {
+            self.to_property_key_val(key_val)?
+        } else {
+            key_val
+        };
         if let Some(oid) = obj_val.as_obj_id() {
             let kind = self.heap.objects[oid as usize].kind;
             if kind == ObjKind::Proxy {
@@ -7123,9 +7143,34 @@ impl Vm {
         }
         if let Some(oid) = obj_val.as_obj_id() {
             let obj = self.heap.objects[oid as usize];
+            if (obj.flags & FLAG_ARGUMENTS) != 0 && !self.heap.arguments_map.is_empty() {
+                let idx_opt = if let Some(i) = key_val.as_int() {
+                    (i >= 0).then_some(i as usize)
+                } else if let Some(sid) = key_val.as_str_id() {
+                    parse_canonical_array_index(self.heap.str_ref(sid)).map(|u| u as usize)
+                } else if let Some(f) = key_val.as_f64() {
+                    (f >= 0.0 && f.fract() == 0.0 && f < (u32::MAX as f64)).then_some(f as usize)
+                } else {
+                    None
+                };
+                if let Some(u) = idx_opt {
+                    if let Some(uv_id) = self
+                        .heap
+                        .arguments_map
+                        .get(&oid)
+                        .and_then(|uvs| uvs.get(u).copied().flatten())
+                    {
+                        let v = match self.heap.upvalues[uv_id as usize] {
+                            UpvalueState::Open(slot) => self.regs[slot],
+                            UpvalueState::Closed(v) => v,
+                        };
+                        return Ok(v);
+                    }
+                }
+            }
             let mut cached_str_atom: Option<Atom> = None;
             // Fast path for Plain object indexed by string key (`obj[str_key]` — zero String alloc, zero intern!)
-            if obj.kind == ObjKind::Plain && (obj.flags & FLAG_HAS_OWN_META) == 0 {
+            if obj.kind == ObjKind::Plain && (obj.flags & (FLAG_HAS_OWN_META | FLAG_ARGUMENTS)) == 0 {
                 if let Some(sid) = key_val.as_str_id() {
                     let shape = obj.shape;
                     let idx = ((shape.wrapping_mul(0x9E37_79B9) ^ sid) & REFLECT_SLOT_CACHE_MASK) as usize;
@@ -7379,6 +7424,14 @@ impl Vm {
 
     pub fn set_elem(&mut self, obj_val: Value, key_val: Value, val: Value) -> Result<(), Value> {
         let is_strict = self.is_current_strict();
+        if obj_val.is_nullish() {
+            return Err(self.throw_type_error("Cannot set properties of null/undefined"));
+        }
+        let key_val = if key_val.is_obj() {
+            self.to_property_key_val(key_val)?
+        } else {
+            key_val
+        };
         let Some(oid) = obj_val.as_obj_id() else {
             let atom = if let Some(sym_id) = key_val.as_sym_id() {
                 self.symbol_key_atom(sym_id)
@@ -7432,6 +7485,21 @@ impl Vm {
                 return Ok(());
             }
             let has_own = self.heap.get_own_prop(oid, atom).is_some();
+            if !has_own {
+                let mut cur = self.heap.get_proto(oid);
+                let mut depth = 0usize;
+                while cur != INVALID_OBJ && depth < 64 {
+                    if self.heap.objects[cur as usize].kind == ObjKind::Proxy {
+                        let ok = crate::proxy_reflect::proxy_set(self, cur, key_val, val, obj_val)?;
+                        if !ok && is_strict {
+                            return Err(self.throw_type_error("'set' on proxy returned falsish"));
+                        }
+                        return Ok(());
+                    }
+                    cur = self.heap.get_proto(cur);
+                    depth += 1;
+                }
+            }
             if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
                 if is_strict {
                     return Err(self.throw_type_error("Cannot assign to read only property"));
@@ -7458,7 +7526,7 @@ impl Vm {
 
         let mut cached_str_atom: Option<Atom> = None;
         if obj.kind == ObjKind::Plain
-            && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN)) == 0
+            && (flags & (FLAG_HAS_OWN_META | FLAG_SEALED | FLAG_FROZEN | FLAG_ARGUMENTS)) == 0
             && oid != self.global_obj
         {
             if let Some(sid) = key_val.as_str_id() {
@@ -7570,6 +7638,22 @@ impl Vm {
             return Ok(());
         }
         let has_own = self.heap.get_own_prop(oid, atom).is_some();
+        if !has_own {
+            let mut cur = self.heap.get_proto(oid);
+            let mut depth = 0usize;
+            while cur != INVALID_OBJ && depth < 64 {
+                if self.heap.objects[cur as usize].kind == ObjKind::Proxy {
+                    let kv = self.atom_to_str_val(atom);
+                    let ok = crate::proxy_reflect::proxy_set(self, cur, kv, val, obj_val)?;
+                    if !ok && is_strict {
+                        return Err(self.throw_type_error("'set' on proxy returned falsish"));
+                    }
+                    return Ok(());
+                }
+                cur = self.heap.get_proto(cur);
+                depth += 1;
+            }
+        }
         if !has_own && self.is_inherited_prop_non_writable(oid, atom) {
             if is_strict {
                 let key_str = self.interner.resolve(atom).to_owned();
@@ -7605,6 +7689,26 @@ impl Vm {
         let Ok((old_shape, new_shape, _)) = self.heap.try_set_own_prop(oid, atom, val) else {
             return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
         };
+        if (flags & FLAG_ARGUMENTS) != 0 && !self.heap.arguments_map.is_empty() {
+            let idx_opt = if let Some(i) = key_val.as_int() {
+                (i >= 0).then_some(i as usize)
+            } else {
+                parse_canonical_array_index(self.interner.resolve(atom)).map(|u| u as usize)
+            };
+            if let Some(u) = idx_opt {
+                if let Some(uv_id) = self
+                    .heap
+                    .arguments_map
+                    .get(&oid)
+                    .and_then(|uvs| uvs.get(u).copied().flatten())
+                {
+                    match self.heap.upvalues[uv_id as usize] {
+                        UpvalueState::Open(slot) => self.regs[slot] = val,
+                        UpvalueState::Closed(ref mut cv) => *cv = val,
+                    }
+                }
+            }
+        }
         self.sync_interner_and_shape_bytes();
         if self.heap.oom_triggered {
             self.check_oom_with_rescue()?;
@@ -9708,7 +9812,7 @@ impl Vm {
                 match $expr {
                     Ok(v) => v,
                     Err(err_val) => {
-                        if let Some(next_pc) = self.unwind_local(err_val) {
+                        if let Some(next_pc) = self.unwind_local(err_val, base) {
                             pc = next_pc;
                             continue;
                         }
@@ -10067,6 +10171,72 @@ impl Vm {
                             self.regs[base + ins.a as usize] = Value::TRUE;
                         }
                     }
+                    29 => {
+                        // SetSuperProp (dst = [super_proto, receiver], a = val_reg, b = ic_idx)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let sp = self.regs[base + ins.dst as usize];
+                        let recv = self.regs[base + ins.dst as usize + 1];
+                        let val = self.regs[base + ins.a as usize];
+                        let atom = self.program.chunks[chunk_idx].prop_ics[ins.b as usize].atom;
+                        let is_strict = self.program.chunks[chunk_idx].is_strict;
+                        try_or_throw!(self.set_prop_with_receiver(sp, recv, atom, val, is_strict));
+                    }
+                    30 => {
+                        // SetSuperElem (dst = [super_proto, receiver], a = key_reg, b = val_reg)
+                        self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                        let sp = self.regs[base + ins.dst as usize];
+                        let recv = self.regs[base + ins.dst as usize + 1];
+                        let key = self.regs[base + ins.a as usize];
+                        let val = self.regs[base + ins.b as usize];
+                        let (atom, _) = try_or_throw!(self.to_prop_key_for_method(key));
+                        let is_strict = self.program.chunks[chunk_idx].is_strict;
+                        try_or_throw!(self.set_prop_with_receiver(sp, recv, atom, val, is_strict));
+                    }
+                    31 => {
+                        // LoadTemplateObject (dst = frozen callsite template array, a = site_idx)
+                        let site_idx = ins.a;
+                        let oid = if let Some(&cached) =
+                            self.heap.template_cache.get(&(chunk_idx, site_idx))
+                        {
+                            cached
+                        } else {
+                            let (cooked, raw) = self.program.chunks[chunk_idx].template_sites
+                                [site_idx as usize]
+                                .clone();
+                            let mut raw_vals = Vec::with_capacity(raw.len());
+                            for s in raw.iter() {
+                                let sid = self.heap.alloc_str(s);
+                                raw_vals.push(Value::from_str_id(sid));
+                            }
+                            let raw_oid = self.heap.alloc_array(raw_vals);
+                            self.heap.objects[raw_oid as usize].flags |=
+                                FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
+                            self.temp_roots.push(Value::from_obj_id(raw_oid));
+                            let mut cooked_vals = Vec::with_capacity(cooked.len());
+                            for s in cooked.iter() {
+                                let sid = self.heap.alloc_str(s);
+                                cooked_vals.push(Value::from_str_id(sid));
+                            }
+                            let cooked_oid = self.heap.alloc_array(cooked_vals);
+                            self.temp_roots.pop();
+                            let raw_atom = self.interner.intern("raw");
+                            self.heap.set_own_prop(
+                                cooked_oid,
+                                raw_atom,
+                                Value::from_obj_id(raw_oid),
+                            );
+                            builtins::set_prop_attrs(
+                                self, cooked_oid, raw_atom, false, false, false,
+                            );
+                            self.heap.objects[cooked_oid as usize].flags |=
+                                FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN;
+                            self.heap
+                                .template_cache
+                                .insert((chunk_idx, site_idx), cooked_oid);
+                            cooked_oid
+                        };
+                        self.regs[base + ins.dst as usize] = Value::from_obj_id(oid);
+                    }
                     _ => {}
                 }
                 Op::LoadSuperProto => {
@@ -10087,7 +10257,20 @@ impl Vm {
                     let oid = if let Some(cached) = cached_arguments {
                         cached
                     } else {
+                        let mapped_params = if ins.flags == 1 {
+                            (ins.a as usize).min(args.len())
+                        } else {
+                            0
+                        };
                         let obj_id = self.alloc_arguments_object(args);
+                        if mapped_params > 0 {
+                            let mut uvs = Vec::with_capacity(mapped_params);
+                            for i in 0..mapped_params {
+                                let uv_id = self.capture_upvalue(base + i);
+                                uvs.push(Some(uv_id));
+                            }
+                            self.heap.arguments_map.insert(obj_id, uvs);
+                        }
                         cached_arguments = Some(obj_id);
                         self.temp_roots.push(Value::from_obj_id(obj_id));
                         obj_id
@@ -10325,8 +10508,12 @@ impl Vm {
                     let av = self.regs[base + ins.a as usize];
                     let bv = self.regs[base + ins.b as usize];
                     if av.is_number() && bv.is_number() {
-                        self.regs[base + ins.dst as usize] =
-                            Value::from_f64(av.as_number().unwrap().powf(bv.as_number().unwrap()));
+                        self.regs[base + ins.dst as usize] = Value::from_f64(
+                            crate::jit_v06_helpers::js_pow(
+                                av.as_number().unwrap(),
+                                bv.as_number().unwrap(),
+                            ),
+                        );
                     } else {
                         self.active_frames[frame_idx].pc = (pc - 1) as u32;
                         if av.is_bigint() || bv.is_bigint() {
@@ -10335,7 +10522,8 @@ impl Vm {
                         } else {
                             let a = try_or_throw!(self.try_to_number(av));
                             let b = try_or_throw!(self.try_to_number(bv));
-                            self.regs[base + ins.dst as usize] = Value::from_f64(a.powf(b));
+                            self.regs[base + ins.dst as usize] =
+                                Value::from_f64(crate::jit_v06_helpers::js_pow(a, b));
                         }
                     }
                 }
@@ -10643,7 +10831,11 @@ impl Vm {
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let key_val = self.regs[base + ins.a as usize];
                     let obj_val = self.regs[base + ins.b as usize];
-                    let found = try_or_throw!(self.exec_in_op(key_val, obj_val));
+                    let found = if ins.flags != 0 {
+                        try_or_throw!(self.exec_for_in_key_alive(key_val, obj_val))
+                    } else {
+                        try_or_throw!(self.exec_in_op(key_val, obj_val))
+                    };
                     self.regs[base + ins.dst as usize] = Value::from_bool(found);
                 }
                 Op::Instanceof => {
@@ -11088,7 +11280,9 @@ impl Vm {
                                 && (o_flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_NON_EXTENSIBLE | FLAG_HAS_OWN_META)) == 0
                             {
                                 let aid = o_extra as usize;
-                                if (idx as usize) < self.heap.arrays[aid].len() {
+                                if (idx as usize) < self.heap.arrays[aid].len()
+                                    && self.heap.arrays[aid][idx as usize] != Value::EMPTY
+                                {
                                     self.heap.arrays[aid][idx as usize] = val;
                                     fast_done = true;
                                 }
@@ -11378,10 +11572,16 @@ impl Vm {
                             if let Some(err_val) = top.err {
                                 try_or_throw!(Err(err_val));
                             } else if let Some(ret_val) = top.ret {
-                                if let Some(next_pc) = self.unwind_return(ret_val) {
-                                    pc = next_pc;
-                                } else {
-                                    return Ok(ExecOutcome::Returned(ret_val));
+                                match self.unwind_return(ret_val, base) {
+                                    Ok(Some(next_pc)) => {
+                                        pc = next_pc;
+                                    }
+                                    Ok(None) => {
+                                        return Ok(ExecOutcome::Returned(ret_val));
+                                    }
+                                    Err(err_val) => {
+                                        try_or_throw!(Err(err_val));
+                                    }
                                 }
                             }
                         }
@@ -11464,7 +11664,6 @@ impl Vm {
                     if ins.flags != 0 {
                         let can_suspend = !self.fail_on_pending_await
                             && self.program.chunks[chunk_idx].is_async
-                            && !self.program.chunks[chunk_idx].is_generator
                             && self.with_stack.is_empty();
                         if can_suspend {
                             let next_fn =
@@ -11546,7 +11745,6 @@ impl Vm {
                             let can_suspend = !is_abrupt
                                 && !self.fail_on_pending_await
                                 && self.program.chunks[chunk_idx].is_async
-                                && !self.program.chunks[chunk_idx].is_generator
                                 && self.with_stack.is_empty();
                             if can_suspend {
                                 if let Some(close_prom_oid) =
@@ -11602,33 +11800,9 @@ impl Vm {
                 }
                 Op::Await => {
                     let val = self.regs[base + ins.a as usize];
-                    // Fast inline path when no microtasks are queued: settled Promise or primitive!
-                    if self.microtasks.is_empty() {
-                        if let Some(oid) = val.as_obj_id() {
-                            let o = &self.heap.objects[oid as usize];
-                            if o.kind == ObjKind::Promise {
-                                let pid = o.extra;
-                                let pd = &self.heap.promises[pid as usize];
-                                if pd.state == PromiseState::Fulfilled {
-                                    self.regs[base + ins.dst as usize] = pd.result;
-                                    continue;
-                                }
-                                if pd.state == PromiseState::Rejected {
-                                    let err = pd.result;
-                                    self.mark_promise_handled_pid(pid);
-                                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
-                                    try_or_throw!(Err(err));
-                                }
-                            }
-                        } else {
-                            self.regs[base + ins.dst as usize] = val;
-                            continue;
-                        }
-                    }
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     let can_suspend = !self.fail_on_pending_await
                         && self.program.chunks[chunk_idx].is_async
-                        && !self.program.chunks[chunk_idx].is_generator
                         && self.with_stack.is_empty();
                     if can_suspend {
                         match try_or_throw!(self.resolve_awaitable_for_async(val)) {
@@ -11741,7 +11915,34 @@ impl Vm {
                     let is_async = self.program.chunks[chunk_idx].is_async;
                     let mut yielded = self.regs[base + ins.a as usize];
                     if is_async {
-                        yielded = try_or_throw!(self.await_value(yielded));
+                        if !self.fail_on_pending_await && self.with_stack.is_empty() {
+                            match try_or_throw!(self.resolve_awaitable_for_async(yielded)) {
+                                AwaitStep::Ready(v) => {
+                                    yielded = v;
+                                }
+                                AwaitStep::Suspend(awaited_oid) => {
+                                    let g_oid = self.suspend_async_frame(
+                                        gen_oid,
+                                        closure_obj,
+                                        chunk_idx,
+                                        base,
+                                        frame_regs,
+                                        this_val,
+                                        args,
+                                        pc,
+                                        ins.dst,
+                                        cached_arguments,
+                                        ASYNC_SUSPEND_YIELD,
+                                    );
+                                    return Ok(ExecOutcome::SuspendedAwait {
+                                        gen_oid: g_oid,
+                                        awaited_oid,
+                                    });
+                                }
+                            }
+                        } else {
+                            yielded = try_or_throw!(self.await_value(yielded));
+                        }
                     }
                     if let Some(g_oid) = gen_oid {
                         self.save_generator_suspension(
@@ -11909,6 +12110,34 @@ impl Vm {
             depth += 1;
         }
         Ok(false)
+    }
+
+    /// ECMA-262 §14.7.5.9 `for..in` deleted-property guard (`Op::In` with `flags == 1`).
+    /// Returns `true` if `key_val` still exists on `obj_val` (or its prototype chain),
+    /// or unconditionally `true` for primitive targets (e.g. string indices).
+    #[inline(never)]
+    pub(crate) fn exec_for_in_key_alive(
+        &mut self,
+        key_val: Value,
+        obj_val: Value,
+    ) -> Result<bool, Value> {
+        let Some(oid) = obj_val.as_obj_id() else {
+            return Ok(true);
+        };
+        if self.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            let desc = crate::proxy_reflect::proxy_get_own_prop_desc(self, oid, key_val)?;
+            if let Some(doid) = desc.as_obj_id() {
+                let enum_atom = self.cached_atoms.enumerable;
+                let e = self
+                    .heap
+                    .get_prop_chain(doid, enum_atom)
+                    .map(|(v, _, _)| self.is_truthy(v))
+                    .unwrap_or(false);
+                return Ok(e);
+            }
+            return Ok(false);
+        }
+        self.exec_in_op(key_val, obj_val)
     }
 
     /// Returns `true` iff `shape_id` is clean for 1-shot `{ ...src }` shape-clone:
@@ -12081,43 +12310,13 @@ impl Vm {
                     self.heap.set_own_prop(doid, atom, v);
                 }
             }
-            let shape_id = self.heap.objects[soid as usize].shape;
-            let keys = self.heap.shapes.get(shape_id).prop_order.clone();
-            for (slot, k) in keys.into_iter().enumerate() {
-                let resolved = self.interner.resolve(k);
-                if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
+            let keys = builtins::own_property_keys_ordered(self, soid, true);
+            for k in keys {
+                if !builtins::is_own_prop_present_and_enumerable(self, soid, k) {
                     continue;
                 }
-                if let Some((_, enumerable, _)) = builtins::get_prop_attrs(self, soid, k) {
-                    if !enumerable {
-                        continue;
-                    }
-                }
-                let v = self.heap.get_slot(soid, slot as u16);
+                let v = builtins::get_prop_atom_checked(self, soid, k)?;
                 self.heap.set_own_prop(doid, k, v);
-            }
-            if !self.heap.accessors.is_empty()
-                && (self.heap.objects[soid as usize].flags & FLAG_HAS_OWN_META) != 0
-            {
-                let acc_atoms: Vec<Atom> = self
-                    .heap
-                    .accessors
-                    .keys()
-                    .filter_map(|&(o, a)| if o == soid { Some(a) } else { None })
-                    .collect();
-                for k in acc_atoms {
-                    let resolved = self.interner.resolve(k);
-                    if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
-                        continue;
-                    }
-                    if let Some((_, enumerable, _)) = builtins::get_prop_attrs(self, soid, k) {
-                        if !enumerable {
-                            continue;
-                        }
-                    }
-                    let v = self.get_prop_atom_val(src_val, k)?;
-                    self.heap.set_own_prop(doid, k, v);
-                }
             }
         } else if let (Some(doid), Some(sid)) = (dst_val.as_obj_id(), src_val.as_str_id()) {
             let chars: Vec<char> = self.heap.str_ref(sid).chars().collect();
@@ -12177,6 +12376,15 @@ impl Vm {
                 self.heap.maybe_clear_obj_accessor(oid);
             }
             let _ = self.heap.delete_own_prop(oid, atom);
+            if (o_flags & FLAG_ARGUMENTS) != 0 && !self.heap.arguments_map.is_empty() {
+                if let Some(idx) = parse_canonical_array_index(self.interner.resolve(atom)) {
+                    if let Some(uvs) = self.heap.arguments_map.get_mut(&oid) {
+                        if (idx as usize) < uvs.len() {
+                            uvs[idx as usize] = None;
+                        }
+                    }
+                }
+            }
             self.note_proto_mutation(oid);
             if oid == self.global_obj {
                 self.clear_global_slot(atom);
@@ -12198,6 +12406,11 @@ impl Vm {
         if obj.is_nullish() {
             return Err(self.throw_type_error("Cannot convert undefined or null to object"));
         }
+        let key = if key.is_obj() {
+            self.to_property_key_val(key)?
+        } else {
+            key
+        };
         let Some(oid) = obj.as_obj_id() else {
             return Ok(true);
         };
@@ -12243,7 +12456,17 @@ impl Vm {
                     self.heap.maybe_clear_obj_accessor(oid);
                 }
                 let ok = self.heap.delete_own_prop(oid, atom);
+                if (o_flags & FLAG_ARGUMENTS) != 0 && !self.heap.arguments_map.is_empty() {
+                    if let Some(idx) = parse_canonical_array_index(self.interner.resolve(atom)) {
+                        if let Some(uvs) = self.heap.arguments_map.get_mut(&oid) {
+                            if (idx as usize) < uvs.len() {
+                                uvs[idx as usize] = None;
+                            }
+                        }
+                    }
+                }
                 self.note_proto_mutation(oid);
+                builtins::clear_prop_attrs(self, oid, atom);
                 Ok(ok)
             }
         } else {
@@ -12336,6 +12559,15 @@ impl Vm {
                         self.heap.maybe_clear_obj_accessor(oid);
                     }
                     let _ = self.heap.delete_own_prop(oid, atom);
+            if (o_flags & FLAG_ARGUMENTS) != 0 && !self.heap.arguments_map.is_empty() {
+                if let Some(idx) = parse_canonical_array_index(self.interner.resolve(atom)) {
+                    if let Some(uvs) = self.heap.arguments_map.get_mut(&oid) {
+                        if (idx as usize) < uvs.len() {
+                            uvs[idx as usize] = None;
+                        }
+                    }
+                }
+            }
                     self.note_proto_mutation(oid);
                     if oid == self.global_obj {
                         self.clear_global_slot(atom);
@@ -12344,6 +12576,8 @@ impl Vm {
                         && matches!(o_kind, ObjKind::Closure | ObjKind::BoundFn | ObjKind::NativeFn)
                     {
                         builtins::mark_virtual_prop_deleted(self, oid, atom);
+                    } else {
+                        builtins::clear_prop_attrs(self, oid, atom);
                     }
                     Ok(true)
                 }
@@ -12637,6 +12871,8 @@ impl Vm {
                 }
                 let shape = self.heap.objects[cur as usize].shape;
                 let prop_order = self.heap.shapes.get(shape).prop_order.clone();
+                let mut cur_idx_keys: Vec<(u32, u32)> = Vec::new();
+                let mut cur_str_keys: Vec<u32> = Vec::new();
                 for atom in prop_order {
                     if seen.insert(atom) {
                         let resolved = self.interner.resolve(atom);
@@ -12648,9 +12884,14 @@ impl Vm {
                                 continue;
                             }
                         }
+                        let idx_opt = parse_canonical_array_index(resolved);
                         let s = resolved.to_owned();
                         let sid = self.heap.alloc_str(&s);
-                        keys.push(Value::from_str_id(sid));
+                        if let Some(idx) = idx_opt {
+                            cur_idx_keys.push((idx, sid));
+                        } else {
+                            cur_str_keys.push(sid);
+                        }
                     }
                 }
                 if !self.heap.accessors.is_empty()
@@ -12675,11 +12916,25 @@ impl Vm {
                                     continue;
                                 }
                             }
+                            let idx_opt = parse_canonical_array_index(resolved);
                             let s = resolved.to_owned();
                             let sid = self.heap.alloc_str(&s);
-                            keys.push(Value::from_str_id(sid));
+                            if let Some(idx) = idx_opt {
+                                cur_idx_keys.push((idx, sid));
+                            } else {
+                                cur_str_keys.push(sid);
+                            }
                         }
                     }
+                }
+                if cur_idx_keys.len() > 1 {
+                    cur_idx_keys.sort_unstable_by_key(|&(idx, _)| idx);
+                }
+                for (_, sid) in cur_idx_keys {
+                    keys.push(Value::from_str_id(sid));
+                }
+                for sid in cur_str_keys {
+                    keys.push(Value::from_str_id(sid));
                 }
                 cur = self.heap.get_proto(cur);
                 depth += 1;
@@ -13115,10 +13370,10 @@ impl Vm {
                     Ok(YieldStarOutcome::Continue(val))
                 }
                 YieldStarStep::Return(val) => {
-                    if let Some(next_pc) = self.unwind_return(val) {
-                        Ok(YieldStarOutcome::JumpPc(next_pc))
-                    } else {
-                        Ok(YieldStarOutcome::ReturnOutcome(ExecOutcome::Returned(val)))
+                    match self.unwind_return(val, base) {
+                        Ok(Some(next_pc)) => Ok(YieldStarOutcome::JumpPc(next_pc)),
+                        Ok(None) => Ok(YieldStarOutcome::ReturnOutcome(ExecOutcome::Returned(val))),
+                        Err(e) => Err(e),
                     }
                 }
             }
@@ -13151,10 +13406,10 @@ impl Vm {
                     Ok(YieldStarOutcome::Continue(inner_res))
                 }
                 YieldStarStep::Return(val) => {
-                    if let Some(next_pc) = self.unwind_return(val) {
-                        Ok(YieldStarOutcome::JumpPc(next_pc))
-                    } else {
-                        Ok(YieldStarOutcome::ReturnOutcome(ExecOutcome::Returned(val)))
+                    match self.unwind_return(val, base) {
+                        Ok(Some(next_pc)) => Ok(YieldStarOutcome::JumpPc(next_pc)),
+                        Ok(None) => Ok(YieldStarOutcome::ReturnOutcome(ExecOutcome::Returned(val))),
+                        Err(e) => Err(e),
                     }
                 }
             }
@@ -13282,7 +13537,51 @@ impl Vm {
         finally_pc
     }
 
-    fn unwind_local(&mut self, err_val: Value) -> Option<usize> {
+    /// Close every active `for..of` / `for await..of` iterator region in `chunk_idx`
+    /// that contains `cur_pc` and is exited by jumping to `target_pc` (or leaving the frame).
+    fn close_exited_iter_regions(
+        &mut self,
+        base: usize,
+        target_pc: Option<u32>,
+        is_abrupt: bool,
+    ) -> Result<(), Value> {
+        let Some(frame) = self.active_frames.last() else {
+            return Ok(());
+        };
+        let chunk_idx = frame.chunk_idx as usize;
+        let cur_pc = frame.pc;
+        let n = self.program.chunks[chunk_idx].iter_close_regions.len();
+        if n == 0 {
+            return Ok(());
+        }
+        for i in 0..n {
+            let r = self.program.chunks[chunk_idx].iter_close_regions[i];
+            if r.start_pc <= cur_pc
+                && cur_pc < r.end_pc
+                && target_pc.map_or(true, |t| t < r.start_pc || t >= r.end_pc)
+            {
+                let done_slot = base + r.done_reg as usize;
+                if done_slot < self.regs.len() && self.regs[done_slot] == Value::FALSE {
+                    self.regs[done_slot] = Value::TRUE;
+                    let iter_val = self.regs[base + r.iter_reg as usize];
+                    if r.is_async {
+                        if is_abrupt {
+                            let _ = self.async_iterator_close(iter_val, true);
+                        } else {
+                            self.async_iterator_close(iter_val, false)?;
+                        }
+                    } else if is_abrupt {
+                        let _ = self.iterator_close(iter_val, true);
+                    } else {
+                        self.iterator_close(iter_val, false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unwind_local(&mut self, err_val: Value, base: usize) -> Option<usize> {
         if self.is_sandbox_terminated() {
             // Sandbox terminations are UNCATCHABLE by JS `try`/`catch`/`finally`!
             while let Some(&h) = self.handlers.last() {
@@ -13296,6 +13595,7 @@ impl Vm {
         }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
+                let _ = self.close_exited_iter_regions(base, None, true);
                 self.clear_frame_pending_finally();
                 return None;
             }
@@ -13304,7 +13604,11 @@ impl Vm {
                 self.with_stack.truncate(h.with_len as usize);
             }
             if h.catch_pc != 0xFFFF {
+                let _ = self.close_exited_iter_regions(base, Some(h.catch_pc as u32), true);
                 self.pop_exited_pending_finally(h.catch_pc);
+                if !self.open_upvalues.is_empty() {
+                    self.close_upvalues_from(h.base + h.err_reg as usize + 1);
+                }
                 self.regs[h.base + h.err_reg as usize] = err_val;
                 if h.finally_pc != 0xFFFF {
                     self.handlers.push(ExceptionHandler {
@@ -13319,7 +13623,11 @@ impl Vm {
                 return Some(h.catch_pc as usize);
             }
             if h.finally_pc != 0xFFFF {
+                let _ = self.close_exited_iter_regions(base, Some(h.finally_pc as u32), true);
                 self.pop_exited_pending_finally(h.finally_pc);
+                if !self.open_upvalues.is_empty() {
+                    self.close_upvalues_from(h.base + h.err_reg as usize + 1);
+                }
                 let end_pc = self.find_matching_end_finally_pc(h.finally_pc);
                 self.pending_finally_stack.push(PendingFinally {
                     frame_depth: self.call_depth,
@@ -13331,11 +13639,12 @@ impl Vm {
                 return Some(h.finally_pc as usize);
             }
         }
+        let _ = self.close_exited_iter_regions(base, None, true);
         self.clear_frame_pending_finally();
         None
     }
 
-    fn unwind_return(&mut self, ret_val: Value) -> Option<usize> {
+    fn unwind_return(&mut self, ret_val: Value, base: usize) -> Result<Option<usize>, Value> {
         if self.is_sandbox_terminated() {
             while let Some(&h) = self.handlers.last() {
                 if h.frame_depth != self.call_depth {
@@ -13344,18 +13653,20 @@ impl Vm {
                 self.handlers.pop();
             }
             self.clear_frame_pending_finally();
-            return None;
+            return Ok(None);
         }
         while let Some(&h) = self.handlers.last() {
             if h.frame_depth != self.call_depth {
+                self.close_exited_iter_regions(base, None, false)?;
                 self.clear_frame_pending_finally();
-                return None;
+                return Ok(None);
             }
             self.handlers.pop();
             if self.with_stack.len() > h.with_len as usize {
                 self.with_stack.truncate(h.with_len as usize);
             }
             if h.finally_pc != 0xFFFF {
+                self.close_exited_iter_regions(base, Some(h.finally_pc as u32), false)?;
                 self.pop_exited_pending_finally(h.finally_pc);
                 let end_pc = self.find_matching_end_finally_pc(h.finally_pc);
                 self.pending_finally_stack.push(PendingFinally {
@@ -13365,11 +13676,12 @@ impl Vm {
                     err: None,
                     ret: Some(ret_val),
                 });
-                return Some(h.finally_pc as usize);
+                return Ok(Some(h.finally_pc as usize));
             }
         }
+        self.close_exited_iter_regions(base, None, false)?;
         self.clear_frame_pending_finally();
-        None
+        Ok(None)
     }
 
     pub fn init_closure_proto(&mut self, obj_id: u32, target_chunk: usize) {
@@ -13921,6 +14233,8 @@ impl Vm {
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
             async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
+            async_gen_busy: false,
+            async_gen_queue: Vec::new(),
         };
         Ok(self.heap.alloc_generator_with_regs_slice(
             gen_proto,
@@ -14313,13 +14627,16 @@ impl Vm {
                     let av = cg_get!(ins.a);
                     let bv = cg_get!(ins.b);
                     let v = if av.is_number() && bv.is_number() {
-                        Value::from_f64(av.as_number().unwrap().powf(bv.as_number().unwrap()))
+                        Value::from_f64(crate::jit_v06_helpers::js_pow(
+                            av.as_number().unwrap(),
+                            bv.as_number().unwrap(),
+                        ))
                     } else if av.is_bigint() || bv.is_bigint() {
                         crate::bigint::bigint_pow(self, av, bv)?
                     } else {
                         let a = self.try_to_number(av)?;
                         let b = self.try_to_number(bv)?;
-                        Value::from_f64(a.powf(b))
+                        Value::from_f64(crate::jit_v06_helpers::js_pow(a, b))
                     };
                     cg_set!(ins.dst, v);
                 }
@@ -14600,7 +14917,11 @@ impl Vm {
                 Op::In => {
                     let kv = cg_get!(ins.a);
                     let ov = cg_get!(ins.b);
-                    let found = self.exec_in_op(kv, ov)?;
+                    let found = if ins.flags != 0 {
+                        self.exec_for_in_key_alive(kv, ov)?
+                    } else {
+                        self.exec_in_op(kv, ov)?
+                    };
                     cg_set!(ins.dst, Value::from_bool(found));
                 }
                 Op::Instanceof => {
@@ -15300,6 +15621,8 @@ impl Vm {
                     cached_clean_shape: u32::MAX,
                     cached_clean_epoch: 0,
                     async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
+                    async_gen_busy: false,
+                    async_gen_queue: Vec::new(),
                 };
                 let proto = self.heap.async_generator_proto;
                 let gen_oid = self
@@ -17118,14 +17441,24 @@ impl Vm {
                     self.regs[base + yield_dst as usize] = val;
                 }
                 Ok(YieldStarStep::Return(val)) => {
-                    if let Some(fin_pc) = self.unwind_return(val) {
-                        start_pc = fin_pc;
-                    } else {
-                        early_outcome = Some(Ok(ExecOutcome::Returned(val)));
+                    match self.unwind_return(val, base) {
+                        Ok(Some(fin_pc)) => {
+                            start_pc = fin_pc;
+                        }
+                        Ok(None) => {
+                            early_outcome = Some(Ok(ExecOutcome::Returned(val)));
+                        }
+                        Err(err_val) => {
+                            if let Some(catch_pc) = self.unwind_local(err_val, base) {
+                                start_pc = catch_pc;
+                            } else {
+                                early_outcome = Some(Err(err_val));
+                            }
+                        }
                     }
                 }
                 Err(err_val) => {
-                    if let Some(catch_pc) = self.unwind_local(err_val) {
+                    if let Some(catch_pc) = self.unwind_local(err_val, base) {
                         start_pc = catch_pc;
                     } else {
                         early_outcome = Some(Err(err_val));
@@ -17143,11 +17476,25 @@ impl Vm {
             }
             match resume {
                 GenResume::Next(v) => {
-                    if async_iter_done_reg == ASYNC_SUSPEND_ITER_CLOSE {
+                    if async_iter_done_reg == ASYNC_SUSPEND_YIELD {
+                        self.save_generator_suspension(
+                            gen_oid,
+                            base,
+                            frame_regs,
+                            start_pc,
+                            yield_dst,
+                            args_obj,
+                            None,
+                            None,
+                            false,
+                            false,
+                        );
+                        early_outcome = Some(Ok(ExecOutcome::YieldedVal(v)));
+                    } else if async_iter_done_reg == ASYNC_SUSPEND_ITER_CLOSE {
                         // Async `IterClose` resolved; check object requirement per ECMA-262 if non-abrupt
                         if !v.is_obj() {
                             let err = self.throw_type_error("Iterator result is not an object");
-                            if let Some(next_pc) = self.unwind_local(err) {
+                            if let Some(next_pc) = self.unwind_local(err, base) {
                                 start_pc = next_pc;
                             } else {
                                 early_outcome = Some(Err(err));
@@ -17184,7 +17531,7 @@ impl Vm {
                                 }));
                             }
                             Err(err_val) => {
-                                if let Some(next_pc) = self.unwind_local(err_val) {
+                                if let Some(next_pc) = self.unwind_local(err_val, base) {
                                     start_pc = next_pc;
                                 } else {
                                     early_outcome = Some(Err(err_val));
@@ -17196,17 +17543,27 @@ impl Vm {
                     }
                 }
                 GenResume::Throw(err_val) => {
-                    if let Some(next_pc) = self.unwind_local(err_val) {
+                    if let Some(next_pc) = self.unwind_local(err_val, base) {
                         start_pc = next_pc;
                     } else {
                         early_outcome = Some(Err(err_val));
                     }
                 }
                 GenResume::Return(ret_val) => {
-                    if let Some(fin_pc) = self.unwind_return(ret_val) {
-                        start_pc = fin_pc;
-                    } else {
-                        early_outcome = Some(Ok(ExecOutcome::Returned(ret_val)));
+                    match self.unwind_return(ret_val, base) {
+                        Ok(Some(fin_pc)) => {
+                            start_pc = fin_pc;
+                        }
+                        Ok(None) => {
+                            early_outcome = Some(Ok(ExecOutcome::Returned(ret_val)));
+                        }
+                        Err(err_val) => {
+                            if let Some(next_pc) = self.unwind_local(err_val, base) {
+                                start_pc = next_pc;
+                            } else {
+                                early_outcome = Some(Err(err_val));
+                            }
+                        }
                     }
                 }
             }
@@ -17395,6 +17752,121 @@ impl Vm {
             depth += 1;
         }
         Ok(Value::UNDEFINED)
+    }
+
+    fn set_prop_with_receiver(
+        &mut self,
+        lookup_val: Value,
+        receiver: Value,
+        atom: Atom,
+        val: Value,
+        is_strict: bool,
+    ) -> Result<(), Value> {
+        if lookup_val.is_nullish() {
+            let prop_name = self.interner.resolve(atom).to_owned();
+            return Err(self.throw_type_error(format!(
+                "Cannot set properties of {} (setting '{prop_name}')",
+                if lookup_val.is_null() { "null" } else { "undefined" }
+            )));
+        }
+        if let Some(start_oid) = lookup_val.as_obj_id() {
+            let mut cur = start_oid;
+            let mut depth = 0usize;
+            while cur != INVALID_OBJ && depth < 64 {
+                let obj = self.heap.objects[cur as usize];
+                if obj.kind == ObjKind::Proxy {
+                    let kv = self.atom_to_str_val(atom);
+                    let ok = crate::proxy_reflect::proxy_set(self, cur, kv, val, receiver)?;
+                    if !ok && is_strict {
+                        return Err(self.throw_type_error("'set' on proxy returned falsish"));
+                    }
+                    return Ok(());
+                }
+                if let Some(acc) = self.heap.accessors.get(&(cur, atom)).cloned() {
+                    if let Some(setter) = acc.setter {
+                        self.call_value(setter, receiver, &[val])?;
+                        return Ok(());
+                    }
+                    if is_strict {
+                        let name = self.interner.resolve(atom).to_owned();
+                        return Err(self.throw_type_error(format!(
+                            "Cannot set property '{name}' which has only a getter"
+                        )));
+                    }
+                    return Ok(());
+                }
+                if self.heap.get_own_prop(cur, atom).is_some() {
+                    if (obj.flags & FLAG_FROZEN) != 0 || self.is_prop_non_writable(cur, atom) {
+                        if is_strict {
+                            let name = self.interner.resolve(atom).to_owned();
+                            return Err(self.throw_type_error(format!(
+                                "Cannot assign to read only property '{name}'"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    break;
+                }
+                cur = self.heap.get_proto(cur);
+                depth += 1;
+            }
+        }
+        let Some(recv_oid) = receiver.as_obj_id() else {
+            if is_strict {
+                let name = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot create property '{name}' on primitive value"
+                )));
+            }
+            return Ok(());
+        };
+        let recv_obj = self.heap.objects[recv_oid as usize];
+        if recv_obj.kind == ObjKind::Proxy {
+            let kv = self.atom_to_str_val(atom);
+            let ok = crate::proxy_reflect::proxy_set(self, recv_oid, kv, val, receiver)?;
+            if !ok && is_strict {
+                return Err(self.throw_type_error("'set' on proxy returned falsish"));
+            }
+            return Ok(());
+        }
+        if self.heap.accessors.contains_key(&(recv_oid, atom)) {
+            if is_strict {
+                let name = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to accessor property '{name}'"
+                )));
+            }
+            return Ok(());
+        }
+        let rflags = recv_obj.flags;
+        let has_own = self.heap.get_own_prop(recv_oid, atom).is_some();
+        if (rflags & FLAG_FROZEN) != 0 || (has_own && self.is_prop_non_writable(recv_oid, atom)) {
+            if is_strict {
+                let name = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot assign to read only property '{name}'"
+                )));
+            }
+            return Ok(());
+        }
+        if !has_own && (rflags & FLAG_NON_EXTENSIBLE) != 0 {
+            if is_strict {
+                let name = self.interner.resolve(atom).to_owned();
+                return Err(self.throw_type_error(format!(
+                    "Cannot add property '{name}', object is not extensible"
+                )));
+            }
+            return Ok(());
+        }
+        if self.heap.try_set_own_prop(recv_oid, atom, val).is_err() {
+            return Err(self.throw_range_error("Maximum object property limit (65534) exceeded"));
+        }
+        self.sync_interner_and_shape_bytes();
+        if self.heap.oom_triggered {
+            self.check_oom_with_rescue()?;
+        }
+        self.note_proto_mutation(recv_oid);
+        Ok(())
     }
 
     pub(crate) fn define_method_on_obj(
@@ -18650,36 +19122,6 @@ impl Vm {
     /// - `1`: suspend (`value_bits` is the pending Promise `Value::from_obj_id(oid).bits()`)
     /// - `2`: exception (`self.pending_exception_bits` is set, returns `JIT_EXCEPTION_BITS`)
     pub fn baseline_async_await_step(&mut self, val: Value, pc: u32) -> (u64, u32) {
-        if self.microtasks.is_empty() {
-            if let Some(oid) = val.as_obj_id() {
-                let o = self.heap.objects[oid as usize];
-                if o.kind == ObjKind::Promise {
-                    let pid = o.extra;
-                    let (state, result) = {
-                        let pd = &self.heap.promises[pid as usize];
-                        (pd.state, pd.result)
-                    };
-                    match state {
-                        PromiseState::Fulfilled => return (result.bits(), 0),
-                        PromiseState::Rejected => {
-                            self.mark_promise_handled_pid(pid);
-                            if let Some(f) = self.active_frames.last_mut() {
-                                f.pc = pc;
-                            }
-                            self.pending_exception_bits = result.bits();
-                            return (JIT_EXCEPTION_BITS, 2);
-                        }
-                        PromiseState::Pending => {
-                            if !self.fail_on_pending_await && self.with_stack.is_empty() {
-                                return (val.bits(), 1);
-                            }
-                        }
-                    }
-                }
-            } else {
-                return (val.bits(), 0);
-            }
-        }
         if let Some(f) = self.active_frames.last_mut() {
             f.pc = pc;
         }
@@ -18718,44 +19160,16 @@ impl Vm {
         if self.is_sandbox_terminated() {
             return Err(self.termination_error_value());
         }
+        // ECMA-262 §27.7.5.3 `Await(value)`: wrap in `PromiseResolve(%Promise%, value)`
+        // and ALWAYS suspend for at least one microtask turn so interleaved microtasks
+        // (e.g. `Promise.resolve().then(...)` and caller sync code) run in exact spec order!
         let Some(oid) = val.as_obj_id() else {
-            if !self.microtasks.is_empty() {
-                self.drain_microtasks();
-                if self.is_sandbox_terminated() {
-                    return Err(self.termination_error_value());
-                }
-            }
-            return Ok(AwaitStep::Ready(val));
+            let p = self.alloc_resolved_promise(val);
+            return Ok(AwaitStep::Suspend(p.as_obj_id().unwrap()));
         };
         let obj = self.heap.objects[oid as usize];
         if obj.kind == ObjKind::Promise {
-            let pid = obj.extra;
-            let (state, result) = {
-                let pd = &self.heap.promises[pid as usize];
-                (pd.state, pd.result)
-            };
-            return match state {
-                PromiseState::Pending => Ok(AwaitStep::Suspend(oid)),
-                PromiseState::Fulfilled => {
-                    if !self.microtasks.is_empty() {
-                        self.drain_microtasks();
-                        if self.is_sandbox_terminated() {
-                            return Err(self.termination_error_value());
-                        }
-                    }
-                    Ok(AwaitStep::Ready(result))
-                }
-                PromiseState::Rejected => {
-                    self.mark_promise_handled_pid(pid);
-                    if !self.microtasks.is_empty() {
-                        self.drain_microtasks();
-                        if self.is_sandbox_terminated() {
-                            return Err(self.termination_error_value());
-                        }
-                    }
-                    Err(result)
-                }
-            };
+            return Ok(AwaitStep::Suspend(oid));
         }
         // Custom thenable (`val.then`)
         let then_val = self.get_prop_atom_val(val, atoms::THEN)?;
@@ -18766,7 +19180,8 @@ impl Vm {
             )
         });
         if !is_callable {
-            return Ok(AwaitStep::Ready(val));
+            let p = self.alloc_resolved_promise(val);
+            return Ok(AwaitStep::Suspend(p.as_obj_id().unwrap()));
         }
         let (p_oid, pid) = self.alloc_pending_promise();
         let res_nf = self
@@ -18797,7 +19212,7 @@ impl Vm {
         self.temp_roots.truncate(root_mark);
         if let Err(e) = call_res {
             if self.heap.promises[pid as usize].state == PromiseState::Pending {
-                return Err(e);
+                self.settle_promise(pid, PromiseState::Rejected, e);
             }
         }
         let (p_state, p_result) = {
@@ -18813,12 +19228,9 @@ impl Vm {
                         return self.resolve_awaitable_for_async(p_result);
                     }
                 }
-                Ok(AwaitStep::Ready(p_result))
+                Ok(AwaitStep::Suspend(p_oid))
             }
-            PromiseState::Rejected => {
-                self.mark_promise_handled_pid(pid);
-                Err(p_result)
-            }
+            PromiseState::Rejected => Ok(AwaitStep::Suspend(p_oid)),
         }
     }
 
@@ -18873,6 +19285,8 @@ impl Vm {
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
             async_iter_done_reg: ASYNC_SUSPEND_AWAIT,
+            async_gen_busy: false,
+            async_gen_queue: Vec::new(),
         };
         let proto = self.heap.async_generator_proto;
         self.heap.alloc_generator_with_regs_slice(
@@ -19728,6 +20142,77 @@ pub mod jit_helpers {
     pub extern "C" fn jit_set_global(vm: *mut Vm, atom: u32, val: u64) {
         let vm = unsafe { &mut *vm };
         vm.set_global_synced(Atom(atom), Value::from_bits(val));
+    }
+
+    pub extern "C" fn jit_define_global_hoist(vm: *mut Vm, atom_raw: u32) {
+        let vm = unsafe { &mut *vm };
+        let atom = Atom(atom_raw);
+        let g = vm.global_obj;
+        let has_on_obj = g != INVALID_OBJ
+            && (vm.heap.get_own_prop(g, atom).is_some()
+                || vm.heap.accessors.contains_key(&(g, atom)));
+        if vm.get_global(atom).is_none() && !has_on_obj {
+            vm.set_global_synced(atom, Value::UNDEFINED);
+            vm.sync_jit_ptrs();
+        }
+    }
+
+    pub extern "C" fn jit_set_global_checked(
+        vm: *mut Vm,
+        atom_raw: u32,
+        val_bits: u64,
+        is_strict: u32,
+    ) -> u64 {
+        let vm = unsafe { &mut *vm };
+        let atom = Atom(atom_raw);
+        let val = Value::from_bits(val_bits);
+        let g = vm.global_obj;
+        let strict = is_strict != 0;
+        if g != INVALID_OBJ {
+            if let Some(acc) = vm.find_accessor(g, atom) {
+                if let Some(setter) = acc.setter {
+                    let r = vm.call_value(setter, Value::from_obj_id(g), &[val]);
+                    vm.sync_jit_ptrs();
+                    return match r {
+                        Ok(_) => 0,
+                        Err(e) => fail(vm, e),
+                    };
+                }
+                if acc.getter.is_some() {
+                    if strict {
+                        let name = vm.interner.resolve(atom).to_owned();
+                        let err = vm.throw_type_error(format!(
+                            "Cannot set property '{name}' which has only a getter"
+                        ));
+                        vm.sync_jit_ptrs();
+                        return fail(vm, err);
+                    }
+                    return 0;
+                }
+            }
+        }
+        let exists = vm.get_global(atom).is_some()
+            || (g != INVALID_OBJ && vm.heap.get_prop_chain(g, atom).is_some());
+        if strict && !exists {
+            let name = vm.interner.resolve(atom).to_owned();
+            let err = vm.throw_reference_error(format!("{name} is not defined"));
+            vm.sync_jit_ptrs();
+            return fail(vm, err);
+        }
+        if g != INVALID_OBJ && vm.is_prop_non_writable(g, atom) {
+            if strict {
+                let name = vm.interner.resolve(atom).to_owned();
+                let err = vm.throw_type_error(format!(
+                    "Cannot assign to read only property '{name}'"
+                ));
+                vm.sync_jit_ptrs();
+                return fail(vm, err);
+            }
+            return 0;
+        }
+        vm.set_global_synced(atom, val);
+        vm.sync_jit_ptrs();
+        0
     }
 
     pub extern "C" fn jit_get_prop(vm: *mut Vm, obj: u64, chunk_idx: u32, ic_idx: u32) -> u64 {
@@ -21332,6 +21817,71 @@ fn internal_promise_reject(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     Ok(Value::UNDEFINED)
 }
 
+fn drain_async_generator_queue(vm: &mut Vm, gen_oid: u32, gid: usize) {
+    loop {
+        if vm.is_sandbox_terminated() {
+            vm.heap.generators[gid].async_gen_busy = false;
+            vm.heap.generators[gid].async_gen_queue.clear();
+            return;
+        }
+        if vm.heap.generators[gid].async_gen_queue.is_empty() {
+            vm.heap.generators[gid].async_gen_busy = false;
+            return;
+        }
+        let item = vm.heap.generators[gid].async_gen_queue.remove(0);
+        let next_resume = match item.kind {
+            1 => GenResume::Return(item.arg),
+            2 => GenResume::Throw(item.arg),
+            _ => GenResume::Next(item.arg),
+        };
+        let rm = vm.temp_roots.len();
+        vm.temp_roots.push(Value::from_obj_id(gen_oid));
+        vm.temp_roots.push(item.arg);
+        vm.temp_roots.push(Value::from_obj_id(item.out_prom_oid));
+        let dec = vm.native_depth > 0;
+        if dec {
+            vm.native_depth -= 1;
+        }
+        let step = vm.resume_generator_core(gen_oid, gid, next_resume, true);
+        if dec {
+            vm.native_depth += 1;
+        }
+        if vm.is_sandbox_terminated() {
+            vm.temp_roots.truncate(rm);
+            vm.heap.generators[gid].async_gen_busy = false;
+            vm.heap.generators[gid].async_gen_queue.clear();
+            return;
+        }
+        let out_pid = vm.heap.objects[item.out_prom_oid as usize].extra;
+        match step {
+            Ok(GenStepOut::SuspendedAwait {
+                gen_oid: next_gen_oid,
+                awaited_oid,
+            }) => {
+                vm.heap.generators[gid].async_gen_busy = true;
+                vm.attach_async_resume_reaction(awaited_oid, next_gen_oid, item.out_prom_oid);
+                vm.temp_roots.truncate(rm);
+                return;
+            }
+            Ok(GenStepOut::Done(ret_val)) => {
+                let iter_res = vm.make_iter_result(ret_val, true);
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, iter_res);
+            }
+            Ok(GenStepOut::YieldVal(v)) => {
+                let iter_res = vm.make_iter_result(v, false);
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, iter_res);
+            }
+            Ok(GenStepOut::YieldObj(v)) => {
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, v);
+            }
+            Err(err_val) => {
+                vm.settle_promise(out_pid, PromiseState::Rejected, err_val);
+            }
+        }
+        vm.temp_roots.truncate(rm);
+    }
+}
+
 fn internal_async_resume(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(gen_oid) = this.as_obj_id() else {
         return Ok(Value::UNDEFINED);
@@ -21343,6 +21893,10 @@ fn internal_async_resume(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
     let resume_val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
     let out_pid = vm.heap.objects[out_prom_oid as usize].extra;
     let gid = vm.heap.objects[gen_oid as usize].extra as usize;
+    let is_async_gen = {
+        let g = &vm.heap.generators[gid];
+        g.is_async && vm.program.chunks[g.chunk_idx as usize].is_generator
+    };
     let resume = if is_throw {
         GenResume::Throw(resume_val)
     } else {
@@ -21352,85 +21906,153 @@ fn internal_async_resume(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
     if dec {
         vm.native_depth -= 1;
     }
-    let step = vm.resume_generator_core(gen_oid, gid, resume, false);
+    let step = vm.resume_generator_core(gen_oid, gid, resume, is_async_gen);
     if dec {
         vm.native_depth += 1;
     }
     if vm.is_sandbox_terminated() {
+        if is_async_gen {
+            vm.heap.generators[gid].async_gen_busy = false;
+            vm.heap.generators[gid].async_gen_queue.clear();
+        }
         return Ok(Value::UNDEFINED);
     }
-    match step {
+    let settled = match step {
         Ok(GenStepOut::Done(ret_val)) => {
-            vm.adopt_value_into_promise(out_pid, ret_val);
+            if is_async_gen {
+                let iter_res = vm.make_iter_result(ret_val, true);
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, iter_res);
+            } else {
+                vm.adopt_value_into_promise(out_pid, ret_val);
+            }
+            true
         }
         Ok(GenStepOut::SuspendedAwait {
             gen_oid: next_gen_oid,
             awaited_oid,
         }) => {
+            if is_async_gen {
+                vm.heap.generators[gid].async_gen_busy = true;
+            }
             vm.attach_async_resume_reaction(awaited_oid, next_gen_oid, out_prom_oid);
+            false
         }
-        Ok(GenStepOut::YieldVal(v)) | Ok(GenStepOut::YieldObj(v)) => {
-            vm.adopt_value_into_promise(out_pid, v);
+        Ok(GenStepOut::YieldVal(v)) => {
+            if is_async_gen {
+                let iter_res = vm.make_iter_result(v, false);
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, iter_res);
+            } else {
+                vm.adopt_value_into_promise(out_pid, v);
+            }
+            true
+        }
+        Ok(GenStepOut::YieldObj(v)) => {
+            if is_async_gen {
+                vm.settle_promise(out_pid, PromiseState::Fulfilled, v);
+            } else {
+                vm.adopt_value_into_promise(out_pid, v);
+            }
+            true
         }
         Err(err_val) => {
             vm.settle_promise(out_pid, PromiseState::Rejected, err_val);
+            true
         }
+    };
+    if is_async_gen && settled {
+        drain_async_generator_queue(vm, gen_oid, gid);
     }
     Ok(Value::UNDEFINED)
+}
+
+fn async_generator_resume_promise(
+    vm: &mut Vm,
+    this: Value,
+    resume: GenResume,
+) -> Result<Value, Value> {
+    let Some(gen_oid) = this.as_obj_id() else {
+        let err = vm.throw_type_error("Method called on incompatible receiver");
+        return Ok(vm.alloc_rejected_promise(err));
+    };
+    let obj = vm.heap.objects[gen_oid as usize];
+    if obj.kind != ObjKind::Generator || obj.extra == NO_EXTRA {
+        let err = vm.throw_type_error("Method called on incompatible receiver");
+        return Ok(vm.alloc_rejected_promise(err));
+    }
+    let gid = obj.extra as usize;
+    if !vm.heap.generators[gid].is_async {
+        let err = vm.throw_type_error("Method called on incompatible receiver");
+        return Ok(vm.alloc_rejected_promise(err));
+    }
+    if vm.heap.generators[gid].async_gen_busy {
+        let (kind, arg) = match resume {
+            GenResume::Next(v) => (0u8, v),
+            GenResume::Return(v) => (1u8, v),
+            GenResume::Throw(v) => (2u8, v),
+        };
+        let rm = vm.temp_roots.len();
+        vm.temp_roots.push(this);
+        vm.temp_roots.push(arg);
+        let (out_prom_oid, _) = vm.alloc_pending_promise();
+        vm.temp_roots.truncate(rm);
+        vm.heap.generators[gid].async_gen_queue.push(
+            crate::heap::AsyncGenQueueItem {
+                kind,
+                arg,
+                out_prom_oid,
+            },
+        );
+        vm.heap.write_barrier_obj(gen_oid, arg);
+        vm.heap
+            .write_barrier_obj(gen_oid, Value::from_obj_id(out_prom_oid));
+        return Ok(Value::from_obj_id(out_prom_oid));
+    }
+    let dec = vm.native_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+    }
+    let step = vm.resume_generator_core(gen_oid, gid, resume, true);
+    if dec {
+        vm.native_depth += 1;
+    }
+    match step {
+        Ok(GenStepOut::YieldVal(v)) => {
+            let iter_res = vm.make_iter_result(v, false);
+            Ok(vm.alloc_resolved_promise(iter_res))
+        }
+        Ok(GenStepOut::YieldObj(obj_res)) => Ok(vm.alloc_resolved_promise(obj_res)),
+        Ok(GenStepOut::Done(v)) => {
+            let iter_res = vm.make_iter_result(v, true);
+            Ok(vm.alloc_resolved_promise(iter_res))
+        }
+        Ok(GenStepOut::SuspendedAwait {
+            gen_oid: next_gen_oid,
+            awaited_oid,
+        }) => {
+            vm.heap.generators[gid].async_gen_busy = true;
+            Ok(vm.finish_suspended_async(next_gen_oid, awaited_oid))
+        }
+        Err(e) if vm.is_sandbox_terminated() => Err(e),
+        Err(e) => Ok(vm.alloc_rejected_promise(e)),
+    }
 }
 
 /// Native `%AsyncGeneratorPrototype%.next(value)`
 fn async_generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let dec = vm.native_depth > 0;
-    if dec {
-        vm.native_depth -= 1;
-    }
-    let res = vm.resume_generator(this, GenResume::Next(arg), true);
-    if dec {
-        vm.native_depth += 1;
-    }
-    match res {
-        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
-        Err(e) if vm.is_sandbox_terminated() => Err(e),
-        Err(e) => Ok(vm.alloc_rejected_promise(e)),
-    }
+    async_generator_resume_promise(vm, this, GenResume::Next(arg))
 }
 
 /// Native `%AsyncGeneratorPrototype%.return(value)`
 fn async_generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let dec = vm.native_depth > 0;
-    if dec {
-        vm.native_depth -= 1;
-    }
-    let res = vm.resume_generator(this, GenResume::Return(arg), true);
-    if dec {
-        vm.native_depth += 1;
-    }
-    match res {
-        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
-        Err(e) if vm.is_sandbox_terminated() => Err(e),
-        Err(e) => Ok(vm.alloc_rejected_promise(e)),
-    }
+    async_generator_resume_promise(vm, this, GenResume::Return(arg))
 }
 
 /// Native `%AsyncGeneratorPrototype%.throw(exception)`
 fn async_generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let dec = vm.native_depth > 0;
-    if dec {
-        vm.native_depth -= 1;
-    }
-    let res = vm.resume_generator(this, GenResume::Throw(arg), true);
-    if dec {
-        vm.native_depth += 1;
-    }
-    match res {
-        Ok(v) => Ok(vm.alloc_resolved_promise(v)),
-        Err(e) if vm.is_sandbox_terminated() => Err(e),
-        Err(e) => Ok(vm.alloc_rejected_promise(e)),
-    }
+    async_generator_resume_promise(vm, this, GenResume::Throw(arg))
 }
 
 /// Native `%AsyncFunction%` intrinsic constructor
@@ -21715,6 +22337,8 @@ struct HeapImage {
     str_intern: FxHashMap<crate::heap::JsStr, u32>,
     arrays: Vec<Vec<Value>>,
     array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
+    template_cache: FxHashMap<(usize, u16), u32>,
+    arguments_map: FxHashMap<u32, Vec<Option<u32>>>,
     closures: Vec<crate::heap::ClosureData>,
     upvalues: Vec<UpvalueState>,
     native_fns: Vec<crate::heap::NativeFnData>,
@@ -22018,6 +22642,8 @@ pub struct RequestCheckpoint {
     str_l1: Box<[[u64; 4]; 1024]>,
     arrays: Vec<Vec<Value>>,
     array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
+    template_cache: FxHashMap<(usize, u16), u32>,
+    arguments_map: FxHashMap<u32, Vec<Option<u32>>>,
     closures: Vec<crate::heap::ClosureData>,
     upvalues: Vec<UpvalueState>,
     native_fns: Vec<crate::heap::NativeFnData>,
@@ -22256,6 +22882,8 @@ impl Vm {
             str_intern: self.heap.str_intern.clone(),
             arrays: self.heap.arrays.clone(),
             array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
+            template_cache: self.heap.template_cache.clone(),
+            arguments_map: self.heap.arguments_map.clone(),
             closures: self.heap.closures.clone(),
             upvalues: self.heap.upvalues.clone(),
             native_fns: self.heap.native_fns.clone(),
@@ -22541,6 +23169,8 @@ impl Vm {
             arrays: hi.arrays.clone(),
             array_headers: Vec::with_capacity(hi.arrays.len()),
             array_sparse_lengths: hi.array_sparse_lengths.clone(),
+            template_cache: hi.template_cache.clone(),
+            arguments_map: hi.arguments_map.clone(),
             closures: hi.closures.clone(),
             closure_headers: Vec::with_capacity(hi.closures.len()),
             upvalues: hi.upvalues.clone(),
@@ -23143,6 +23773,45 @@ impl Vm {
         if ckpt_accessors.capacity() > ckpt_accessors.len().saturating_mul(2).max(64) {
             ckpt_accessors.shrink_to_fit();
         }
+        // Keep live heap collection capacities aligned with the cloned checkpoint so
+        // `live_collection_bytes()` before/after `restore_request_checkpoint` is exact to the byte.
+        if self.heap.accessors.capacity() != ckpt_accessors.capacity() {
+            self.heap.accessors = ckpt_accessors.clone();
+        }
+        let ckpt_maps = self.heap.maps.clone();
+        let ckpt_sets = self.heap.sets.clone();
+        let mut collections_tightened = false;
+        for (cur, saved) in self.heap.maps.iter_mut().zip(&ckpt_maps) {
+            if cur.backing_bytes() != saved.backing_bytes() {
+                *cur = saved.clone();
+                collections_tightened = true;
+            }
+        }
+        for (cur, saved) in self.heap.sets.iter_mut().zip(&ckpt_sets) {
+            if cur.backing_bytes() != saved.backing_bytes() {
+                *cur = saved.clone();
+                collections_tightened = true;
+            }
+        }
+        if collections_tightened || self.heap.max_heap_bytes != 0 {
+            self.heap.recount_strong_collection_bytes();
+            let cur_coll = self.heap.live_collection_bytes();
+            let prev_coll = self.heap.tracked_collection_bytes;
+            self.heap.tracked_collection_bytes = cur_coll;
+            if self.heap.max_heap_bytes != 0 {
+                if cur_coll > prev_coll {
+                    self.heap.allocated_bytes = self
+                        .heap
+                        .allocated_bytes
+                        .saturating_add(cur_coll - prev_coll);
+                } else if prev_coll > cur_coll {
+                    self.heap.allocated_bytes = self
+                        .heap
+                        .allocated_bytes
+                        .saturating_sub(prev_coll - cur_coll);
+                }
+            }
+        }
         RequestCheckpoint {
             id,
             objects: self.heap.objects.to_vec(),
@@ -23152,12 +23821,14 @@ impl Vm {
             str_l1: self.heap.str_l1.clone(),
             arrays: self.heap.arrays.clone(),
             array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
+            template_cache: self.heap.template_cache.clone(),
+            arguments_map: self.heap.arguments_map.clone(),
             closures: self.heap.closures.clone(),
             upvalues: self.heap.upvalues.clone(),
             native_fns: self.heap.native_fns.clone(),
             bound_fns: self.heap.bound_fns.clone(),
-            maps: self.heap.maps.clone(),
-            sets: self.heap.sets.clone(),
+            maps: ckpt_maps,
+            sets: ckpt_sets,
             dates: self.heap.dates.clone(),
             regexps: self.heap.regexps.clone(),
             errors: self.heap.errors.clone(),
@@ -23416,6 +24087,12 @@ impl Vm {
                 .array_sparse_lengths
                 .clone_from(&ckpt.array_sparse_lengths);
         }
+        if !self.heap.template_cache.is_empty() || !ckpt.template_cache.is_empty() {
+            self.heap.template_cache.clone_from(&ckpt.template_cache);
+        }
+        if !self.heap.arguments_map.is_empty() || !ckpt.arguments_map.is_empty() {
+            self.heap.arguments_map.clone_from(&ckpt.arguments_map);
+        }
 
         // Strings: delta-prune `str_intern` (avoids scanning 3,000+ intern buckets!).
         if prefix_intact {
@@ -23659,13 +24336,14 @@ impl Vm {
         } else {
             self.heap.symbols.clone_from(&ckpt.symbols);
         }
-        // Accessors: skip FxHashMap clone completely when `accessors_gen` & len match!
+        // Accessors: skip FxHashMap clone completely when `accessors_gen`, len & capacity match!
         let accessors_changed = !same_lineage
             || self.heap.accessors_gen != ckpt.accessors_gen
             || self.heap.accessors.len() != ckpt.accessors.len()
-            || self.heap.accessors.len() != self.heap.accessors_tracked_len;
+            || self.heap.accessors.len() != self.heap.accessors_tracked_len
+            || self.heap.accessors.capacity() != ckpt.accessors.capacity();
         if accessors_changed {
-            self.heap.accessors.clone_from(&ckpt.accessors);
+            self.heap.accessors = ckpt.accessors.clone();
             self.heap.accessor_atoms_bloom = ckpt.accessor_atoms_bloom;
             self.heap.accessors_tracked_len = ckpt.accessors_tracked_len;
             self.heap.accessors_gen = ckpt.accessors_gen;
@@ -23753,8 +24431,9 @@ impl Vm {
         self.heap.shape_slot_overflow = false;
         self.heap.bytes_since_gc = ckpt.bytes_since_gc;
         self.heap.gc_byte_budget = ckpt.gc_byte_budget;
-        self.heap.tracked_collection_bytes = ckpt.tracked_collection_bytes;
+        let _ = ckpt.tracked_collection_bytes;
         self.heap.recount_strong_collection_bytes();
+        self.heap.tracked_collection_bytes = self.heap.live_collection_bytes();
         // Prune request-local prototype roots (`proto >= obj_wm`) so recycled OIDs are NEVER pinned
         // by GC `root_protos()` across requests, parking up to 64 roots for zero-growth ShapeId reuse.
         self.heap.shapes.prune_local_protos(obj_wm as u32, same_lineage);
@@ -24220,7 +24899,7 @@ impl Vm {
             free_bound_fns,
             free_native_fns,
         );
-        check_maps!(str_intern, array_sparse_lengths, accessors);
+        check_maps!(str_intern, array_sparse_lengths, template_cache, arguments_map, accessors);
         check!(first_diff(
             "global_slots",
             &self.global_slots,

@@ -2095,6 +2095,13 @@ pub enum GeneratorState {
     Completed,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncGenQueueItem {
+    pub kind: u8,
+    pub arg: Value,
+    pub out_prom_oid: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct GeneratorData {
     pub closure_obj: u32,
@@ -2122,6 +2129,10 @@ pub struct GeneratorData {
     /// When an `async function` suspends inside `for await` (`Op::IterNext` / `Op::IterClose`),
     /// holds the `done` register index (`0xFFFF` = plain `Op::Await`, `0xFFFE` = `Op::IterClose` discard).
     pub async_iter_done_reg: u16,
+    /// `true` while an `async function*` is awaiting an internal Promise (ECMA-262 §27.6.3).
+    pub async_gen_busy: bool,
+    /// FIFO `[[AsyncGeneratorQueue]]` of queued `.next()`/`.return()`/`.throw()` requests.
+    pub async_gen_queue: Vec<AsyncGenQueueItem>,
 }
 
 impl GeneratorData {
@@ -2148,6 +2159,8 @@ impl GeneratorData {
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
             async_iter_done_reg: u16::MAX,
+            async_gen_busy: false,
+            async_gen_queue: Vec::new(),
         }
     }
 
@@ -2441,6 +2454,10 @@ pub struct Heap {
     pub array_headers: Vec<ArrayHeader>,
     /// Logical `(length, oid)` overrides for sparse arrays whose length exceeds their dense backing `Vec`.
     pub array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
+    /// Per-callsite cached frozen template objects keyed by `(chunk_idx, site_idx)`.
+    pub template_cache: FxHashMap<(usize, u16), u32>,
+    /// Mapped sloppy-mode `arguments` parameter aliases: `arguments_oid -> Vec<Option<uv_id>>`.
+    pub arguments_map: FxHashMap<u32, Vec<Option<u32>>>,
     pub closures: Vec<ClosureData>,
     pub closure_headers: Vec<ClosureHeader>,
     pub upvalues: Vec<UpvalueState>,
@@ -2695,6 +2712,8 @@ impl Heap {
             arrays: Vec::with_capacity(32),
             array_headers: Vec::with_capacity(32),
             array_sparse_lengths: FxHashMap::default(),
+            template_cache: FxHashMap::default(),
+            arguments_map: FxHashMap::default(),
             closures: Vec::new(),
             closure_headers: Vec::new(),
             upvalues: Vec::new(),
@@ -7014,6 +7033,8 @@ impl Heap {
         shrink_vec(&mut self.free_native_fns, 64);
 
         shrink_map(&mut self.array_sparse_lengths, 32);
+        shrink_map(&mut self.template_cache, 32);
+        shrink_map(&mut self.arguments_map, 32);
         shrink_map(&mut self.prepared_error_stacks, 32);
         shrink_map(&mut self.shape_keys_cache, 64);
         shrink_map(&mut self.shape_own_keys_cache, 64);

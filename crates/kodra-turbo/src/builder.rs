@@ -595,7 +595,7 @@ fn try_unroll_const_for_of(ch: &Chunk, arr_param: usize, arr_len: usize) -> Opti
         return None;
     }
     let done_ins = code[init_pc + 1];
-    if done_ins.op != BcOp::LoadBool || done_ins.flags != 0 {
+    if done_ins.op != BcOp::LoadBool || done_ins.flags > 1 {
         return None;
     }
     let done_reg = done_ins.dst;
@@ -2805,13 +2805,39 @@ impl<'a> SsaBuilder<'a> {
                     env.vregs[ins.dst as usize] = v;
                     env.linked_get_prop.remove(&ins.dst);
                 }
-                BcOp::SetGlobal | BcOp::DefineGlobal => {
+                BcOp::SetGlobal => {
                     self.note_side_effect();
                     let atom = Atom(ins.get_u32());
                     let val = env.vregs[ins.dst as usize];
                     self.fresh_plain_objs.remove(&val);
+                    let mode = if ch.is_strict { 3 } else { 2 };
                     self.func
-                        .push_inst(cur_bb, Op::StoreGlobal { atom, val }, pc_u32);
+                        .push_inst(cur_bb, Op::StoreGlobal { atom, val, mode }, pc_u32);
+                }
+                BcOp::DefineGlobal => {
+                    self.note_side_effect();
+                    let atom = Atom(ins.get_u32());
+                    if ins.flags == 1 {
+                        let (_, undef) = self.func.push_inst(
+                            cur_bb,
+                            Op::ConstTagged(Value::UNDEFINED.bits()),
+                            pc_u32,
+                        );
+                        self.func.push_inst(
+                            cur_bb,
+                            Op::StoreGlobal {
+                                atom,
+                                val: undef,
+                                mode: 1,
+                            },
+                            pc_u32,
+                        );
+                    } else {
+                        let val = env.vregs[ins.dst as usize];
+                        self.fresh_plain_objs.remove(&val);
+                        self.func
+                            .push_inst(cur_bb, Op::StoreGlobal { atom, val, mode: 0 }, pc_u32);
+                    }
                 }
                 BcOp::GetUpvalue => {
                     let (op, hint_uv_id) = match inline_ctx {
@@ -3408,6 +3434,7 @@ impl<'a> SsaBuilder<'a> {
                     let key = env.vregs[ins.a as usize];
                     let obj = env.vregs[ins.b as usize];
                     let mut folded: Option<ValueId> = None;
+                    if ins.flags == 0 {
                     if let Some(&atom) = env.known_const_atoms.get(&key) {
                         let (hint_shape, already_proven) =
                             if let Some(&sh) = env.known_shapes.get(&obj) {
@@ -3477,6 +3504,7 @@ impl<'a> SsaBuilder<'a> {
                                 _ => {}
                             }
                         }
+                    }
                     }
                     let v = match folded {
                         Some(v) => v,

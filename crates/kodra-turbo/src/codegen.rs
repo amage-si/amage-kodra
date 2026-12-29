@@ -2783,18 +2783,49 @@ impl<'a> Emitter<'a> {
                     );
                 }
             }
-            Op::StoreGlobal { atom, val } => {
-                self.emit_c_call_raw(
-                    iid,
-                    ValueId::INVALID,
-                    jit_helpers::jit_set_global as *const () as usize,
-                    false,
-                    |e, mask| {
-                        e.load_arg_from_saved(Reg::Rdx, val, mask);
-                        e.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                        e.a.mov_r_imm32(Reg::Rsi, atom.0);
-                    },
-                );
+            Op::StoreGlobal { atom, val, mode } => {
+                match mode {
+                    0 => {
+                        self.emit_c_call_raw(
+                            iid,
+                            ValueId::INVALID,
+                            jit_helpers::jit_set_global as *const () as usize,
+                            false,
+                            |e, mask| {
+                                e.load_arg_from_saved(Reg::Rdx, val, mask);
+                                e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                                e.a.mov_r_imm32(Reg::Rsi, atom.0);
+                            },
+                        );
+                    }
+                    1 => {
+                        self.emit_c_call_raw(
+                            iid,
+                            ValueId::INVALID,
+                            jit_helpers::jit_define_global_hoist as *const () as usize,
+                            false,
+                            |e, _| {
+                                e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                                e.a.mov_r_imm32(Reg::Rsi, atom.0);
+                            },
+                        );
+                    }
+                    _ => {
+                        let strict_flag = u32::from(mode == 3);
+                        self.emit_c_call_raw(
+                            iid,
+                            ValueId::INVALID,
+                            jit_helpers::jit_set_global_checked as *const () as usize,
+                            true,
+                            |e, mask| {
+                                e.load_arg_from_saved(Reg::Rdx, val, mask);
+                                e.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                                e.a.mov_r_imm32(Reg::Rsi, atom.0);
+                                e.a.mov_r_imm32(Reg::Rcx, strict_flag);
+                            },
+                        );
+                    }
+                }
             }
             Op::LoadUpvalue { index } => {
                 // Inline 7-instruction hot path for `UpvalueState::Closed` (99.9% of ESM/Zod/Acorn upvalues!),
@@ -5126,6 +5157,11 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, ARR_HDR_PTR_OFF);
                 self.a.mov32_rr(SCRATCH_GPR0, ir);
                 self.a.lea_sib(SCRATCH_GPR1, SCRATCH_GPR1, SCRATCH_GPR0, 8, 0);
+                // Hole check (`Value::EMPTY`) so inherited Array.prototype numeric setters
+                // and non-writable properties are respected via deopt to `SetElemGeneric`!
+                self.a.mov_r_imm64(SCRATCH_GPR0, Value::EMPTY.bits());
+                self.a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, 0);
+                self.a.jcc(Cc::E, dlbl);
                 let vr = self.ensure_gpr(val, SCRATCH_GPR0);
                 self.a.mov_mr64(SCRATCH_GPR1, 0, vr);
                 let pr2 = self.ensure_gpr(obj_ptr, SCRATCH_GPR0);

@@ -117,19 +117,35 @@ pub extern "C" fn jit_typeof_global(vm: *mut Vm, atom: u32) -> u64 {
     out.bits()
 }
 
+/// ECMA-262 §6.1.6.1.3 `Number::exponentiate(base, exponent)`.
+/// Rust's `f64::powf` returns `1.0` for `(±1.0).powf(±Inf)` and `1.0.powf(NaN)`,
+/// whereas JS mandates `NaN` in all three cases.
+#[inline(always)]
+pub fn js_pow(a: f64, b: f64) -> f64 {
+    if b.is_nan() {
+        f64::NAN
+    } else if b == 0.0 {
+        1.0
+    } else if a.abs() == 1.0 && b.is_infinite() {
+        f64::NAN
+    } else {
+        a.powf(b)
+    }
+}
+
 /// `Op::Pow`: `a ** b` (handles numbers, BigInt, and coercive `ToNumeric`).
 pub extern "C" fn jit_pow(vm: *mut Vm, a_bits: u64, b_bits: u64) -> u64 {
     let vm = unsafe { &mut *vm };
     let av = Value::from_bits(a_bits);
     let bv = Value::from_bits(b_bits);
     if av.is_number() && bv.is_number() {
-        return Value::from_f64(av.as_number().unwrap().powf(bv.as_number().unwrap())).bits();
+        return Value::from_f64(js_pow(av.as_number().unwrap(), bv.as_number().unwrap())).bits();
     }
     let res = if av.is_bigint() || bv.is_bigint() {
         crate::bigint::bigint_pow(vm, av, bv)
     } else {
         vm.try_to_number(av)
-            .and_then(|a| vm.try_to_number(bv).map(|b| Value::from_f64(a.powf(b))))
+            .and_then(|a| vm.try_to_number(bv).map(|b| Value::from_f64(js_pow(a, b))))
     };
     vm.sync_jit_ptrs();
     match res {
@@ -142,6 +158,17 @@ pub extern "C" fn jit_pow(vm: *mut Vm, a_bits: u64, b_bits: u64) -> u64 {
 pub extern "C" fn jit_in(vm: *mut Vm, key_bits: u64, obj_bits: u64) -> u64 {
     let vm = unsafe { &mut *vm };
     let res = vm.exec_in_op(Value::from_bits(key_bits), Value::from_bits(obj_bits));
+    vm.sync_jit_ptrs();
+    match res {
+        Ok(b) => Value::from_bool(b).bits(),
+        Err(e) => fail_v06(vm, e),
+    }
+}
+
+/// `Op::In` (`flags == 1`): ECMA-262 §14.7.5.9 `for..in` key-still-exists check.
+pub extern "C" fn jit_for_in_key_alive(vm: *mut Vm, key_bits: u64, obj_bits: u64) -> u64 {
+    let vm = unsafe { &mut *vm };
+    let res = vm.exec_for_in_key_alive(Value::from_bits(key_bits), Value::from_bits(obj_bits));
     vm.sync_jit_ptrs();
     match res {
         Ok(b) => Value::from_bool(b).bits(),

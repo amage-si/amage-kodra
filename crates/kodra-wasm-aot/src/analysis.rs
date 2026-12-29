@@ -915,6 +915,7 @@ fn instr_writes_reg(ins: kodra_bytecode::Instr, r: u16) -> bool {
         | Op::ObjectSpread
         | Op::Throw
         | Op::IterClose
+        | Op::CloseUpvalues
         | Op::RequireObjectCoercible => false,
         Op::IterNext => ins.dst == r || ins.b == r,
         _ => ins.dst == r,
@@ -1063,6 +1064,7 @@ pub fn analyze_chunk_dynamic(
                 | Op::ConstructSpread
                 | Op::Throw
                 | Op::ForInKeys
+                | Op::CloseUpvalues
                 | Op::RequireObjectCoercible => {}
 
                 Op::DefineComputedProp => {

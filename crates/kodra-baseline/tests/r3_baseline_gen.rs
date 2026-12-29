@@ -491,7 +491,7 @@ fn r3_zero_alloc_stack_ascii_string_iterators_normal_gen_and_async() {
         "#,
     );
     assert!(
-        out.contains("|SEQ:0,k:,x_,__,é!|a,b,c,d,e,FIN|ab:ab:a:b:stop:ret=3|A:B:a:b:ci=1"),
+        out.contains("|SEQ:0,k:,x_,__,é!|a,b,c,d,e,FIN|ab:ab:a:b:stop:ret=4|A:B:a:b:ci=1"),
         "unexpected output: {out}"
     );
 

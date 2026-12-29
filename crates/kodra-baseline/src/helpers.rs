@@ -2688,6 +2688,8 @@ fn alloc_sync_gen_for_yield_star(
                 cached_clean_shape: shape,
                 cached_clean_epoch: proto_epoch,
                 async_iter_done_reg: u16::MAX,
+                async_gen_busy: false,
+                async_gen_queue: Vec::new(),
             });
             id
         };
@@ -2737,6 +2739,8 @@ fn alloc_sync_gen_for_yield_star(
             cached_clean_shape: u32::MAX,
             cached_clean_epoch: 0,
             async_iter_done_reg: u16::MAX,
+            async_gen_busy: false,
+            async_gen_queue: Vec::new(),
         },
     );
     {
@@ -6357,53 +6361,14 @@ pub extern "C" fn baseline_define_prop(
     0
 }
 
-/// `Op::SetGlobal`: handles strict-mode undeclared `ReferenceError` and `globalThis` setters.
+/// `Op::SetGlobal`: handles strict-mode undeclared `ReferenceError`, non-writable globals, and `globalThis` setters.
 pub extern "C" fn baseline_set_global(
     vm: *mut Vm,
     atom_raw: u32,
     val_bits: u64,
     is_strict: u32,
 ) -> u64 {
-    let vm_ref = unsafe { &mut *vm };
-    let atom = Atom(atom_raw);
-    let val = Value::from_bits(val_bits);
-    let g = vm_ref.global_obj;
-    if g != INVALID_OBJ && !vm_ref.heap.accessors.is_empty() {
-        if let Some(acc) = vm_ref.heap.accessors.get(&(g, atom)).cloned() {
-            if let Some(setter) = acc.setter {
-                let r = vm_ref.call_value(setter, Value::from_obj_id(g), &[val]);
-                vm_ref.sync_jit_ptrs();
-                return match r {
-                    Ok(_) => 0,
-                    Err(e) => fail(vm_ref, e),
-                };
-            }
-            if acc.getter.is_some() {
-                if is_strict != 0 {
-                    let name = vm_ref.interner.resolve(atom).to_owned();
-                    let err = vm_ref.throw_type_error(format!(
-                        "Cannot set property '{name}' which has only a getter"
-                    ));
-                    vm_ref.sync_jit_ptrs();
-                    return fail(vm_ref, err);
-                }
-                return 0;
-            }
-        }
-    }
-    if is_strict != 0 {
-        let exists = vm_ref.get_global(atom).is_some()
-            || (g != INVALID_OBJ && vm_ref.heap.get_prop_chain(g, atom).is_some());
-        if !exists {
-            let name = vm_ref.interner.resolve(atom).to_owned();
-            let err = vm_ref.throw_reference_error(format!("{name} is not defined"));
-            vm_ref.sync_jit_ptrs();
-            return fail(vm_ref, err);
-        }
-    }
-    jit_helpers::jit_set_global(vm, atom_raw, val_bits);
-    vm_ref.sync_jit_ptrs();
-    0
+    jit_helpers::jit_set_global_checked(vm, atom_raw, val_bits, is_strict)
 }
 
 /// `Op::DefineGlobal` with `flags == 1`: hoist global `var` as `undefined` only if absent.
@@ -6838,6 +6803,23 @@ pub extern "C" fn baseline_iter_next(vm: *mut Vm, iter_bits: u64, done_out: *mut
             fail(vm, e)
         }
     }
+}
+
+/// Abrupt `Op::IterClose` during exception unwind, preserving any active `vm.pending_exception`.
+pub extern "C" fn baseline_iter_close_abrupt_preserving_exc(
+    vm: *mut Vm,
+    iter_bits: u64,
+    done_bits: u64,
+) {
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.is_sandbox_terminated() {
+        return;
+    }
+    let saved_exc = vm_ref.pending_exception_bits;
+    vm_ref.pending_exception_bits = 0;
+    let _ = baseline_iter_close(vm, iter_bits, done_bits, 1);
+    vm_ref.pending_exception_bits = saved_exc;
+    vm_ref.sync_jit_ptrs();
 }
 
 /// Synchronous `Op::IterClose` (`is_abrupt = (flags & 1) != 0`).

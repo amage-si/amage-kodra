@@ -2306,6 +2306,9 @@ impl<'a> Specializer<'a> {
                     )?;
                 }
                 Op::In => {
+                    // For `flags == 1` (`for_in_key_alive`), `eval_in` only handles non-Proxy
+                    // `VirtualObj`/`VirtualArray`/`PlainObj`/`Array` where `exec_for_in_key_alive`
+                    // delegates directly to `exec_in_op` (and bails out for Proxy/primitives).
                     regs[ins.dst as usize] =
                         self.eval_in(regs[ins.a as usize], regs[ins.b as usize])?;
                 }

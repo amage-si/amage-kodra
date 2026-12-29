@@ -3312,45 +3312,8 @@ impl<'a> Parser<'a> {
         }
 
         let span = Span::new(start, self.prev_end);
-        let cooked_arr = Expr {
-            kind: ExprKind::Array(
-                cooked
-                    .into_iter()
-                    .map(|s| ArrayElem::Expr(Expr { kind: ExprKind::Str(s), span }))
-                    .collect(),
-            ),
-            span,
-        };
-        let raw_arr = Expr {
-            kind: ExprKind::Array(
-                raw.into_iter()
-                    .map(|s| ArrayElem::Expr(Expr { kind: ExprKind::Str(s), span }))
-                    .collect(),
-            ),
-            span,
-        };
-        let raw_atom = self.interner.intern("raw");
-        let raw_holder = Expr {
-            kind: ExprKind::Object(vec![ObjProp::KeyValue {
-                key: PropKey::Ident(raw_atom),
-                value: raw_arr,
-                shorthand: false,
-            }]),
-            span,
-        };
         let template_obj = Expr {
-            kind: ExprKind::Call {
-                callee: Box::new(Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(Expr { kind: ExprKind::Ident(atoms::OBJECT), span }),
-                        prop: atoms::ASSIGN,
-                        optional: false,
-                    },
-                    span,
-                }),
-                args: vec![CallArg::Expr(cooked_arr), CallArg::Expr(raw_holder)],
-                optional: false,
-            },
+            kind: ExprKind::TemplateObject { cooked, raw },
             span,
         };
         let mut call_args = Vec::with_capacity(1 + exprs.len());
@@ -3652,7 +3615,8 @@ impl<'a> Parser<'a> {
                         | ExprKind::Unary { .. }
                         | ExprKind::Await(_)
                         | ExprKind::Logical { .. }
-                ) {
+                ) || Self::expr_is_optional_chain(&expr)
+                {
                     Ok(Expr { kind: ExprKind::Paren(Box::new(expr)), span })
                 } else {
                     Ok(Expr { kind: expr.kind, span })
@@ -3693,6 +3657,20 @@ impl<'a> Parser<'a> {
                 ),
                 self.cur.span,
             )),
+        }
+    }
+
+    fn expr_is_optional_chain(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Member { object, optional, .. }
+            | ExprKind::PrivateMember { object, optional, .. }
+            | ExprKind::Index { object, optional, .. } => {
+                *optional || Self::expr_is_optional_chain(object)
+            }
+            ExprKind::Call { callee, optional, .. } => {
+                *optional || Self::expr_is_optional_chain(callee)
+            }
+            _ => false,
         }
     }
 

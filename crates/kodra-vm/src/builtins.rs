@@ -256,6 +256,15 @@ pub(crate) fn clear_prop_attrs(vm: &mut Vm, oid: u32, key: Atom) {
     if let Some(meta_oid) = internal_map_get_u32(vm, STORE_PMETA, oid).and_then(Value::as_obj_id) {
         let _ = vm.heap.delete_own_prop(meta_oid, key);
     }
+    if let Some(order_oid) = internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id) {
+        let aid = vm.heap.objects[order_oid as usize].extra as usize;
+        let target = Value::from_int(key.0 as i32);
+        let arr = &mut vm.heap.arrays[aid];
+        if let Some(pos) = arr.iter().position(|&v| v == target) {
+            arr.remove(pos);
+            vm.heap.sync_array_header(aid);
+        }
+    }
 }
 
 pub(crate) fn has_property_atom(vm: &mut Vm, oid: u32, atom: Atom) -> Result<bool, Value> {
@@ -4628,18 +4637,18 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
 /// Snapshot & maintain key insertion order for `oid` before moving an own key between shape slots and `accessors`.
 pub(crate) fn record_key_order_for_accessor(vm: &mut Vm, oid: u32, atom: Atom) {
     let had_meta = (vm.heap.objects[oid as usize].flags & FLAG_HAS_OWN_META) != 0;
-    let order_oid = if had_meta {
-        if let Some(existing) =
-            internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id)
-        {
-            existing
-        } else {
-            let snap = own_property_keys_ordered(vm, oid, true);
-            let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
-            let arr_oid = vm.heap.alloc_array(vals);
-            internal_map_set_u32(vm, STORE_KEY_ORDER, oid, Value::from_obj_id(arr_oid));
-            arr_oid
-        }
+    let existing_opt = if had_meta {
+        internal_map_get_u32(vm, STORE_KEY_ORDER, oid).and_then(Value::as_obj_id)
+    } else {
+        None
+    };
+    let order_oid = if let Some(existing) = existing_opt {
+        let snap = own_property_keys_ordered(vm, oid, true);
+        let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
+        let aid = vm.heap.objects[existing as usize].extra as usize;
+        vm.heap.arrays[aid] = vals;
+        vm.heap.sync_array_header(aid);
+        existing
     } else {
         let snap = own_property_keys_ordered(vm, oid, true);
         let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
@@ -14129,7 +14138,7 @@ fn str_substr(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 }
 
 #[inline]
-fn locale_compare_ascii_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+fn locale_compare_ascii_fast(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
     let min_len = a.len().min(b.len());
     let mut i = 0usize;
     let mut case_tie = std::cmp::Ordering::Equal;
@@ -14146,10 +14155,15 @@ fn locale_compare_ascii_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
         let x = unsafe { *a.get_unchecked(i) };
         let y = unsafe { *b.get_unchecked(i) };
         if x != y {
+            let x_safe = x == b' ' || x.is_ascii_alphanumeric();
+            let y_safe = y == b' ' || y.is_ascii_alphanumeric();
+            if !x_safe || !y_safe {
+                return None;
+            }
             let lx = x.to_ascii_lowercase();
             let ly = y.to_ascii_lowercase();
             if lx != ly {
-                return lx.cmp(&ly);
+                return Some(lx.cmp(&ly));
             }
             if case_tie == std::cmp::Ordering::Equal {
                 case_tie = if x.is_ascii_lowercase() {
@@ -14161,115 +14175,58 @@ fn locale_compare_ascii_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
         }
         i += 1;
     }
-    match a.len().cmp(&b.len()) {
+    Some(match a.len().cmp(&b.len()) {
         std::cmp::Ordering::Equal => case_tie,
         ord => ord,
-    }
-}
-
-#[inline]
-fn locale_compare_str(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ca = a.chars();
-    let mut cb = b.chars();
-    let mut primary = std::cmp::Ordering::Equal;
-    let mut case_tie = std::cmp::Ordering::Equal;
-    loop {
-        match (ca.next(), cb.next()) {
-            (None, None) => break,
-            (None, Some(_)) => {
-                primary = std::cmp::Ordering::Less;
-                break;
-            }
-            (Some(_), None) => {
-                primary = std::cmp::Ordering::Greater;
-                break;
-            }
-            (Some(x), Some(y)) => {
-                if x == y {
-                    continue;
-                }
-                let lx = if x.is_ascii() {
-                    x.to_ascii_lowercase()
-                } else {
-                    x.to_lowercase().next().unwrap_or(x)
-                };
-                let ly = if y.is_ascii() {
-                    y.to_ascii_lowercase()
-                } else {
-                    y.to_lowercase().next().unwrap_or(y)
-                };
-                if lx != ly {
-                    primary = lx.cmp(&ly);
-                    break;
-                }
-                if case_tie == std::cmp::Ordering::Equal {
-                    let x_lower = x.is_lowercase();
-                    let y_lower = y.is_lowercase();
-                    case_tie = if x_lower && !y_lower {
-                        std::cmp::Ordering::Less
-                    } else if !x_lower && y_lower {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        x.cmp(&y)
-                    };
-                }
-            }
-        }
-    }
-    if primary != std::cmp::Ordering::Equal {
-        primary
-    } else {
-        case_tie
-    }
+    })
 }
 
 fn str_locale_compare(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let ord = if let (Some(aid), Some(bid)) = (this.as_str_id(), arg0.as_str_id()) {
-        if aid == bid {
-            return Ok(Value::from_int(0));
-        }
-        let ja = &vm.heap.strings[aid as usize];
-        let jb = &vm.heap.strings[bid as usize];
-        if args.get(2).is_none_or(|v| v.is_undefined())
-            && ja.is_ascii_fast()
-            && jb.is_ascii_fast()
-        {
-            locale_compare_ascii_bytes(ja.as_bytes(), jb.as_bytes())
-        } else {
-            locale_compare_str(ja.as_str(), jb.as_str())
-        }
-    } else if let Some(aid) = this.as_str_id() {
-        let b = to_string_checked(vm, arg0)?;
-        let ja = &vm.heap.strings[aid as usize];
-        if args.get(2).is_none_or(|v| v.is_undefined()) && ja.is_ascii_fast() && b.is_ascii() {
-            locale_compare_ascii_bytes(ja.as_bytes(), b.as_bytes())
-        } else {
-            locale_compare_str(ja.as_str(), &b)
-        }
-    } else {
-        let a = require_str_this(vm, this)?;
-        if let Some(bid) = arg0.as_str_id() {
+    let locales_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let options_arg = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let fast_locale = options_arg.is_undefined()
+        && (locales_arg.is_undefined()
+            || locales_arg.as_str_id().is_some_and(|sid| {
+                matches!(
+                    vm.heap.strings[sid as usize].as_str(),
+                    "pt-BR" | "pt" | "en-US" | "en" | "fr-FR" | "fr" | "it" | "de-DE" | "de" | "es" | "es-ES"
+                )
+            }));
+
+    if fast_locale {
+        if let (Some(aid), Some(bid)) = (this.as_str_id(), arg0.as_str_id()) {
+            if aid == bid {
+                return Ok(Value::from_int(0));
+            }
+            let ja = &vm.heap.strings[aid as usize];
             let jb = &vm.heap.strings[bid as usize];
-            if args.get(2).is_none_or(|v| v.is_undefined()) && a.is_ascii() && jb.is_ascii_fast() {
-                locale_compare_ascii_bytes(a.as_bytes(), jb.as_bytes())
-            } else {
-                locale_compare_str(&a, jb.as_str())
-            }
-        } else {
-            let b = to_string_checked(vm, arg0)?;
-            if args.get(2).is_none_or(|v| v.is_undefined()) && a.is_ascii() && b.is_ascii() {
-                locale_compare_ascii_bytes(a.as_bytes(), b.as_bytes())
-            } else {
-                locale_compare_str(&a, &b)
+            if ja.is_ascii_fast() && jb.is_ascii_fast() {
+                if let Some(ord) = locale_compare_ascii_fast(ja.as_bytes(), jb.as_bytes()) {
+                    let res = match ord {
+                        std::cmp::Ordering::Less => -1,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    };
+                    return Ok(Value::from_int(res));
+                }
             }
         }
-    };
-    let res = match ord {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    };
+    }
+
+    let a = require_str_this(vm, this)?;
+    let b = to_string_checked(vm, arg0)?;
+    if fast_locale && a.is_ascii() && b.is_ascii() {
+        if let Some(ord) = locale_compare_ascii_fast(a.as_bytes(), b.as_bytes()) {
+            let res = match ord {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            return Ok(Value::from_int(res));
+        }
+    }
+    let res = crate::intl::locale_compare_ecma402(vm, &a, &b, locales_arg, options_arg)?;
     Ok(Value::from_int(res))
 }
 
@@ -14458,11 +14415,12 @@ fn decompose_canonical_latin(c: char) -> Option<(char, char)> {
     })
 }
 
-/// Compatibility (NFKD/NFKC) decompositions for Latin-1 Supplement symbols.
+/// Compatibility (NFKD/NFKC) decompositions for Latin-1 Supplement, ligatures,
+/// vulgar fractions, superscripts/subscripts, and common compatibility characters.
 #[inline]
 fn decompose_compat_latin1(c: char) -> Option<&'static str> {
     Some(match c {
-        '\u{00A0}' => " ",
+        '\u{00A0}' | '\u{3000}' => " ",
         '\u{00A8}' => " \u{0308}",
         '\u{00AA}' => "a",
         '\u{00AF}' => " \u{0304}",
@@ -14476,6 +14434,52 @@ fn decompose_compat_latin1(c: char) -> Option<&'static str> {
         '\u{00BC}' => "1\u{2044}4",
         '\u{00BD}' => "1\u{2044}2",
         '\u{00BE}' => "3\u{2044}4",
+        // Typographic ligatures (Alphabetic Presentation Forms)
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB05}' => "st",
+        '\u{FB06}' => "st",
+        // Common Number Forms & Letterlike Symbols
+        '\u{2026}' => "...",
+        '\u{2070}' => "0",
+        '\u{2074}' => "4",
+        '\u{2075}' => "5",
+        '\u{2076}' => "6",
+        '\u{2077}' => "7",
+        '\u{2078}' => "8",
+        '\u{2079}' => "9",
+        '\u{2080}' => "0",
+        '\u{2081}' => "1",
+        '\u{2082}' => "2",
+        '\u{2083}' => "3",
+        '\u{2084}' => "4",
+        '\u{2085}' => "5",
+        '\u{2086}' => "6",
+        '\u{2087}' => "7",
+        '\u{2088}' => "8",
+        '\u{2089}' => "9",
+        '\u{2103}' => "\u{00B0}C",
+        '\u{2109}' => "\u{00B0}F",
+        '\u{2116}' => "No",
+        '\u{2122}' => "TM",
+        '\u{2150}' => "1\u{2044}7",
+        '\u{2151}' => "1\u{2044}9",
+        '\u{2152}' => "1\u{2044}10",
+        '\u{2153}' => "1\u{2044}3",
+        '\u{2154}' => "2\u{2044}3",
+        '\u{2155}' => "1\u{2044}5",
+        '\u{2156}' => "2\u{2044}5",
+        '\u{2157}' => "3\u{2044}5",
+        '\u{2158}' => "4\u{2044}5",
+        '\u{2159}' => "1\u{2044}6",
+        '\u{215A}' => "5\u{2044}6",
+        '\u{215B}' => "1\u{2044}8",
+        '\u{215C}' => "3\u{2044}8",
+        '\u{215D}' => "5\u{2044}8",
+        '\u{215E}' => "7\u{2044}8",
         _ => return None,
     })
 }
@@ -14660,6 +14664,8 @@ fn normalize_unicode_latin(s: &str, compat: bool, recompose: bool) -> String {
         } else if compat {
             if let Some(rep) = decompose_compat_latin1(c) {
                 chars.extend(rep.chars());
+            } else if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+                chars.push(((c as u32 - 0xFEE0) as u8) as char);
             } else {
                 chars.push(c);
             }
@@ -19072,12 +19078,33 @@ fn global_parse_float(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value
 
 // ---------- Math ----------
 
+#[inline]
+fn math_arg_f64(vm: &mut Vm, args: &[Value], idx: usize) -> Result<f64, Value> {
+    let v = args.get(idx).copied().unwrap_or(Value::UNDEFINED);
+    if v.is_int() {
+        return Ok(v.as_int_unchecked() as f64);
+    }
+    if let Some(f) = v.as_f64() {
+        return Ok(f);
+    }
+    to_number_checked(vm, v)
+}
+
+#[inline]
+fn f64_to_i32_es(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        0
+    } else {
+        (x.trunc().rem_euclid(4294967296.0) as u32) as i32
+    }
+}
+
 fn math_floor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let v = args.first().copied().unwrap_or(Value::UNDEFINED);
     if v.is_int() {
         return Ok(v);
     }
-    let n = if let Some(f) = v.as_f64() { f } else { vm.to_number(v) };
+    let n = if let Some(f) = v.as_f64() { f } else { to_number_checked(vm, v)? };
     Ok(Value::from_number(n.floor()))
 }
 fn math_ceil(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -19085,11 +19112,15 @@ fn math_ceil(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> 
     if v.is_int() {
         return Ok(v);
     }
-    let n = if let Some(f) = v.as_f64() { f } else { vm.to_number(v) };
+    let n = if let Some(f) = v.as_f64() { f } else { to_number_checked(vm, v)? };
     Ok(Value::from_number(n.ceil()))
 }
 fn math_round(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if v.is_int() {
+        return Ok(v);
+    }
+    let x = if let Some(f) = v.as_f64() { f } else { to_number_checked(vm, v)? };
     // Exact ECMA-262 Math.round: rounds half toward +Infinity, preserves -0 for [-0.5, -0].
     let r = if !x.is_finite() || x == 0.0 || x.abs() >= 4503599627370496.0 {
         x
@@ -19108,7 +19139,7 @@ fn math_round(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
     Ok(Value::from_number(r))
 }
 fn math_abs(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_number(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).abs()))
+    Ok(Value::from_number(math_arg_f64(vm, args, 0)?.abs()))
 }
 fn math_min(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     if args.len() == 2 && args[0].is_int() && args[1].is_int() {
@@ -19147,11 +19178,11 @@ fn math_max(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(if has_nan { Value::NAN } else { Value::from_number(best) })
 }
 fn math_sqrt(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).sqrt()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.sqrt()))
 }
 fn math_pow(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let a = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let b = vm.to_number(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let a = math_arg_f64(vm, args, 0)?;
+    let b = math_arg_f64(vm, args, 1)?;
     let r = if b.is_nan() {
         f64::NAN
     } else if b == 0.0 {
@@ -19167,42 +19198,45 @@ fn math_random(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Valu
     Ok(Value::from_f64(vm.next_random()))
 }
 fn math_log(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).ln()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.ln()))
 }
 fn math_log2(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).log2()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.log2()))
 }
 fn math_log10(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).log10()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.log10()))
 }
 fn math_trunc(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_number(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).trunc()))
+    Ok(Value::from_number(math_arg_f64(vm, args, 0)?.trunc()))
 }
 fn math_sign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let x = math_arg_f64(vm, args, 0)?;
     let r = if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 };
     Ok(Value::from_number(r))
 }
 fn math_imul(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let a = vm.to_i32(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let b = vm.to_i32(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let va = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let vb = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let a = if va.is_int() { va.as_int_unchecked() } else { f64_to_i32_es(to_number_checked(vm, va)?) };
+    let b = if vb.is_int() { vb.as_int_unchecked() } else { f64_to_i32_es(to_number_checked(vm, vb)?) };
     Ok(Value::from_int(a.wrapping_mul(b)))
 }
 fn math_clz32(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let a = vm.to_i32(args.first().copied().unwrap_or(Value::UNDEFINED)) as u32;
+    let va = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let a = (if va.is_int() { va.as_int_unchecked() } else { f64_to_i32_es(to_number_checked(vm, va)?) }) as u32;
     Ok(Value::from_int(a.leading_zeros() as i32))
 }
 fn math_sin(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).sin()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.sin()))
 }
 fn math_cos(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).cos()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.cos()))
 }
 fn math_exp(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).exp()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.exp()))
 }
 fn math_cbrt(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).cbrt()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.cbrt()))
 }
 fn math_hypot(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     if args.is_empty() {
@@ -19254,24 +19288,24 @@ fn math_hypot(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value>
     Ok(Value::from_number(max_abs * sum.sqrt()))
 }
 fn math_tan(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).tan()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.tan()))
 }
 fn math_asin(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).asin()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.asin()))
 }
 fn math_acos(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).acos()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.acos()))
 }
 fn math_atan(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).atan()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.atan()))
 }
 fn math_atan2(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let y = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let x = vm.to_number(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let y = math_arg_f64(vm, args, 0)?;
+    let x = math_arg_f64(vm, args, 1)?;
     Ok(Value::from_f64(y.atan2(x)))
 }
 fn math_fround(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let x = math_arg_f64(vm, args, 0)?;
     Ok(Value::from_f64((x as f32) as f64))
 }
 fn f64_to_f16_round(x: f64) -> f64 {
@@ -19325,29 +19359,29 @@ fn f64_to_f16_round(x: f64) -> f64 {
     if sign != 0 { -mag } else { mag }
 }
 fn math_f16round(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let x = vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let x = math_arg_f64(vm, args, 0)?;
     Ok(Value::from_f64(f64_to_f16_round(x)))
 }
 fn math_log1p(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).ln_1p()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.ln_1p()))
 }
 fn math_expm1(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).exp_m1()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.exp_m1()))
 }
 fn math_asinh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).asinh()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.asinh()))
 }
 fn math_acosh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).acosh()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.acosh()))
 }
 fn math_atanh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).atanh()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.atanh()))
 }
 fn math_sinh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).sinh()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.sinh()))
 }
 fn math_cosh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::from_f64(vm.to_number(args.first().copied().unwrap_or(Value::UNDEFINED)).cosh()))
+    Ok(Value::from_f64(math_arg_f64(vm, args, 0)?.cosh()))
 }
 fn math_tanh(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::from_f64(to_number_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?.tanh()))

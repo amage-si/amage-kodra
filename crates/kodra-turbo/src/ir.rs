@@ -318,7 +318,9 @@ pub enum Op {
     /// Load VM global variable by `Atom` (`deopt.is_some()` => 5-insn inline `global_slots_ptr`
     /// fast path with `SideEffect::ReadHeap` and zero C-ABI calls; `DeoptId::NONE` => full `jit_get_global`).
     LoadGlobal { atom: Atom, deopt: DeoptId },
-    StoreGlobal { atom: Atom, val: ValueId },
+    /// `mode`: `0` = `DefineGlobal`, `1` = `DefineGlobal` hoist (`flags == 1`),
+    /// `2` = `SetGlobal` (sloppy), `3` = `SetGlobal` (strict).
+    StoreGlobal { atom: Atom, val: ValueId, mode: u8 },
     /// Load closure upvalue by upvalue index in current closure.
     LoadUpvalue { index: u16 },
     StoreUpvalue { index: u16, val: ValueId },
