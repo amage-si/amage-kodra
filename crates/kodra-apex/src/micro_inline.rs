@@ -3016,11 +3016,28 @@ fn plan_local_sroa_inner(
     let mut has_handler_pad = vec![false; code_len];
     for &ins in code {
         if ins.op == Op::PushHandler {
-            if ins.a != 0xFFFF && (ins.a as usize) < code_len {
-                has_handler_pad[ins.a as usize] = true;
-            }
-            if ins.b != 0xFFFF && (ins.b as usize) < code_len {
-                has_handler_pad[ins.b as usize] = true;
+            if let Some(ch) = chunk_opt {
+                let (c, f) = ch.handler_targets(ins);
+                if let Some(pc) = c.map(|x| x as usize) {
+                    if pc < code_len {
+                        has_handler_pad[pc] = true;
+                    }
+                }
+                if let Some(pc) = f.map(|x| x as usize) {
+                    if pc < code_len {
+                        has_handler_pad[pc] = true;
+                    }
+                }
+            } else {
+                if ins.flags != 0 {
+                    return SroaPlan { candidates };
+                }
+                if ins.a != 0xFFFF && (ins.a as usize) < code_len {
+                    has_handler_pad[ins.a as usize] = true;
+                }
+                if ins.b != 0xFFFF && (ins.b as usize) < code_len {
+                    has_handler_pad[ins.b as usize] = true;
+                }
             }
         }
     }
@@ -3219,6 +3236,56 @@ fn analyze_single_sroa_alloc(
         }
     }
 
+    // Compute exact strict-dominance complement: `reachable_without_alloc[p] == true` iff
+    // execution can reach `p` from function entry (or any exception handler pad) WITHOUT
+    // executing `alloc_pc`. Any PC with `reachable_without_alloc[p] == true` is NOT strictly
+    // dominated by `alloc_pc` (e.g. merge points of `prev ?? { v: 0 }` or `loc || { start: {} }`),
+    // so live aliases reaching `p` may hold a different runtime object and MUST NOT be scalarized!
+    let mut reachable_without_alloc = vec![false; code_len];
+    {
+        let mut bfs = Vec::with_capacity(64);
+        if alloc_pc != 0 {
+            reachable_without_alloc[0] = true;
+            bfs.push(0usize);
+        }
+        for (pc, &is_pad) in has_handler_pad.iter().enumerate() {
+            if is_pad && pc != alloc_pc && !reachable_without_alloc[pc] {
+                reachable_without_alloc[pc] = true;
+                bfs.push(pc);
+            }
+        }
+        while let Some(p) = bfs.pop() {
+            let ins = code[p];
+            let mut push_succ = |nxt: usize| {
+                if nxt < code_len && nxt != alloc_pc && !reachable_without_alloc[nxt] {
+                    reachable_without_alloc[nxt] = true;
+                    bfs.push(nxt);
+                }
+            };
+            match ins.op {
+                Op::Jump => push_succ(ins.get_u32() as usize),
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    push_succ(ins.get_u32() as usize);
+                    push_succ(p + 1);
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    push_succ(ins.b as usize);
+                    push_succ(p + 1);
+                }
+                Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                _ => push_succ(p + 1),
+            }
+        }
+    }
+
     let mut prop_ops: Vec<SroaPropOp> = Vec::new();
     let mut cold_escapes: Vec<SroaColdEscape> = Vec::new();
     let mut inlined_calls: Vec<SroaInlinedCallArg> = Vec::new();
@@ -3241,6 +3308,19 @@ fn analyze_single_sroa_alloc(
             return None;
         }
         if aliases.is_empty() {
+            has_non_escaping_path = true;
+            continue;
+        }
+        // Strict dominance check: if `pc` is reachable without executing `alloc_pc`, every active
+        // alias MUST be strictly dead at `pc` (never read before overwrite). Otherwise an external
+        // path can arrive at `pc` with a different value in the same register -> REJECT!
+        if reachable_without_alloc[pc] {
+            let all_dead = aliases.regs[..aliases.len as usize]
+                .iter()
+                .all(|&r| is_reg_dead_at_pc(code, pc, r));
+            if !all_dead {
+                return None;
+            }
             has_non_escaping_path = true;
             continue;
         }
@@ -3470,6 +3550,130 @@ fn analyze_single_sroa_alloc(
 
     if !has_non_escaping_path || (prop_ops.is_empty() && inlined_calls.is_empty()) {
         return None;
+    }
+
+    // MUST-alias soundness verification inside the dominated region `[alloc_pc + 1, last_pc)`:
+    // Even when `alloc_pc` strictly dominates a use PC `u`, a branch after `alloc_pc` could
+    // overwrite the alias register (`let o = { v: 1 }; if (c) o = other; return o.v;`) so `u`
+    // would be MAY-alias instead of MUST-alias. Re-walk ALL paths inside the dominated region up
+    // to `last_pc` (WITHOUT stopping early when `aliases.is_empty()`) and verify that EVERY path
+    // reaching any rewritten PC still has the rewritten register in `aliases`!
+    {
+        let mut required_checks: Vec<(usize, u16)> = Vec::with_capacity(
+            prop_ops.len() + cold_escapes.len() + inlined_calls.len(),
+        );
+        for p in &prop_ops {
+            let obj_r = if p.is_set {
+                code[p.pc].dst
+            } else {
+                code[p.pc].a
+            };
+            required_checks.push((p.pc, obj_r));
+        }
+        for e in &cold_escapes {
+            required_checks.push((e.pc, e.obj_reg));
+        }
+        for c in &inlined_calls {
+            let Some(site) = inline_plan.site_at_pc(c.call_pc) else {
+                return None;
+            };
+            let first_arg = if site.is_method {
+                site.arg_base.wrapping_add(1)
+            } else {
+                site.arg_base
+            };
+            required_checks.push((c.call_pc, first_arg.wrapping_add(c.param_idx)));
+        }
+
+        let mut must_visited: Vec<(usize, AliasSet)> = Vec::new();
+        let mut must_stack: Vec<(usize, AliasSet)> =
+            vec![(alloc_pc + 1, AliasSet::single(obj_reg))];
+        let mut must_steps = 0usize;
+        while let Some((pc, mut aliases)) = must_stack.pop() {
+            must_steps += 1;
+            if must_steps > MAX_SROA_WINDOW_OPS * 16 {
+                return None;
+            }
+            if pc >= last_pc || pc == alloc_pc || reachable_without_alloc[pc] {
+                continue;
+            }
+            if must_visited.contains(&(pc, aliases)) {
+                continue;
+            }
+            must_visited.push((pc, aliases));
+
+            for &(req_pc, req_reg) in &required_checks {
+                if req_pc == pc && !aliases.contains(req_reg) {
+                    return None;
+                }
+            }
+
+            let ins = code[pc];
+            if ins.op == Op::Move && aliases.contains(ins.a) {
+                if ins.dst != ins.a {
+                    aliases.remove(ins.dst);
+                    if !aliases.add(ins.dst) {
+                        return None;
+                    }
+                }
+            } else if ins.op == Op::GetProp && aliases.contains(ins.a) {
+                aliases.remove(ins.dst);
+            } else if ins.op == Op::SetProp && aliases.contains(ins.dst) {
+                // Receiver remains an alias; written property does not clobber aliases.
+            } else if matches!(ins.op, Op::Call | Op::CallThis)
+                && inlined_calls.iter().any(|c| c.call_pc == pc)
+            {
+                aliases.remove(ins.dst);
+            } else {
+                for idx in (0..aliases.len as usize).rev() {
+                    let r = aliases.regs[idx];
+                    if instr_writes_reg(ins, r) {
+                        aliases.remove(r);
+                    }
+                }
+            }
+
+            match ins.op {
+                Op::Jump => {
+                    let tgt = ins.get_u32() as usize;
+                    if tgt < last_pc && tgt != alloc_pc && !reachable_without_alloc[tgt] {
+                        must_stack.push((tgt, aliases));
+                    }
+                }
+                Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfNullish
+                | Op::JumpIfNotNullish => {
+                    let tgt = ins.get_u32() as usize;
+                    if tgt < last_pc && tgt != alloc_pc && !reachable_without_alloc[tgt] {
+                        must_stack.push((tgt, aliases));
+                    }
+                    if pc + 1 < last_pc && !reachable_without_alloc[pc + 1] {
+                        must_stack.push((pc + 1, aliases));
+                    }
+                }
+                Op::LtJumpFalse
+                | Op::LteJumpFalse
+                | Op::GtJumpFalse
+                | Op::GteJumpFalse
+                | Op::StrictEqJumpFalse
+                | Op::StrictNeqJumpFalse => {
+                    let tgt = ins.b as usize;
+                    if tgt < last_pc && tgt != alloc_pc && !reachable_without_alloc[tgt] {
+                        must_stack.push((tgt, aliases));
+                    }
+                    if pc + 1 < last_pc && !reachable_without_alloc[pc + 1] {
+                        must_stack.push((pc + 1, aliases));
+                    }
+                }
+                Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally => {}
+                _ => {
+                    if pc + 1 < last_pc && !reachable_without_alloc[pc + 1] {
+                        must_stack.push((pc + 1, aliases));
+                    }
+                }
+            }
+        }
     }
 
     prop_ops.sort_by_key(|p| p.pc);

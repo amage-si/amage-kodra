@@ -474,8 +474,8 @@ fn utf16_surrogate_pairs_and_checkpoint_boundary_exactness() {
             sliceEmoji: s.slice(63, 65),
             sliceAscii: s.slice(65, 70),
             sliceTail: s.slice(-3),
-            sliceMidStart: s.slice(64, 67),  // "\uFFFDbb"
-            sliceMidEnd: s.slice(62, 64),    // "a\uFFFD"
+            sliceMidStart: s.slice(64, 67),  // "\uDE00bb" (ECMA-262 well-formed lone surrogate)
+            sliceMidEnd: s.slice(62, 64),    // "a\uD83D" (ECMA-262 well-formed lone surrogate)
             subSwap: s.substring(65, 63),
             // indexOf before, on low surrogate, and after emoji
             idxFirst: s.indexOf("😀"),
@@ -517,7 +517,7 @@ fn serde_json_like_check() -> String {
         r#""c126":8212,"c127":20013,"c128":55357,"c129":56832,"c130":233,"c131":55362,"c132":57271,"c133":122,"#,
         r#""cOob":true,"cNeg":true,"jump64":56832,"jump63":55357,"jump1":56832,"jump0":55357,"#,
         r#""cp0":128512,"cp1":56832,"cp63":128512,"cp64":56832,"cp131":134071,"cp132":57271,"cpOob":true,"#,
-        "\"sliceEmoji\":\"😀\",\"sliceAscii\":\"bbbbb\",\"sliceTail\":\"𠮷z\",\"sliceMidStart\":\"\u{FFFD}bb\",\"sliceMidEnd\":\"a\u{FFFD}\",\"subSwap\":\"😀\",",
+        r#""sliceEmoji":"😀","sliceAscii":"bbbbb","sliceTail":"𠮷z","sliceMidStart":"\ude00bb","sliceMidEnd":"a\ud83d","subSwap":"😀","#,
         r#""idxFirst":0,"idxSecondFrom1":63,"idxSecondFrom2":63,"idxThirdFrom64":128,"idxDash":126,"idxZ":133,"idxEmptyAt64":64,"#,
         r#""sw63":true,"sw64Bad":false,"sw64Empty":true,"sw65":true,"sw126":true,"#,
         r#""ew65":true,"ew64Bad":false,"ew64Empty":true,"ew128":true,"#,

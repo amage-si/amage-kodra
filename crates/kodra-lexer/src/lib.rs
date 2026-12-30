@@ -155,6 +155,7 @@ pub struct Lexer<'a> {
     is_module: bool,
     pub line_before: bool,
     last_template_raw: Box<str>,
+    last_template_invalid_escape: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -193,12 +194,18 @@ impl<'a> Lexer<'a> {
             is_module,
             line_before: false,
             last_template_raw: Box::from(""),
+            last_template_invalid_escape: false,
         }
     }
 
     #[inline]
     pub fn last_template_raw(&self) -> &str {
         &self.last_template_raw
+    }
+
+    #[inline]
+    pub fn last_template_invalid_escape(&self) -> bool {
+        self.last_template_invalid_escape
     }
 
     #[inline]
@@ -747,12 +754,14 @@ impl<'a> Lexer<'a> {
         let mut out = String::new();
         let mut raw = String::new();
         let mut legacy_octal = false;
+        let mut invalid_escape = false;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
                 b'`' => {
                     self.pos += 1;
                     self.last_template_raw = raw.into_boxed_str();
+                    self.last_template_invalid_escape = invalid_escape || legacy_octal;
                     return Ok((
                         if is_head {
                             TokenKind::TemplateNoSub(out.into_boxed_str())
@@ -765,6 +774,7 @@ impl<'a> Lexer<'a> {
                 b'$' if self.peek2() == Some(b'{') => {
                     self.pos += 2;
                     self.last_template_raw = raw.into_boxed_str();
+                    self.last_template_invalid_escape = invalid_escape || legacy_octal;
                     return Ok((
                         if is_head {
                             TokenKind::TemplateHead(out.into_boxed_str())
@@ -785,9 +795,31 @@ impl<'a> Lexer<'a> {
                         }
                         raw.push('\n');
                     } else {
+                        let saved_out_len = out.len();
                         let mut lone = false;
-                        self.read_escape(&mut out, start, &mut legacy_octal, &mut lone)?;
-                        raw.push_str(&self.src[esc_start..self.pos]);
+                        if self.read_escape(&mut out, start, &mut legacy_octal, &mut lone).is_ok() {
+                            raw.push_str(&self.src[esc_start..self.pos]);
+                        } else {
+                            // ES2018 Template Literal Revision: tagged templates allow invalid escapes
+                            // (`cooked = undefined`, preserving exact `raw`). Untagged templates reject
+                            // via `last_template_invalid_escape()` in the parser.
+                            out.truncate(saved_out_len);
+                            self.pos = esc_start;
+                            invalid_escape = true;
+                            if self.pos < self.bytes.len() {
+                                if self.bytes[self.pos] == b'\r' {
+                                    self.pos += 1;
+                                    if self.peek() == Some(b'\n') {
+                                        self.pos += 1;
+                                    }
+                                    raw.push('\n');
+                                } else {
+                                    let ch = self.src[self.pos..].chars().next().unwrap();
+                                    self.pos += ch.len_utf8();
+                                    raw.push(ch);
+                                }
+                            }
+                        }
                     }
                 }
                 b'\r' => {
@@ -801,8 +833,8 @@ impl<'a> Lexer<'a> {
                 _ => {
                     let ch = self.src[self.pos..].chars().next().unwrap();
                     self.pos += ch.len_utf8();
-                    out.push(ch);
-                    raw.push(ch);
+                    kodra_ast::wtf16::push_scalar(&mut out, ch);
+                    kodra_ast::wtf16::push_scalar(&mut raw, ch);
                 }
             }
         }
@@ -820,7 +852,8 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == quote {
-                let s: Box<str> = self.src[content_start..self.pos].into();
+                let raw_slice = &self.src[content_start..self.pos];
+                let s: Box<str> = kodra_ast::wtf16::escape_raw_str(raw_slice).into_owned().into_boxed_str();
                 self.pos += 1;
                 return Ok((TokenKind::Str(s), false, false, false));
             }
@@ -836,7 +869,7 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         // Slow path: string contains escape sequences.
-        let mut out = String::from(&self.src[content_start..self.pos]);
+        let mut out = kodra_ast::wtf16::escape_raw_str(&self.src[content_start..self.pos]).into_owned();
         let mut legacy_octal = false;
         let mut has_lone_surrogate = false;
         while self.pos < self.bytes.len() {
@@ -861,7 +894,7 @@ impl<'a> Lexer<'a> {
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
-                out.push(ch);
+                kodra_ast::wtf16::push_scalar(&mut out, ch);
             }
         }
         Err(LexError {
@@ -997,7 +1030,7 @@ impl<'a> Lexer<'a> {
                     if (0xD800..=0xDFFF).contains(&code) {
                         *has_lone_surrogate = true;
                     }
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    kodra_ast::wtf16::push_code_point(out, code);
                 } else {
                     let code = self.read_hex_digits(4, start)?;
                     // Handle surrogate pairs `\uD800..\uDBFF\uDC00..\uDFFF`.
@@ -1009,7 +1042,7 @@ impl<'a> Lexer<'a> {
                         if let Ok(low) = self.read_hex_digits(4, start) {
                             if (0xDC00..=0xDFFF).contains(&low) {
                                 let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                kodra_ast::wtf16::push_code_point(out, cp);
                                 return Ok(());
                             }
                         }
@@ -1018,7 +1051,7 @@ impl<'a> Lexer<'a> {
                     if (0xD800..=0xDFFF).contains(&code) {
                         *has_lone_surrogate = true;
                     }
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    kodra_ast::wtf16::push_utf16_unit(out, code as u16);
                 }
             }
             other => {
@@ -1028,7 +1061,7 @@ impl<'a> Lexer<'a> {
                     self.pos -= 1;
                     let ch = self.src[self.pos..].chars().next().unwrap();
                     self.pos += ch.len_utf8();
-                    out.push(ch);
+                    kodra_ast::wtf16::push_scalar(out, ch);
                 }
             }
         }

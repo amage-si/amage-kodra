@@ -2066,6 +2066,7 @@ pub enum IterKind {
     Map(u32),
     Set(u32),
     Builtin { target: Value, mode: u8, done: bool },
+    Custom { target: u32, next_fn: Value },
     Empty,
 }
 
@@ -2081,8 +2082,8 @@ const _: () = assert!(std::mem::size_of::<IterData>() <= 24);
 #[derive(Debug, Clone, Copy)]
 pub struct PendingFinally {
     pub frame_depth: usize,
-    pub finally_pc: u16,
-    pub end_pc: u16,
+    pub finally_pc: u32,
+    pub end_pc: u32,
     pub err: Option<Value>,
     pub ret: Option<Value>,
 }
@@ -2110,7 +2111,7 @@ pub struct GeneratorData {
     pub pc: usize,
     pub yield_dst: u16,
     pub saved_regs: Vec<Value>,
-    pub saved_handlers: Vec<(u16, u16, u16)>,
+    pub saved_handlers: Vec<(u16, u32, u32)>,
     pub saved_upvalues: Vec<(usize, u32)>,
     pub args_obj: Option<u32>,
     pub saved_args: Vec<Value>,
@@ -2191,6 +2192,7 @@ pub struct Accessor {
 pub(crate) enum PropChainLookup {
     Value(Value),
     Accessor(Accessor),
+    Proxy(u32),
     Missing,
 }
 
@@ -2441,6 +2443,19 @@ pub fn next_heap_id() -> u64 {
     NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Out-of-band ES2022 private class element (field, method, or getter/setter accessor)
+/// stored separately from JS properties so it is invisible to `Reflect.ownKeys`, `for..in`,
+/// `Object.keys`, `Proxy`, and prototype lookup.
+#[derive(Clone, Copy, Debug)]
+pub enum PrivateEntry {
+    Field(Value),
+    Method(Value),
+    Accessor {
+        getter: Option<Value>,
+        setter: Option<Value>,
+    },
+}
+
 pub struct Heap {
     /// Globally unique monotonic identifier for this heap (bumped on checkpoint structural invalidation)
     /// so TLS caches (`JSON.parse` templates, `JSON.stringify` key/shape caches) never suffer ABA.
@@ -2458,6 +2473,8 @@ pub struct Heap {
     pub template_cache: FxHashMap<(usize, u16), u32>,
     /// Mapped sloppy-mode `arguments` parameter aliases: `arguments_oid -> Vec<Option<uv_id>>`.
     pub arguments_map: FxHashMap<u32, Vec<Option<u32>>>,
+    /// Out-of-band ES2022 private elements keyed by `(owner_oid, brand_id, slot_idx)`.
+    pub private_elements: FxHashMap<(u32, u64, u16), PrivateEntry>,
     pub closures: Vec<ClosureData>,
     pub closure_headers: Vec<ClosureHeader>,
     pub upvalues: Vec<UpvalueState>,
@@ -2646,6 +2663,8 @@ pub struct Heap {
     /// Latched `true` when an infallible `set_own_prop` / `set_slot` hit `MAX_SHAPE_SLOTS`,
     /// letting VM/native post-checks throw a clean `RangeError` without corrupting slot 0.
     pub shape_slot_overflow: bool,
+    /// Latched `true` when any `ObjKind::Proxy` has been installed as a prototype (0 ns overhead when false).
+    pub has_proxy_proto: bool,
     pub total_gc_runs: usize,
     pub total_freed_objects: usize,
     pub total_freed_strings: usize,
@@ -2714,6 +2733,7 @@ impl Heap {
             array_sparse_lengths: FxHashMap::default(),
             template_cache: FxHashMap::default(),
             arguments_map: FxHashMap::default(),
+            private_elements: FxHashMap::default(),
             closures: Vec::new(),
             closure_headers: Vec::new(),
             upvalues: Vec::new(),
@@ -2867,6 +2887,7 @@ impl Heap {
             base_interner_bytes: 0,
             tracked_interner_bytes: 0,
             shape_slot_overflow: false,
+            has_proxy_proto: false,
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
@@ -3831,6 +3852,12 @@ impl Heap {
         if rhs_len == 0 {
             return ida;
         }
+        let lhs_is_ascii = lhs.is_ascii_fast();
+        let rhs_is_ascii = rhs.is_ascii_fast();
+        if !lhs_is_ascii && !rhs_is_ascii && kodra_ast::wtf16::can_fuse_boundary(lhs.as_bytes(), rhs.as_bytes()) {
+            let fused = kodra_ast::wtf16::concat_fused(lhs.as_str(), rhs.as_str());
+            return self.alloc_string(fused);
+        }
         let total = lhs_len.checked_add(rhs_len).expect("JS string length overflow");
         if total < JS_STR_SLICE_MIN_LEN {
             let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); JS_STR_SLICE_MIN_LEN];
@@ -3842,8 +3869,6 @@ impl Heap {
                 return self.alloc_str(s);
             }
         }
-        let lhs_is_ascii = lhs.is_ascii_fast();
-        let rhs_is_ascii = rhs.is_ascii_fast();
         let lhs_ptr = lhs.as_bytes().as_ptr();
         let rhs_ptr = rhs.as_bytes().as_ptr();
         let lhs_tag = unsafe { lhs.0.bytes[23] };
@@ -3971,6 +3996,11 @@ impl Heap {
         if lhs_len == 0 {
             return self.alloc_str(rhs);
         }
+        let lhs_is_ascii = lhs.is_ascii_fast();
+        if !lhs_is_ascii && !rhs_is_ascii && kodra_ast::wtf16::can_fuse_boundary(lhs.as_bytes(), rhs.as_bytes()) {
+            let fused = kodra_ast::wtf16::concat_fused(lhs.as_str(), rhs);
+            return self.alloc_string(fused);
+        }
         let total = lhs_len.checked_add(rhs_len).expect("JS string length overflow");
         if total < JS_STR_SLICE_MIN_LEN {
             let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); JS_STR_SLICE_MIN_LEN];
@@ -3982,7 +4012,6 @@ impl Heap {
                 return self.alloc_str(s);
             }
         }
-        let lhs_is_ascii = lhs.is_ascii_fast();
         let lhs_ptr = lhs.as_bytes().as_ptr();
         let rhs_ptr = rhs.as_ptr();
         let lhs_tag = unsafe { lhs.0.bytes[23] };
@@ -4742,6 +4771,9 @@ impl Heap {
     pub fn mark_as_proto(&mut self, obj_id: u32) {
         if obj_id != INVALID_OBJ && (obj_id as usize) < self.objects.len() {
             let obj = &mut self.objects[obj_id as usize];
+            if obj.kind == ObjKind::Proxy {
+                self.has_proxy_proto = true;
+            }
             if (obj.flags & FLAG_IS_PROTO) == 0 {
                 obj.flags |= FLAG_IS_PROTO;
                 self.proto_oids.push(obj_id);
@@ -5848,10 +5880,12 @@ impl Heap {
             crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
         }
         if self.max_heap_bytes != 0 {
+            let compiled_bytes = compiled.as_ref().map_or(0, |c| c.approx_bytes());
             self.charge_bytes_cold(
                 std::mem::size_of::<RegExpData>()
                     .saturating_add(pattern.len())
-                    .saturating_add(flags.len()),
+                    .saturating_add(flags.len())
+                    .saturating_add(compiled_bytes),
             );
         }
         let data = RegExpData {
@@ -5905,6 +5939,9 @@ impl Heap {
             let r = &self.regexps[ex];
             crate::regexp::CompiledRegex::compile(&r.pattern, &r.flags)?
         };
+        if self.max_heap_bytes != 0 {
+            self.charge_bytes_cold(compiled.approx_bytes());
+        }
         if ex >= self.regexp_compiled.len() {
             self.regexp_compiled.resize(ex + 1, None);
         }
@@ -6847,7 +6884,11 @@ impl Heap {
         let mut cur = obj_id;
         let mut depth = 0;
         while cur != INVALID_OBJ && depth < 64 {
-            let shape_id = self.objects[cur as usize].shape;
+            let cur_obj = self.objects[cur as usize];
+            if cur_obj.kind == ObjKind::Proxy {
+                return PropChainLookup::Proxy(cur);
+            }
+            let shape_id = cur_obj.shape;
             let shape = self.shapes.get(shape_id);
             if check_accessors && (check_all_accessors || shape.may_have_own_accessor(key)) {
                 if let Some(acc) = self.accessors.get(&(cur, key)) {
@@ -6856,6 +6897,13 @@ impl Heap {
             }
             if let Some(slot) = shape.lookup(key) {
                 return PropChainLookup::Value(self.get_slot(cur, slot));
+            }
+            if cur != obj_id
+                && cur_obj.kind == ObjKind::Array
+                && (cur_obj.flags & crate::builtins::FLAG_IS_ITERATOR) == 0
+                && key == kodra_ast::atoms::LENGTH
+            {
+                return PropChainLookup::Value(self.array_len_value(cur_obj.extra as usize));
             }
             cur = shape.proto;
             depth += 1;

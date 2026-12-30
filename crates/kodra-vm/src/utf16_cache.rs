@@ -95,6 +95,7 @@ struct Utf16StrIndex {
     sid: u32,
     byte_len: u32,
     utf16_len: u32,
+    has_sentinel: bool,
     checkpoints: Box<[u32]>,
     /// 1-entry sequential cursor (ALWAYS on a valid UTF-8 char boundary).
     cursor_u16: u32,
@@ -105,6 +106,18 @@ impl Utf16StrIndex {
     fn build(sid: u32, bytes: &[u8]) -> Self {
         let n = bytes.len();
         debug_assert!(n < (LOW_SURROGATE_BIT as usize));
+        if kodra_ast::wtf16::has_sentinel(bytes) {
+            let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+            return Self {
+                sid,
+                byte_len: n as u32,
+                utf16_len: kodra_ast::wtf16::utf16_len(s) as u32,
+                has_sentinel: true,
+                checkpoints: Box::new([]),
+                cursor_u16: 0,
+                cursor_byte: 0,
+            };
+        }
         let want_cps = n >= CHECKPOINT_STRIDE;
         let mut cps: Vec<u32> = if want_cps {
             Vec::with_capacity((n >> CHECKPOINT_SHIFT) + 1)
@@ -166,6 +179,7 @@ impl Utf16StrIndex {
             sid,
             byte_len: n as u32,
             utf16_len: u16_pos as u32,
+            has_sentinel: false,
             checkpoints: cps.into_boxed_slice(),
             cursor_u16: 0,
             cursor_byte: 0,
@@ -473,6 +487,22 @@ impl Utf16StrCache {
         }
     }
 
+    /// O(1) cached check whether `heap.strings[sid]` contains any WTF-16 sentinel.
+    #[inline(always)]
+    pub(crate) fn has_sentinel(&self, heap: &Heap, sid: u32) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        let js = unsafe { heap.strings.get_unchecked(sid as usize) };
+        if js.is_ascii_fast() {
+            return false;
+        }
+        let bytes = js.as_bytes();
+        // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
+        let inner = unsafe { &mut *self.0.get() };
+        inner.get_or_build(sid, bytes).has_sentinel
+    }
+
     /// Exact ECMA-262 UTF-16 code unit length of `heap.strings[sid]`.
     #[inline(always)]
     pub(crate) fn utf16_len(&self, heap: &Heap, sid: u32) -> usize {
@@ -502,7 +532,11 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner.get_or_build(sid, bytes).char_code_at(bytes, u16_idx)
+        let entry = inner.get_or_build(sid, bytes);
+        if entry.has_sentinel {
+            return kodra_ast::wtf16::char_code_at(js.as_str(), u16_idx);
+        }
+        entry.char_code_at(bytes, u16_idx)
     }
 
     /// Exact ECMA-262 `String.prototype.codePointAt(u16_idx)` (`None` iff out of bounds).
@@ -518,7 +552,11 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner.get_or_build(sid, bytes).code_point_at(bytes, u16_idx)
+        let entry = inner.get_or_build(sid, bytes);
+        if entry.has_sentinel {
+            return kodra_ast::wtf16::code_point_at(js.as_str(), u16_idx);
+        }
+        entry.code_point_at(bytes, u16_idx)
     }
 
     /// Convert UTF-16 code unit offset `u16_idx` into `(utf8_byte_offset, is_low_surrogate)`.
@@ -545,6 +583,9 @@ impl Utf16StrCache {
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
         let entry = inner.get_or_build(sid, bytes);
+        if entry.has_sentinel {
+            return kodra_ast::wtf16::utf16_to_byte_offset(js.as_str(), u16_idx);
+        }
         if u16_idx >= entry.utf16_len as usize {
             return (bytes.len(), false);
         }
@@ -564,9 +605,11 @@ impl Utf16StrCache {
         }
         // SAFETY: single-threaded VM, leaf helper never calls back into VM or cache.
         let inner = unsafe { &mut *self.0.get() };
-        inner
-            .get_or_build(sid, bytes)
-            .byte_to_utf16(bytes, byte_off)
+        let entry = inner.get_or_build(sid, bytes);
+        if entry.has_sentinel {
+            return kodra_ast::wtf16::byte_to_utf16_offset(js.as_str(), byte_off);
+        }
+        entry.byte_to_utf16(bytes, byte_off)
     }
 
     /// Current number of cached entries (for unit tests verifying bounded eviction & GC clearing).

@@ -220,45 +220,105 @@ pub fn is_module_path(path: &str) -> bool {
 /// Detect if source text uses top-level `import` / `export` so `kodra run foo.ts`
 /// works seamlessly for both script-style `.ts` and ES-module `.ts` files!
 pub fn source_looks_like_esm(src: &str) -> bool {
+    use kodra_ts::lexer::TokKind;
     let mut lex = kodra_ts::lexer::Lexer::new(src);
     let mut brace_depth = 0u32;
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
+    let mut template_brace_stack: Vec<u32> = Vec::new();
     let mut prev_is_stmt_boundary = true;
+    let mut can_start_regex = true;
+    let mut last_pos = 0usize;
     loop {
-        let Ok(tok) = lex.next_token() else {
-            return false;
+        let tok = match lex.next_token() {
+            Ok(t) => t,
+            Err(_) => {
+                // Recover past any lexical error (e.g. non-ASCII regex/JSX noise)
+                // without losing top-level `export`/`import` later in the file.
+                if lex.pos() <= last_pos {
+                    return false;
+                }
+                last_pos = lex.pos();
+                prev_is_stmt_boundary = false;
+                can_start_regex = true;
+                continue;
+            }
+        };
+        last_pos = lex.pos();
+        let tok = if matches!(tok.kind, TokKind::Slash | TokKind::SlashAssign) && can_start_regex {
+            match lex.lex_regexp(tok.span.start as usize) {
+                Ok(rt) => {
+                    last_pos = lex.pos();
+                    rt
+                }
+                Err(_) => {
+                    last_pos = lex.pos();
+                    tok
+                }
+            }
+        } else {
+            tok
         };
         match tok.kind {
-            kodra_ts::lexer::TokKind::Eof => return false,
-            kodra_ts::lexer::TokKind::LBrace => {
+            TokKind::Eof => return false,
+            TokKind::TemplateHead => {
+                template_brace_stack.push(brace_depth);
+                brace_depth += 1;
+                prev_is_stmt_boundary = false;
+                can_start_regex = true;
+            }
+            TokKind::LBrace => {
                 brace_depth += 1;
                 prev_is_stmt_boundary = true;
+                can_start_regex = true;
             }
-            kodra_ts::lexer::TokKind::RBrace => {
+            TokKind::RBrace => {
                 brace_depth = brace_depth.saturating_sub(1);
-                prev_is_stmt_boundary = true;
+                if template_brace_stack.last().copied() == Some(brace_depth) {
+                    template_brace_stack.pop();
+                    if let Ok(tail) = lex.next_template_tail() {
+                        last_pos = lex.pos();
+                        if tail.kind == TokKind::TemplateMid {
+                            template_brace_stack.push(brace_depth);
+                            brace_depth += 1;
+                            can_start_regex = true;
+                        } else {
+                            can_start_regex = false;
+                        }
+                    } else {
+                        can_start_regex = false;
+                    }
+                    prev_is_stmt_boundary = false;
+                } else {
+                    prev_is_stmt_boundary = true;
+                    can_start_regex = true;
+                }
             }
-            kodra_ts::lexer::TokKind::LParen => {
+            TokKind::LParen => {
                 paren_depth += 1;
                 prev_is_stmt_boundary = false;
+                can_start_regex = true;
             }
-            kodra_ts::lexer::TokKind::RParen => {
+            TokKind::RParen => {
                 paren_depth = paren_depth.saturating_sub(1);
                 prev_is_stmt_boundary = false;
+                can_start_regex = false;
             }
-            kodra_ts::lexer::TokKind::LBracket => {
+            TokKind::LBracket => {
                 bracket_depth += 1;
                 prev_is_stmt_boundary = false;
+                can_start_regex = true;
             }
-            kodra_ts::lexer::TokKind::RBracket => {
+            TokKind::RBracket => {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 prev_is_stmt_boundary = false;
+                can_start_regex = false;
             }
-            kodra_ts::lexer::TokKind::Semi => {
+            TokKind::Semi => {
                 prev_is_stmt_boundary = true;
+                can_start_regex = true;
             }
-            kodra_ts::lexer::TokKind::Export
+            TokKind::Export
                 if brace_depth == 0
                     && paren_depth == 0
                     && bracket_depth == 0
@@ -266,24 +326,40 @@ pub fn source_looks_like_esm(src: &str) -> bool {
             {
                 return true;
             }
-            kodra_ts::lexer::TokKind::Import
+            TokKind::Import
                 if brace_depth == 0
                     && paren_depth == 0
                     && bracket_depth == 0
                     && (prev_is_stmt_boundary || tok.line_before) =>
             {
                 if let Ok(next) = lex.next_token() {
-                    if !matches!(
-                        next.kind,
-                        kodra_ts::lexer::TokKind::LParen | kodra_ts::lexer::TokKind::Dot
-                    ) {
+                    if !matches!(next.kind, TokKind::LParen | TokKind::Dot) {
                         return true;
                     }
                 }
                 prev_is_stmt_boundary = false;
+                can_start_regex = false;
+            }
+            TokKind::Ident
+            | TokKind::PrivateIdent
+            | TokKind::Number
+            | TokKind::Str
+            | TokKind::RegExp
+            | TokKind::TemplateNoSub
+            | TokKind::TemplateTail
+            | TokKind::This
+            | TokKind::Super
+            | TokKind::True
+            | TokKind::False
+            | TokKind::Null
+            | TokKind::PlusPlus
+            | TokKind::MinusMinus => {
+                prev_is_stmt_boundary = false;
+                can_start_regex = false;
             }
             _ => {
                 prev_is_stmt_boundary = false;
+                can_start_regex = true;
             }
         }
     }

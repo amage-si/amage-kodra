@@ -239,6 +239,7 @@ pub fn op_effects(
         | Op::LoadConstStr { .. }
         | Op::ToBool { .. }
         | Op::I32ToF64 { .. }
+        | Op::U32ToF64 { .. }
         | Op::F64ToI32 { .. }
         | Op::BoxI32 { .. }
         | Op::BoxF64 { .. }
@@ -402,8 +403,11 @@ pub fn op_effects(
         Op::LoadProtoInline { .. } | Op::LoadProtoOverflow { .. } => {
             EffectSummary::new(EffectMask::PROTO.union(EffectMask::OWN_PROP), EffectMask::NONE)
         }
-        Op::LoadArrayLen { .. } | Op::LoadLazyArrayLen { .. } => {
+        Op::LoadArrayLen { .. } | Op::LoadLazyArrayLenVal { .. } => {
             EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::NONE)
+        }
+        Op::LoadLazyArrayLen { .. } => {
+            EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::THROW_OR_DEOPT)
         }
         Op::LoadLength { .. } => {
             EffectSummary::new(EffectMask::ARRAY_LEN, EffectMask::THROW_OR_DEOPT)

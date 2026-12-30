@@ -6768,6 +6768,18 @@ impl<'a> Emitter<'a> {
                     self.a
                         .call_abs(baseline_define_global_hoist as *const () as usize);
                     self.reload_objs_ptr();
+                } else if ins.flags >= 2 {
+                    if ins.flags == 2 || ins.flags == 3 {
+                        self.load_reg_val(Reg::Rdx, ins.dst);
+                    } else {
+                        self.a.mov_r_imm64(Reg::Rdx, Value::EMPTY.bits());
+                    }
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm32(Reg::Rsi, atom);
+                    self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
+                    self.a
+                        .call_abs(jit_helpers::jit_define_global_lex as *const () as usize);
+                    self.reload_objs_ptr();
                 } else {
                     self.load_reg_val(Reg::Rdx, ins.dst);
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);

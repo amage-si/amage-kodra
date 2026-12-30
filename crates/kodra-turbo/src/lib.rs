@@ -123,7 +123,6 @@ impl TurboEngine {
 
         let pre_insts: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
         opt::optimize(&mut func);
-        #[cfg(debug_assertions)]
         if let Err(e) = verify::verify_func(&func) {
             if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
                 eprintln!("[TURBO] verify failed chunk={chunk_idx}: {e}");

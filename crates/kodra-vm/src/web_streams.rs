@@ -58,6 +58,10 @@ const KIND_TRANSFORM_STREAM: i32 = 14;
 const KIND_TRANSFORM_CONTROLLER: i32 = 15;
 const KIND_HEADERS_ITER: i32 = 16;
 const KIND_READABLE_ASYNC_ITER: i32 = 17;
+const KIND_TEXT_ENCODER_STREAM: i32 = 18;
+const KIND_TEXT_DECODER_STREAM: i32 = 19;
+const KIND_COMPRESSION_STREAM: i32 = 20;
+const KIND_DECOMPRESSION_STREAM: i32 = 21;
 
 // ============================================================================
 // Per-VM State & GC Tracing
@@ -79,8 +83,12 @@ pub struct WebStreamsState {
     pub writable_stream_proto: u32,
     pub writable_writer_proto: u32,
     pub transform_stream_proto: u32,
+    pub text_encoder_stream_proto: u32,
+    pub text_decoder_stream_proto: u32,
+    pub compression_stream_proto: u32,
+    pub decompression_stream_proto: u32,
 
-    // Constructor OIDs (installed eagerly at startup: 12 ctors + 1 shared lazy getter)
+    // Constructor OIDs (installed eagerly at startup: 16 ctors + 1 shared lazy getter)
     abort_controller_ctor: u32,
     abort_signal_ctor: u32,
     headers_ctor: u32,
@@ -91,6 +99,10 @@ pub struct WebStreamsState {
     readable_stream_ctor: u32,
     writable_stream_ctor: u32,
     transform_stream_ctor: u32,
+    text_encoder_stream_ctor: u32,
+    text_decoder_stream_ctor: u32,
+    compression_stream_ctor: u32,
+    decompression_stream_ctor: u32,
     byte_length_qs_ctor: u32,
     count_qs_ctor: u32,
     lazy_proto_getter_oid: u32,
@@ -121,6 +133,11 @@ pub struct WebStreamsState {
     drain_states: Vec<DrainBytesState>,
     headers_iters: Vec<HeadersIterData>,
     readable_async_iters: Vec<ReadableAsyncIterData>,
+    text_enc_streams: Vec<TextEncoderStreamData>,
+    text_dec_streams: Vec<TextDecoderStreamData>,
+    codec_streams: Vec<CodecStreamData>,
+    next_timer_id: i32,
+    cancelled_timers: Vec<i32>,
 }
 
 #[derive(Clone)]
@@ -286,6 +303,7 @@ enum DrainFormat {
     ArrayBuffer,
     Bytes,
     Blob,
+    FormData,
     Fetch,
 }
 
@@ -320,6 +338,84 @@ struct ReadableAsyncIterData {
     finished: bool,
 }
 
+#[derive(Clone)]
+struct TextEncoderStreamData {
+    pending_high_surrogate: Option<u16>,
+    readable_id: usize,
+}
+
+#[derive(Clone)]
+struct TextDecoderStreamData {
+    decoder_val: Value,
+    encoding: String,
+    fatal: bool,
+    ignore_bom: bool,
+    readable_id: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompressionFormat {
+    Gzip,
+    Deflate,
+    DeflateRaw,
+}
+
+enum CodecHandle {
+    EncGzip(flate2::write::GzEncoder<Vec<u8>>),
+    EncDeflate(flate2::write::ZlibEncoder<Vec<u8>>),
+    EncDeflateRaw(flate2::write::DeflateEncoder<Vec<u8>>),
+    DecGzip(flate2::write::GzDecoder<Vec<u8>>),
+    DecDeflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    DecDeflateRaw(flate2::write::DeflateDecoder<Vec<u8>>),
+    Finished,
+}
+
+impl CodecHandle {
+    fn new(format: CompressionFormat, compress: bool) -> Self {
+        match (format, compress) {
+            (CompressionFormat::Gzip, true) => {
+                Self::EncGzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()))
+            }
+            (CompressionFormat::Deflate, true) => {
+                Self::EncDeflate(flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default()))
+            }
+            (CompressionFormat::DeflateRaw, true) => {
+                Self::EncDeflateRaw(flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default()))
+            }
+            (CompressionFormat::Gzip, false) => {
+                Self::DecGzip(flate2::write::GzDecoder::new(Vec::new()))
+            }
+            (CompressionFormat::Deflate, false) => {
+                Self::DecDeflate(flate2::write::ZlibDecoder::new(Vec::new()))
+            }
+            (CompressionFormat::DeflateRaw, false) => {
+                Self::DecDeflateRaw(flate2::write::DeflateDecoder::new(Vec::new()))
+            }
+        }
+    }
+}
+
+struct CodecStreamData {
+    format: CompressionFormat,
+    compress: bool,
+    handle: CodecHandle,
+    readable_id: usize,
+}
+
+impl Clone for CodecStreamData {
+    fn clone(&self) -> Self {
+        Self {
+            format: self.format,
+            compress: self.compress,
+            handle: match self.handle {
+                CodecHandle::Finished => CodecHandle::Finished,
+                _ => CodecHandle::new(self.format, self.compress),
+            },
+            readable_id: self.readable_id,
+        }
+    }
+}
+
 pub(crate) fn trace_web_streams_roots(state: &WebStreamsState, mark_obj: &mut dyn FnMut(u32)) {
     for oid in [
         state.abort_controller_proto,
@@ -334,6 +430,10 @@ pub(crate) fn trace_web_streams_roots(state: &WebStreamsState, mark_obj: &mut dy
         state.writable_stream_proto,
         state.writable_writer_proto,
         state.transform_stream_proto,
+        state.text_encoder_stream_proto,
+        state.text_decoder_stream_proto,
+        state.compression_stream_proto,
+        state.decompression_stream_proto,
         state.abort_controller_ctor,
         state.abort_signal_ctor,
         state.headers_ctor,
@@ -344,6 +444,10 @@ pub(crate) fn trace_web_streams_roots(state: &WebStreamsState, mark_obj: &mut dy
         state.readable_stream_ctor,
         state.writable_stream_ctor,
         state.transform_stream_ctor,
+        state.text_encoder_stream_ctor,
+        state.text_decoder_stream_ctor,
+        state.compression_stream_ctor,
+        state.decompression_stream_ctor,
         state.byte_length_qs_ctor,
         state.count_qs_ctor,
         state.lazy_proto_getter_oid,
@@ -510,6 +614,9 @@ pub(crate) fn trace_web_streams_values(state: &WebStreamsState, mark_val: &mut d
             mark_val(it.reader_val);
         }
     }
+    for td in &state.text_dec_streams {
+        mark_val(td.decoder_val);
+    }
 }
 
 // ============================================================================
@@ -565,6 +672,38 @@ pub(crate) fn install_web_streams_and_fetch(vm: &mut Vm) {
     let rs = install_lazy_ctor(vm, global_obj, lazy_getter, "ReadableStream", 0, readable_stream_ctor);
     let ws = install_lazy_ctor(vm, global_obj, lazy_getter, "WritableStream", 0, writable_stream_ctor);
     let ts = install_lazy_ctor(vm, global_obj, lazy_getter, "TransformStream", 0, transform_stream_ctor);
+    let tes = install_lazy_ctor(
+        vm,
+        global_obj,
+        lazy_getter,
+        "TextEncoderStream",
+        0,
+        text_encoder_stream_ctor,
+    );
+    let tds = install_lazy_ctor(
+        vm,
+        global_obj,
+        lazy_getter,
+        "TextDecoderStream",
+        0,
+        text_decoder_stream_ctor,
+    );
+    let cs = install_lazy_ctor(
+        vm,
+        global_obj,
+        lazy_getter,
+        "CompressionStream",
+        1,
+        compression_stream_ctor,
+    );
+    let dcs = install_lazy_ctor(
+        vm,
+        global_obj,
+        lazy_getter,
+        "DecompressionStream",
+        1,
+        decompression_stream_ctor,
+    );
     let blqs = install_lazy_ctor(
         vm,
         global_obj,
@@ -592,6 +731,10 @@ pub(crate) fn install_web_streams_and_fetch(vm: &mut Vm) {
     vm.web_streams_state.readable_stream_ctor = rs;
     vm.web_streams_state.writable_stream_ctor = ws;
     vm.web_streams_state.transform_stream_ctor = ts;
+    vm.web_streams_state.text_encoder_stream_ctor = tes;
+    vm.web_streams_state.text_decoder_stream_ctor = tds;
+    vm.web_streams_state.compression_stream_ctor = cs;
+    vm.web_streams_state.decompression_stream_ctor = dcs;
     vm.web_streams_state.byte_length_qs_ctor = blqs;
     vm.web_streams_state.count_qs_ctor = cqs;
 
@@ -649,6 +792,14 @@ fn lazy_proto_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value,
         ensure_writable_stream_proto(vm)
     } else if oid == s.transform_stream_ctor {
         ensure_transform_stream_proto(vm)
+    } else if oid == s.text_encoder_stream_ctor {
+        ensure_text_encoder_stream_proto(vm)
+    } else if oid == s.text_decoder_stream_ctor {
+        ensure_text_decoder_stream_proto(vm)
+    } else if oid == s.compression_stream_ctor {
+        ensure_compression_stream_proto(vm)
+    } else if oid == s.decompression_stream_ctor {
+        ensure_decompression_stream_proto(vm)
     } else if oid == s.byte_length_qs_ctor {
         ensure_byte_length_qs_proto(vm)
     } else if oid == s.count_qs_ctor {
@@ -922,7 +1073,9 @@ fn ensure_abort_signal_proto(vm: &mut Vm) -> u32 {
     if vm.web_streams_state.abort_signal_proto != 0 {
         return vm.web_streams_state.abort_signal_proto;
     }
-    let proto = vm.heap.alloc_plain_obj();
+    let et_proto = crate::web_apis::events::ensure_event_target_proto(vm);
+    let shape = vm.heap.shapes.root_for_proto(et_proto);
+    let proto = vm.heap.alloc_obj(shape, ObjKind::Plain, crate::heap::NO_EXTRA);
     vm.web_streams_state.abort_signal_proto = proto;
     def_accessor(vm, proto, "aborted", Some(abort_signal_get_aborted), None);
     def_accessor(vm, proto, "reason", Some(abort_signal_get_reason), None);
@@ -951,6 +1104,35 @@ fn ensure_abort_signal_proto(vm: &mut Vm) -> u32 {
     let ctor = vm.web_streams_state.abort_signal_ctor;
     finalize_lazy_proto(vm, ctor, proto, "AbortSignal");
     proto
+}
+
+pub(crate) fn is_abort_signal_obj(vm: &Vm, val: Value) -> bool {
+    let Some(oid) = val.as_obj_id() else {
+        return false;
+    };
+    let Some(k_kind) = vm.interner.lookup(K_WS_KIND) else {
+        return false;
+    };
+    vm.heap.get_own_prop(oid, k_kind).and_then(Value::as_int) == Some(KIND_ABORT_SIGNAL)
+}
+
+pub(crate) fn abort_signal_is_aborted(vm: &mut Vm, val: Value) -> bool {
+    let Some(sig_id) = get_internal_id(vm, val, KIND_ABORT_SIGNAL) else {
+        return false;
+    };
+    check_signal_timeout(vm, sig_id);
+    vm.web_streams_state.signals[sig_id].aborted
+}
+
+pub(crate) fn abort_signal_register_listener(vm: &mut Vm, sig_val: Value, cb: Value) {
+    let Some(sig_id) = get_internal_id(vm, sig_val, KIND_ABORT_SIGNAL) else {
+        return;
+    };
+    check_signal_timeout(vm, sig_id);
+    let sig = &mut vm.web_streams_state.signals[sig_id];
+    if !sig.aborted && !sig.listeners.iter().any(|l| l.callback.bits() == cb.bits()) {
+        sig.listeners.push(AbortListener { callback: cb });
+    }
 }
 
 fn ensure_abort_controller_proto(vm: &mut Vm) -> u32 {
@@ -1038,15 +1220,7 @@ fn abort_signal_with_reason(vm: &mut Vm, sig_id: usize, reason_arg: Value) {
     }
 
     if is_callable(vm, onabort) || !listeners.is_empty() {
-        let ev_oid = vm.heap.alloc_plain_obj();
-        let k_type = vm.interner.intern("type");
-        let k_target = vm.interner.intern("target");
-        let k_cur = vm.interner.intern("currentTarget");
-        let s_abort = Value::from_str_id(vm.heap.alloc_str("abort"));
-        vm.heap.set_own_prop(ev_oid, k_type, s_abort);
-        vm.heap.set_own_prop(ev_oid, k_target, sig_val);
-        vm.heap.set_own_prop(ev_oid, k_cur, sig_val);
-        let ev_val = Value::from_obj_id(ev_oid);
+        let ev_val = crate::web_apis::events::alloc_internal_event(vm, "abort", sig_val, false);
         vm.temp_roots.push(ev_val);
 
         if is_callable(vm, onabort) {
@@ -1778,6 +1952,91 @@ fn alloc_blob_obj(vm: &mut Vm, data: BlobData) -> u32 {
     let bid = vm.web_streams_state.blobs.len();
     vm.web_streams_state.blobs.push(data);
     alloc_instance(vm, proto, if is_file { KIND_FILE } else { KIND_BLOB }, bid)
+}
+
+pub(crate) fn try_clone_blob_or_file(vm: &mut Vm, oid: u32) -> Option<Value> {
+    let bid = get_internal_blob_id(vm, Value::from_obj_id(oid))?;
+    let data = vm.web_streams_state.blobs[bid].clone();
+    let new_oid = alloc_blob_obj(vm, data);
+    Some(Value::from_obj_id(new_oid))
+}
+
+/// Convert a `Blob` or `File` JS value into a `File` for `FormData.append`/`set`.
+pub(crate) fn wrap_blob_as_form_data_file(
+    vm: &mut Vm,
+    val: Value,
+    filename_arg: Option<Value>,
+) -> Result<Option<Value>, Value> {
+    let Some(bid) = get_internal_blob_id(vm, val) else {
+        return Ok(None);
+    };
+    let explicit_name = match filename_arg {
+        Some(v) if !v.is_undefined() => Some(to_string_checked(vm, v)?),
+        _ => None,
+    };
+    let existing = vm.web_streams_state.blobs[bid].clone();
+    if existing.file_name.is_some() && explicit_name.is_none() {
+        return Ok(Some(val));
+    }
+    let name = explicit_name
+        .or(existing.file_name)
+        .unwrap_or_else(|| "blob".to_owned());
+    let lm = existing
+        .last_modified
+        .unwrap_or_else(|| vm.current_now_ms().trunc());
+    let oid = alloc_blob_obj(
+        vm,
+        BlobData {
+            bytes: existing.bytes,
+            start: existing.start,
+            end: existing.end,
+            content_type: existing.content_type,
+            file_name: Some(name),
+            last_modified: Some(lm),
+        },
+    );
+    Ok(Some(Value::from_obj_id(oid)))
+}
+
+/// Read raw bytes, file name, and MIME type from a `Blob` or `File` object.
+pub(crate) fn read_blob_bytes_and_meta(vm: &Vm, val: Value) -> Option<(Vec<u8>, String, String)> {
+    let oid = val.as_obj_id()?;
+    let k_kind = vm.interner.lookup(K_WS_KIND)?;
+    let kind = vm.heap.get_own_prop(oid, k_kind)?.as_int()?;
+    if kind != KIND_BLOB && kind != KIND_FILE {
+        return None;
+    }
+    let k_id = vm.interner.lookup(K_WS_ID)?;
+    let bid = vm.heap.get_own_prop(oid, k_id)?.as_int()? as usize;
+    let b = vm.web_streams_state.blobs.get(bid)?;
+    Some((
+        b.as_bytes().to_vec(),
+        b.file_name.clone().unwrap_or_else(|| "blob".to_owned()),
+        b.content_type.clone(),
+    ))
+}
+
+/// Allocate a `File` object directly from raw bytes (used by `Request`/`Response.formData()`).
+pub(crate) fn alloc_file_from_bytes(
+    vm: &mut Vm,
+    bytes: Vec<u8>,
+    name: String,
+    content_type: String,
+) -> Value {
+    let len = bytes.len();
+    let lm = vm.current_now_ms().trunc();
+    let oid = alloc_blob_obj(
+        vm,
+        BlobData {
+            bytes: Arc::new(bytes),
+            start: 0,
+            end: len,
+            content_type: normalize_mime_type(&content_type),
+            file_name: Some(name),
+            last_modified: Some(lm),
+        },
+    );
+    Value::from_obj_id(oid)
 }
 
 fn blob_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -4601,6 +4860,12 @@ fn extract_body_and_content_type(
         let n = bin.len();
         return Ok((BodyStorage::Bytes(Arc::new(bin), 0, n), None));
     }
+    // Interop with `FormData` (RFC 7578 multipart/form-data)
+    if crate::web_apis::form_data::is_form_data_obj(vm, body_val) {
+        let (bytes, ct) = crate::web_apis::form_data::serialize_form_data_multipart(vm, body_val)?;
+        let n = bytes.len();
+        return Ok((BodyStorage::Bytes(Arc::new(bytes), 0, n), Some(ct)));
+    }
     // Interop with `URLSearchParams` (installed by Wave 4 Web Core)
     let is_url_search_params = if let Some(oid) = body_val.as_obj_id() {
         let k_tag = sym_key_atom(vm, SYM_TO_STRING_TAG);
@@ -4653,6 +4918,9 @@ fn finalize_body_bytes(
                 },
             );
             Ok(Value::from_obj_id(oid))
+        }
+        DrainFormat::FormData => {
+            crate::web_apis::form_data::parse_body_to_form_data(vm, &bytes, &blob_content_type)
         }
         DrainFormat::Fetch => Ok(Value::UNDEFINED),
     }
@@ -4832,6 +5100,20 @@ fn header_content_type_for_owner(vm: &mut Vm, owner_oid: u32, key: &str) -> Stri
     String::new()
 }
 
+fn header_raw_content_type_for_owner(vm: &mut Vm, owner_oid: u32, key: &str) -> String {
+    let k_hdr = vm.interner.intern(key);
+    let hdr_val = vm
+        .heap
+        .get_own_prop(owner_oid, k_hdr)
+        .unwrap_or(Value::UNDEFINED);
+    if let Some(hid) = get_internal_id(vm, hdr_val, KIND_HEADERS) {
+        if let Some(ct) = headers_get_combined(&vm.web_streams_state.headers[hid], "content-type") {
+            return ct;
+        }
+    }
+    String::new()
+}
+
 // --- `Request` ---
 
 fn ensure_request_proto(vm: &mut Vm) -> u32 {
@@ -4852,6 +5134,7 @@ fn ensure_request_proto(vm: &mut Vm) -> u32 {
     def_fn_named_len(vm, proto, "arrayBuffer", 0, request_array_buffer);
     def_fn_named_len(vm, proto, "bytes", 0, request_bytes);
     def_fn_named_len(vm, proto, "blob", 0, request_blob);
+    def_fn_named_len(vm, proto, "formData", 0, request_form_data);
     let ctor = vm.web_streams_state.request_ctor;
     finalize_lazy_proto(vm, ctor, proto, "Request");
     proto
@@ -5165,10 +5448,14 @@ fn request_consume(vm: &mut Vm, this: Value, format: DrainFormat) -> Value {
     if !matches!(body_clone, BodyStorage::None) {
         vm.web_streams_state.requests[req_id].body_used = true;
     }
-    let ct = if matches!(format, DrainFormat::Blob) {
-        header_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_REQ_HEADERS)
-    } else {
-        String::new()
+    let ct = match format {
+        DrainFormat::Blob => {
+            header_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_REQ_HEADERS)
+        }
+        DrainFormat::FormData => {
+            header_raw_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_REQ_HEADERS)
+        }
+        _ => String::new(),
     };
     consume_body_storage(vm, body_clone, format, ct)
 }
@@ -5191,6 +5478,10 @@ fn request_bytes(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
 
 fn request_blob(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(request_consume(vm, this, DrainFormat::Blob))
+}
+
+fn request_form_data(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(request_consume(vm, this, DrainFormat::FormData))
 }
 
 // --- `Response` ---
@@ -5216,6 +5507,7 @@ fn ensure_response_proto(vm: &mut Vm) -> u32 {
     def_fn_named_len(vm, proto, "arrayBuffer", 0, response_array_buffer);
     def_fn_named_len(vm, proto, "bytes", 0, response_bytes);
     def_fn_named_len(vm, proto, "blob", 0, response_blob);
+    def_fn_named_len(vm, proto, "formData", 0, response_form_data);
     let ctor = vm.web_streams_state.response_ctor;
     finalize_lazy_proto(vm, ctor, proto, "Response");
     proto
@@ -5583,10 +5875,14 @@ fn response_consume(vm: &mut Vm, this: Value, format: DrainFormat) -> Value {
     if !matches!(body_clone, BodyStorage::None) {
         vm.web_streams_state.responses[resp_id].body_used = true;
     }
-    let ct = if matches!(format, DrainFormat::Blob) {
-        header_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_RESP_HEADERS)
-    } else {
-        String::new()
+    let ct = match format {
+        DrainFormat::Blob => {
+            header_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_RESP_HEADERS)
+        }
+        DrainFormat::FormData => {
+            header_raw_content_type_for_owner(vm, this.as_obj_id().unwrap(), K_RESP_HEADERS)
+        }
+        _ => String::new(),
     };
     consume_body_storage(vm, body_clone, format, ct)
 }
@@ -5609,6 +5905,10 @@ fn response_bytes(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Va
 
 fn response_blob(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(response_consume(vm, this, DrainFormat::Blob))
+}
+
+fn response_form_data(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(response_consume(vm, this, DrainFormat::FormData))
 }
 
 // --- `fetch(input, init?)` (100% Sandbox-Safe via `HostFetch`) ---
@@ -5776,4 +6076,640 @@ fn global_fetch(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Valu
             ))
         }
     }
+}
+
+// ============================================================================
+// 10. `TextEncoderStream`, `TextDecoderStream`, `CompressionStream`,
+//     `DecompressionStream` (WHATWG Encoding & Compression Streams)
+// ============================================================================
+
+fn ensure_text_encoder_stream_proto(vm: &mut Vm) -> u32 {
+    if vm.web_streams_state.text_encoder_stream_proto != 0 {
+        return vm.web_streams_state.text_encoder_stream_proto;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.web_streams_state.text_encoder_stream_proto = proto;
+    def_accessor(vm, proto, "encoding", Some(tes_get_encoding), None);
+    def_accessor(vm, proto, "readable", Some(tes_get_readable), None);
+    def_accessor(vm, proto, "writable", Some(tes_get_writable), None);
+    let ctor = vm.web_streams_state.text_encoder_stream_ctor;
+    finalize_lazy_proto(vm, ctor, proto, "TextEncoderStream");
+    proto
+}
+
+fn ensure_text_decoder_stream_proto(vm: &mut Vm) -> u32 {
+    if vm.web_streams_state.text_decoder_stream_proto != 0 {
+        return vm.web_streams_state.text_decoder_stream_proto;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.web_streams_state.text_decoder_stream_proto = proto;
+    def_accessor(vm, proto, "encoding", Some(tds_get_encoding), None);
+    def_accessor(vm, proto, "fatal", Some(tds_get_fatal), None);
+    def_accessor(vm, proto, "ignoreBOM", Some(tds_get_ignore_bom), None);
+    def_accessor(vm, proto, "readable", Some(tds_get_readable), None);
+    def_accessor(vm, proto, "writable", Some(tds_get_writable), None);
+    let ctor = vm.web_streams_state.text_decoder_stream_ctor;
+    finalize_lazy_proto(vm, ctor, proto, "TextDecoderStream");
+    proto
+}
+
+fn ensure_compression_stream_proto(vm: &mut Vm) -> u32 {
+    if vm.web_streams_state.compression_stream_proto != 0 {
+        return vm.web_streams_state.compression_stream_proto;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.web_streams_state.compression_stream_proto = proto;
+    def_accessor(vm, proto, "readable", Some(cs_get_readable), None);
+    def_accessor(vm, proto, "writable", Some(cs_get_writable), None);
+    let ctor = vm.web_streams_state.compression_stream_ctor;
+    finalize_lazy_proto(vm, ctor, proto, "CompressionStream");
+    proto
+}
+
+fn ensure_decompression_stream_proto(vm: &mut Vm) -> u32 {
+    if vm.web_streams_state.decompression_stream_proto != 0 {
+        return vm.web_streams_state.decompression_stream_proto;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.web_streams_state.decompression_stream_proto = proto;
+    def_accessor(vm, proto, "readable", Some(dcs_get_readable), None);
+    def_accessor(vm, proto, "writable", Some(dcs_get_writable), None);
+    let ctor = vm.web_streams_state.decompression_stream_ctor;
+    finalize_lazy_proto(vm, ctor, proto, "DecompressionStream");
+    proto
+}
+
+fn make_native_transform_pair(
+    vm: &mut Vm,
+    write_cb: NativeFnPtr,
+    close_cb: NativeFnPtr,
+    state_id: usize,
+) -> (u32, usize, u32, usize) {
+    let id_val = Value::from_int(state_id as i32);
+    let (rs_oid, rs_id, _) =
+        alloc_readable_stream_raw(vm, 0.0, None, Value::UNDEFINED, None, None, None);
+    vm.web_streams_state.readable_streams[rs_id].started = true;
+
+    let sink_write = make_bound_cb(vm, write_cb, id_val, Vec::new());
+    let sink_close = make_bound_cb(vm, close_cb, id_val, Vec::new());
+    let sink_abort = make_bound_cb(
+        vm,
+        native_transform_abort,
+        Value::from_int(rs_id as i32),
+        Vec::new(),
+    );
+    let (ws_oid, ws_id, _) = alloc_writable_stream_raw(
+        vm,
+        1.0,
+        None,
+        Value::UNDEFINED,
+        Some(sink_write),
+        Some(sink_close),
+        Some(sink_abort),
+    );
+    vm.web_streams_state.writable_streams[ws_id].started = true;
+    (rs_oid, rs_id, ws_oid, ws_id)
+}
+
+fn native_transform_abort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let rs_id = this.as_int().unwrap_or(0) as usize;
+    let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+    readable_error_internal(vm, rs_id, reason);
+    Ok(Value::UNDEFINED)
+}
+
+// --- `TextEncoderStream` ---
+
+fn tes_sink_write(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0) as usize;
+    let chunk = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let s = to_string_checked(vm, chunk)?;
+    let (mut pending_hi, rs_id) = {
+        let st = &mut vm.web_streams_state.text_enc_streams[id];
+        (st.pending_high_surrogate.take(), st.readable_id)
+    };
+    let mut out = Vec::with_capacity(s.len() + 4);
+    let mut units = kodra_ast::wtf16::utf16_units(&s).peekable();
+    let mut utf8_buf = [0u8; 4];
+
+    while let Some(u) = units.next() {
+        if let Some(hi) = pending_hi.take() {
+            if (0xDC00..=0xDFFF).contains(&u) {
+                let cp = 0x10000 + ((((hi as u32) - 0xD800) << 10) | ((u as u32) - 0xDC00));
+                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+                continue;
+            } else {
+                out.extend_from_slice("\u{FFFD}".as_bytes());
+            }
+        }
+        if (0xD800..=0xDBFF).contains(&u) {
+            if let Some(&next_u) = units.peek() {
+                if (0xDC00..=0xDFFF).contains(&next_u) {
+                    units.next();
+                    let cp =
+                        0x10000 + ((((u as u32) - 0xD800) << 10) | ((next_u as u32) - 0xDC00));
+                    let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                    out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+                } else {
+                    out.extend_from_slice("\u{FFFD}".as_bytes());
+                }
+            } else {
+                pending_hi = Some(u);
+            }
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+        } else if let Some(ch) = char::from_u32(u as u32) {
+            out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+        }
+    }
+
+    vm.web_streams_state.text_enc_streams[id].pending_high_surrogate = pending_hi;
+    if !out.is_empty() {
+        let ta = alloc_uint8_array_from_bytes(vm, out);
+        readable_enqueue_internal(vm, rs_id, ta)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn tes_sink_close(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0) as usize;
+    let (pending_hi, rs_id) = {
+        let st = &mut vm.web_streams_state.text_enc_streams[id];
+        (st.pending_high_surrogate.take(), st.readable_id)
+    };
+    if pending_hi.is_some() {
+        let ta = alloc_uint8_array_from_bytes(vm, vec![0xEF, 0xBF, 0xBD]);
+        let _ = readable_enqueue_internal(vm, rs_id, ta);
+    }
+    let _ = readable_close_internal(vm, rs_id);
+    Ok(Value::UNDEFINED)
+}
+
+fn text_encoder_stream_ctor(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let proto = ensure_text_encoder_stream_proto(vm);
+    let id = vm.web_streams_state.text_enc_streams.len();
+    let (rs_oid, rs_id, ws_oid, _) =
+        make_native_transform_pair(vm, tes_sink_write, tes_sink_close, id);
+    vm.web_streams_state
+        .text_enc_streams
+        .push(TextEncoderStreamData {
+            pending_high_surrogate: None,
+            readable_id: rs_id,
+        });
+    let oid = alloc_instance(vm, proto, KIND_TEXT_ENCODER_STREAM, id);
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    vm.heap.set_own_prop(oid, k_r, Value::from_obj_id(rs_oid));
+    vm.heap.set_own_prop(oid, k_w, Value::from_obj_id(ws_oid));
+    Ok(Value::from_obj_id(oid))
+}
+
+fn tes_get_encoding(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_TEXT_ENCODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextEncoderStream"));
+    };
+    Ok(Value::from_str_id(vm.heap.alloc_str("utf-8")))
+}
+
+fn tes_get_readable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_TEXT_ENCODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextEncoderStream"));
+    };
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_r)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn tes_get_writable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_TEXT_ENCODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextEncoderStream"));
+    };
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_w)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+// --- `TextDecoderStream` ---
+
+fn tds_sink_write(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0) as usize;
+    let chunk = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (decoder_val, rs_id) = {
+        let st = &vm.web_streams_state.text_dec_streams[id];
+        (st.decoder_val, st.readable_id)
+    };
+    let decode_fn = get_prop_named(vm, decoder_val, "decode")?;
+    let opts_oid = vm.heap.alloc_plain_obj();
+    let k_stream = vm.interner.intern("stream");
+    vm.heap.set_own_prop(opts_oid, k_stream, Value::TRUE);
+    match vm.call_value(decode_fn, decoder_val, &[chunk, Value::from_obj_id(opts_oid)]) {
+        Ok(res) => {
+            let non_empty = res
+                .as_str_id()
+                .is_some_and(|sid| !vm.heap.str_ref(sid).is_empty());
+            if non_empty {
+                readable_enqueue_internal(vm, rs_id, res)?;
+            }
+            Ok(Value::UNDEFINED)
+        }
+        Err(e) => {
+            readable_error_internal(vm, rs_id, e);
+            Err(e)
+        }
+    }
+}
+
+fn tds_sink_close(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0) as usize;
+    let (decoder_val, rs_id) = {
+        let st = &vm.web_streams_state.text_dec_streams[id];
+        (st.decoder_val, st.readable_id)
+    };
+    let decode_fn = get_prop_named(vm, decoder_val, "decode")?;
+    match vm.call_value(decode_fn, decoder_val, &[]) {
+        Ok(res) => {
+            let non_empty = res
+                .as_str_id()
+                .is_some_and(|sid| !vm.heap.str_ref(sid).is_empty());
+            if non_empty {
+                let _ = readable_enqueue_internal(vm, rs_id, res);
+            }
+            let _ = readable_close_internal(vm, rs_id);
+            Ok(Value::UNDEFINED)
+        }
+        Err(e) => {
+            readable_error_internal(vm, rs_id, e);
+            Err(e)
+        }
+    }
+}
+
+fn text_decoder_stream_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let td_atom = vm.interner.intern("TextDecoder");
+    let Some(td_ctor) = vm.get_global(td_atom) else {
+        return Err(vm.throw_type_error("TextDecoder is not available"));
+    };
+    let decoder_val = vm.construct_value(td_ctor, args)?;
+    let enc_v = get_prop_named(vm, decoder_val, "encoding")?;
+    let encoding = to_string_checked(vm, enc_v)?;
+    let fatal_v = get_prop_named(vm, decoder_val, "fatal")?;
+    let ibom_v = get_prop_named(vm, decoder_val, "ignoreBOM")?;
+    let fatal = vm.is_truthy(fatal_v);
+    let ignore_bom = vm.is_truthy(ibom_v);
+
+    let proto = ensure_text_decoder_stream_proto(vm);
+    let id = vm.web_streams_state.text_dec_streams.len();
+    let (rs_oid, rs_id, ws_oid, _) =
+        make_native_transform_pair(vm, tds_sink_write, tds_sink_close, id);
+    vm.web_streams_state
+        .text_dec_streams
+        .push(TextDecoderStreamData {
+            decoder_val,
+            encoding,
+            fatal,
+            ignore_bom,
+            readable_id: rs_id,
+        });
+    let oid = alloc_instance(vm, proto, KIND_TEXT_DECODER_STREAM, id);
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    vm.heap.set_own_prop(oid, k_r, Value::from_obj_id(rs_oid));
+    vm.heap.set_own_prop(oid, k_w, Value::from_obj_id(ws_oid));
+    Ok(Value::from_obj_id(oid))
+}
+
+fn tds_get_encoding(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(id) = get_internal_id(vm, this, KIND_TEXT_DECODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextDecoderStream"));
+    };
+    let s = vm.web_streams_state.text_dec_streams[id].encoding.clone();
+    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+}
+
+fn tds_get_fatal(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(id) = get_internal_id(vm, this, KIND_TEXT_DECODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextDecoderStream"));
+    };
+    Ok(Value::from_bool(
+        vm.web_streams_state.text_dec_streams[id].fatal,
+    ))
+}
+
+fn tds_get_ignore_bom(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(id) = get_internal_id(vm, this, KIND_TEXT_DECODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextDecoderStream"));
+    };
+    Ok(Value::from_bool(
+        vm.web_streams_state.text_dec_streams[id].ignore_bom,
+    ))
+}
+
+fn tds_get_readable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_TEXT_DECODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextDecoderStream"));
+    };
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_r)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn tds_get_writable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_TEXT_DECODER_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a TextDecoderStream"));
+    };
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_w)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+// --- `CompressionStream` & `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`) ---
+
+fn parse_compression_format(vm: &mut Vm, args: &[Value]) -> Result<CompressionFormat, Value> {
+    let Some(&arg) = args.first() else {
+        return Err(vm.throw_type_error(
+            "Compression format argument required ('gzip', 'deflate', or 'deflate-raw')",
+        ));
+    };
+    let s = to_string_checked(vm, arg)?;
+    match s.as_str() {
+        "gzip" => Ok(CompressionFormat::Gzip),
+        "deflate" => Ok(CompressionFormat::Deflate),
+        "deflate-raw" => Ok(CompressionFormat::DeflateRaw),
+        _ => Err(vm.throw_type_error(format!(
+            "Unsupported compression format '{s}': expected 'gzip', 'deflate', or 'deflate-raw'"
+        ))),
+    }
+}
+
+fn codec_sink_write(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    use std::io::Write;
+    let id = this.as_int().unwrap_or(0) as usize;
+    let chunk = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let rs_id = vm.web_streams_state.codec_streams[id].readable_id;
+    let input = match crate::web_apis::read_buffer_source(vm, chunk) {
+        Ok(b) => b,
+        Err(e) => {
+            readable_error_internal(vm, rs_id, e);
+            return Err(e);
+        }
+    };
+
+    let produced: Result<Vec<u8>, String> = match &mut vm.web_streams_state.codec_streams[id].handle
+    {
+        CodecHandle::EncGzip(w) => w
+            .write_all(&input)
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::EncDeflate(w) => w
+            .write_all(&input)
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::EncDeflateRaw(w) => w
+            .write_all(&input)
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::DecGzip(w) => w
+            .write_all(&input)
+            .and_then(|()| w.flush())
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::DecDeflate(w) => w
+            .write_all(&input)
+            .and_then(|()| w.flush())
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::DecDeflateRaw(w) => w
+            .write_all(&input)
+            .and_then(|()| w.flush())
+            .map(|()| std::mem::take(w.get_mut()))
+            .map_err(|e| e.to_string()),
+        CodecHandle::Finished => Err("Stream codec is already finished".to_owned()),
+    };
+
+    match produced {
+        Ok(out) => {
+            if !out.is_empty() {
+                if vm.heap.would_exceed_memory_limit(out.len()) {
+                    let err = vm.throw_range_error(
+                        "CompressionStream output exceeds sandbox memory limit",
+                    );
+                    readable_error_internal(vm, rs_id, err);
+                    return Err(err);
+                }
+                let ta = alloc_uint8_array_from_bytes(vm, out);
+                readable_enqueue_internal(vm, rs_id, ta)?;
+            }
+            Ok(Value::UNDEFINED)
+        }
+        Err(msg) => {
+            let err = vm.throw_type_error(format!("Compression/Decompression failed: {msg}"));
+            readable_error_internal(vm, rs_id, err);
+            Err(err)
+        }
+    }
+}
+
+fn codec_sink_close(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0) as usize;
+    let rs_id = vm.web_streams_state.codec_streams[id].readable_id;
+    let handle = std::mem::replace(
+        &mut vm.web_streams_state.codec_streams[id].handle,
+        CodecHandle::Finished,
+    );
+    let final_bytes: Result<Vec<u8>, String> = match handle {
+        CodecHandle::EncGzip(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::EncDeflate(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::EncDeflateRaw(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::DecGzip(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::DecDeflate(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::DecDeflateRaw(w) => w.finish().map_err(|e| e.to_string()),
+        CodecHandle::Finished => Ok(Vec::new()),
+    };
+
+    match final_bytes {
+        Ok(out) => {
+            if !out.is_empty() {
+                if vm.heap.would_exceed_memory_limit(out.len()) {
+                    let err = vm.throw_range_error(
+                        "CompressionStream output exceeds sandbox memory limit",
+                    );
+                    readable_error_internal(vm, rs_id, err);
+                    return Err(err);
+                }
+                let ta = alloc_uint8_array_from_bytes(vm, out);
+                let _ = readable_enqueue_internal(vm, rs_id, ta);
+            }
+            let _ = readable_close_internal(vm, rs_id);
+            Ok(Value::UNDEFINED)
+        }
+        Err(msg) => {
+            let err = vm.throw_type_error(format!("Corrupt or truncated compressed data: {msg}"));
+            readable_error_internal(vm, rs_id, err);
+            Err(err)
+        }
+    }
+}
+
+fn compression_stream_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let format = parse_compression_format(vm, args)?;
+    let proto = ensure_compression_stream_proto(vm);
+    let id = vm.web_streams_state.codec_streams.len();
+    let (rs_oid, rs_id, ws_oid, _) =
+        make_native_transform_pair(vm, codec_sink_write, codec_sink_close, id);
+    vm.web_streams_state.codec_streams.push(CodecStreamData {
+        format,
+        compress: true,
+        handle: CodecHandle::new(format, true),
+        readable_id: rs_id,
+    });
+    let oid = alloc_instance(vm, proto, KIND_COMPRESSION_STREAM, id);
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    vm.heap.set_own_prop(oid, k_r, Value::from_obj_id(rs_oid));
+    vm.heap.set_own_prop(oid, k_w, Value::from_obj_id(ws_oid));
+    Ok(Value::from_obj_id(oid))
+}
+
+fn decompression_stream_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let format = parse_compression_format(vm, args)?;
+    let proto = ensure_decompression_stream_proto(vm);
+    let id = vm.web_streams_state.codec_streams.len();
+    let (rs_oid, rs_id, ws_oid, _) =
+        make_native_transform_pair(vm, codec_sink_write, codec_sink_close, id);
+    vm.web_streams_state.codec_streams.push(CodecStreamData {
+        format,
+        compress: false,
+        handle: CodecHandle::new(format, false),
+        readable_id: rs_id,
+    });
+    let oid = alloc_instance(vm, proto, KIND_DECOMPRESSION_STREAM, id);
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    vm.heap.set_own_prop(oid, k_r, Value::from_obj_id(rs_oid));
+    vm.heap.set_own_prop(oid, k_w, Value::from_obj_id(ws_oid));
+    Ok(Value::from_obj_id(oid))
+}
+
+fn cs_get_readable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_COMPRESSION_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a CompressionStream"));
+    };
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_r)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn cs_get_writable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_COMPRESSION_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a CompressionStream"));
+    };
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_w)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn dcs_get_readable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_DECOMPRESSION_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a DecompressionStream"));
+    };
+    let k_r = vm.interner.intern(K_TS_READABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_r)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn dcs_get_writable(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let Some(_) = get_internal_id(vm, this, KIND_DECOMPRESSION_STREAM) else {
+        return Err(vm.throw_type_error("Illegal invocation: not a DecompressionStream"));
+    };
+    let k_w = vm.interner.intern(K_TS_WRITABLE);
+    Ok(vm
+        .heap
+        .get_own_prop(this.as_obj_id().unwrap(), k_w)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+// ============================================================================
+// 11. Optional Standalone CLI Cooperative Timers (`setTimeout` / `clearTimeout`)
+// ============================================================================
+// Installed ONLY by `kodra-cli` outside `--sandbox` mode (NOT by `Vm::new()`),
+// keeping embedded / Convex / sandboxed VMs 100% deterministic and untouched.
+
+fn cli_timer_fire(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = this.as_int().unwrap_or(0);
+    if let Some(pos) = vm
+        .web_streams_state
+        .cancelled_timers
+        .iter()
+        .position(|&c| c == id)
+    {
+        vm.web_streams_state.cancelled_timers.swap_remove(pos);
+        return Ok(Value::UNDEFINED);
+    }
+    let Some(&cb) = args.first() else {
+        return Ok(Value::UNDEFINED);
+    };
+    // `enqueue_microtask` appends one trailing resolution arg; strip it so user callback gets exact `extra_args`.
+    let call_args = if args.len() > 2 {
+        &args[1..args.len() - 1]
+    } else {
+        &[]
+    };
+    let _ = vm.call_value(cb, Value::UNDEFINED, call_args);
+    Ok(Value::UNDEFINED)
+}
+
+fn cli_set_timeout(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = vm.web_streams_state.next_timer_id.max(1);
+    vm.web_streams_state.next_timer_id = id.wrapping_add(1).max(1);
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, cb) {
+        return Ok(Value::from_int(id));
+    }
+    let mut bound_args = Vec::with_capacity(args.len());
+    bound_args.push(cb);
+    if args.len() > 2 {
+        bound_args.extend_from_slice(&args[2..]);
+    }
+    let runner = make_bound_cb(vm, cli_timer_fire, Value::from_int(id), bound_args);
+    let dummy_pid = ensure_dummy_promise_pid(vm);
+    vm.enqueue_microtask(runner, Value::UNDEFINED, dummy_pid);
+    Ok(Value::from_int(id))
+}
+
+fn cli_clear_timeout(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(&arg) = args.first() else {
+        return Ok(Value::UNDEFINED);
+    };
+    if arg.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    let n = to_number_checked(vm, arg)?;
+    if n.is_finite() {
+        let id = n.trunc() as i32;
+        if id > 0 && !vm.web_streams_state.cancelled_timers.contains(&id) {
+            vm.web_streams_state.cancelled_timers.push(id);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(crate) fn install_cli_timers_on_vm(vm: &mut Vm) {
+    let global_obj = vm.global_obj;
+    builtins::def_global_fn_named_len(vm, global_obj, "setTimeout", 1, cli_set_timeout);
+    builtins::def_global_fn_named_len(vm, global_obj, "clearTimeout", 0, cli_clear_timeout);
 }

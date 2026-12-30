@@ -2190,6 +2190,7 @@ fn is_cloneable_for_threading(op: Op) -> bool {
             | Op::GuardCoerciblePrim { .. }
             | Op::ToBool { .. }
             | Op::I32ToF64 { .. }
+            | Op::U32ToF64 { .. }
             | Op::F64ToI32 { .. }
             | Op::TruncToI32 { .. }
             | Op::BoxI32 { .. }
@@ -4244,8 +4245,10 @@ fn try_lower_one_lazy_empty_array(func: &mut TurboFunc) -> bool {
         }
 
         let mut pure_len_ptrs: FxHashSet<ValueId> = FxHashSet::default();
-        for (&ptr_v, _) in &ptr_defs {
+        let mut pure_len_deopts: FxHashMap<ValueId, crate::ir::DeoptId> = FxHashMap::default();
+        for (&ptr_v, &(_, ptr_iid)) in &ptr_defs {
             let mut only_pure_len = true;
+            let mut ptr_deopt = func.insts[ptr_iid.idx()].op.deopt_id();
             'ptr_audit: for &bb in &rpo {
                 for &iid in &func.blocks[bb.idx()].insts {
                     let op = func.insts[iid.idx()].op;
@@ -4258,7 +4261,11 @@ fn try_lower_one_lazy_empty_array(func: &mut TurboFunc) -> bool {
                     if uses_ptr {
                         match op {
                             Op::LoadArrayLen { obj_ptr } if obj_ptr == ptr_v => {}
-                            Op::GuardDenseArray { obj_ptr, .. } if obj_ptr == ptr_v => {}
+                            Op::GuardDenseArray { obj_ptr, deopt } if obj_ptr == ptr_v => {
+                                if deopt.is_some() {
+                                    ptr_deopt = deopt;
+                                }
+                            }
                             Op::GuardKind { obj_ptr, kind, .. }
                                 if obj_ptr == ptr_v && kind == (ObjKind::Array as u8) => {}
                             _ => {
@@ -4269,8 +4276,9 @@ fn try_lower_one_lazy_empty_array(func: &mut TurboFunc) -> bool {
                     }
                 }
             }
-            if only_pure_len {
+            if only_pure_len && ptr_deopt.is_some() {
                 pure_len_ptrs.insert(ptr_v);
+                pure_len_deopts.insert(ptr_v, ptr_deopt);
             }
         }
         let pure_ptr_insts: FxHashSet<InstId> = pure_len_ptrs
@@ -4589,32 +4597,27 @@ fn try_lower_one_lazy_empty_array(func: &mut TurboFunc) -> bool {
                 // 2. Rewrite non-deopt uses of `v_arr` / `pure_len_ptrs`.
                 let pc = func.insts[iid.idx()].bytecode_pc;
                 match func.insts[iid.idx()].op {
-                    Op::LoadLength { obj, .. } if obj == v_arr => {
-                        func.insts[iid.idx()].op = Op::LoadLazyArrayLen { val: cur_val };
+                    Op::LoadLength { obj, deopt } if obj == v_arr => {
+                        func.insts[iid.idx()].op = Op::LoadLazyArrayLen {
+                            val: cur_val,
+                            deopt,
+                        };
                         new_insts.push(iid);
                     }
                     Op::LoadArrayLen { obj_ptr } if pure_len_ptrs.contains(&obj_ptr) => {
-                        func.insts[iid.idx()].op = Op::LoadLazyArrayLen { val: cur_val };
+                        let deopt = pure_len_deopts[&obj_ptr];
+                        func.insts[iid.idx()].op = Op::LoadLazyArrayLen {
+                            val: cur_val,
+                            deopt,
+                        };
                         new_insts.push(iid);
                     }
                     Op::GetLengthGeneric { obj } if obj == v_arr => {
-                        let len_iid = InstId(func.insts.len() as u32);
-                        let len_v = ValueId(func.values.len() as u32);
-                        func.values.push(ValueInfo {
-                            repr: Repr::Int32,
-                            ty: ValueType::Int32,
-                            def_inst: len_iid,
-                            def_block: bb,
-                            param_index: u16::MAX,
-                        });
-                        func.insts.push(crate::ir::Inst {
-                            op: Op::LoadLazyArrayLen { val: cur_val },
-                            result: len_v,
-                            bytecode_pc: pc,
-                        });
-                        new_insts.push(len_iid);
-                        func.insts[iid.idx()].op = Op::BoxI32 { val: len_v };
-                        func.values[func.insts[iid.idx()].result.idx()].ty = ValueType::Int32;
+                        // Emit tagged `LoadLazyArrayLenVal` so `val == EMPTY` returns `0` in 4
+                        // insns, dense returns `TAG_INT | len`, and sparse / `> i32::MAX`
+                        // falls back cold to `jit_get_length` without truncation!
+                        func.insts[iid.idx()].op = Op::LoadLazyArrayLenVal { val: cur_val };
+                        func.values[func.insts[iid.idx()].result.idx()].ty = ValueType::Number;
                         new_insts.push(iid);
                     }
                     _ => {

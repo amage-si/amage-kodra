@@ -12536,6 +12536,40 @@ pub struct CompiledRegexInner {
 #[derive(Clone)]
 pub struct CompiledRegex(Rc<CompiledRegexInner>);
 
+impl CompiledRegex {
+    /// Approximate heap bytes retained by this compiled RegExp (ASCII bytecode, tables,
+    /// lazy Unicode engine, and optional RE# DFA), used for `--max-heap-mb` accounting.
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        let inner = &*self.0;
+        let mut bytes = std::mem::size_of::<CompiledRegexInner>()
+            + inner.group_names.capacity() * std::mem::size_of::<Option<String>>()
+            + inner.ascii_code.capacity() * std::mem::size_of::<AsciiInst>()
+            + inner.ascii_classes.capacity() * std::mem::size_of::<AsciiSet>()
+            + inner.ascii_class_swar_excl.capacity() * std::mem::size_of::<ClassScanKind>()
+            + inner.ascii_nibble_luts.capacity() * std::mem::size_of::<([u8; 16], [u8; 16])>()
+            + inner.ascii_literals.capacity()
+            + inner.ascii_templates.capacity()
+            + inner.ascii_swar_blocks.capacity() * std::mem::size_of::<SwarBlock>()
+            + inner.ascii_literal_alts.capacity() * std::mem::size_of::<LiteralAltData>()
+            + inner.ascii_lazy_guards.capacity() * std::mem::size_of::<LazyStopGuard>()
+            + inner.ascii_linear_ops.capacity() * std::mem::size_of::<LinearDetOp>();
+        if inner.resharp.is_some() {
+            bytes = bytes.saturating_add(8192);
+        }
+        if inner.unicode_compiled.get().is_some() {
+            bytes = bytes.saturating_add(4096);
+        }
+        if inner.ascii_trie.is_some() {
+            bytes = bytes.saturating_add(2048);
+        }
+        if inner.jit_compiled.get().and_then(|o| o.as_ref()).is_some() {
+            bytes = bytes.saturating_add(4096);
+        }
+        bytes
+    }
+}
+
 impl Deref for CompiledRegex {
     type Target = CompiledRegexInner;
 
@@ -13390,7 +13424,7 @@ impl CompiledRegexInner {
             }
         } else {
             // Non-Unicode mode: operate on UTF-16 code units!
-            let units: Vec<u32> = src.encode_utf16().map(|u| u as u32).collect();
+            let units: Vec<u32> = kodra_ast::wtf16::utf16_units(src).map(|u| u as u32).collect();
             if start_u16 > units.len() {
                 return None;
             }
@@ -20117,7 +20151,7 @@ impl CompiledRegexInner {
 
         // Non-Unicode mode with supplementary plane chars: execute on UTF-16 code units!
         if !uni && input.utf16_len() != input.chars.len() {
-            let units: Vec<u32> = input.src.encode_utf16().map(|u| u as u32).collect();
+            let units: Vec<u32> = kodra_ast::wtf16::utf16_units(input.src).map(|u| u as u32).collect();
             let start_u16 = input.utf16_offsets[start_pos];
             let m = self.find_units(&units, start_u16, sticky)?;
             let map_u16 = |u: usize| -> usize {

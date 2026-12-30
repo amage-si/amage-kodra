@@ -233,6 +233,9 @@
         field_count: u8,
         /// First hidden virtual register in `[frame_regs + inline_extra .. total_frame_regs]`.
         scalar_base: u16,
+        /// Dedicated hidden frame register holding the lazily materialized object handle
+        /// (`Value::EMPTY` until materialized — never aliased to user-writable `obj_reg`!).
+        mat_slot: u16,
         obj_reg: u16,
         /// Property key atoms matching `0..field_count` (for SROA passed to an inlined callee).
         keys: [Atom; 4],
@@ -3664,7 +3667,7 @@
                 {
                     continue;
                 }
-                if inline_end_reg + sroa_extra_regs + (field_count as usize) > MAX_LOOP_REGS {
+                if inline_end_reg + sroa_extra_regs + (field_count as usize) + 1 > MAX_LOOP_REGS {
                     continue;
                 }
                 // Collect exact unambiguous alias `Op::Move` PCs via mini forward walk.
@@ -3729,7 +3732,8 @@
 
                 let sroa_idx = sroa_slots.len() as u16;
                 let scalar_base = (inline_end_reg + sroa_extra_regs) as u16;
-                sroa_extra_regs += field_count as usize;
+                let mat_slot = scalar_base + (field_count as u16);
+                sroa_extra_regs += (field_count as usize) + 1;
                 let mut keys = [atoms::LENGTH; 4];
                 for (ki, &a) in site.keys.iter().enumerate().take(4) {
                     keys[ki] = a;
@@ -3739,6 +3743,7 @@
                     site_idx,
                     field_count,
                     scalar_base,
+                    mat_slot,
                     obj_reg: cand.obj_reg,
                     keys,
                 });

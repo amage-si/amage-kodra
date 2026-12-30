@@ -393,7 +393,6 @@ fn clone_value(
                     ));
                 }
             }
-            vm.heap.charge_bytes(byte_len);
             let new_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
                 data,
                 max_byte_length,
@@ -534,6 +533,24 @@ fn clone_value(
             if let Some(cloned_key) = try_clone_crypto_key(vm, oid) {
                 seen.insert(oid, cloned_key);
                 return Ok(cloned_key);
+            }
+            // Support cloning `Blob` / `File` per W3C File API & HTML StructuredSerializeInternal
+            if let Some(cloned_blob) = crate::web_streams::try_clone_blob_or_file(vm, oid) {
+                seen.insert(oid, cloned_blob);
+                return Ok(cloned_blob);
+            }
+            // Support cloning boxed primitives (`new Boolean`, `new Number`, `new String`, `Object(1n)`)
+            if let Some(prim) = crate::builtins::unbox_primitive(vm, Value::from_obj_id(oid)) {
+                if prim.is_sym() {
+                    return Err(throw_dom_exception(
+                        vm,
+                        "DataCloneError",
+                        "Symbol object could not be cloned",
+                    ));
+                }
+                let boxed = crate::builtins::box_primitive_obj(vm, prim)?;
+                seen.insert(oid, boxed);
+                return Ok(boxed);
             }
             let prop_order = vm.heap.shapes.get(obj.shape).prop_order.clone();
             let new_oid = vm.heap.alloc_plain_obj();

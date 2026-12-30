@@ -97,12 +97,18 @@ pub extern "C" fn jit_throw(vm: *mut Vm, err_bits: u64) -> u64 {
     fail_v06(vm, err_val)
 }
 
-/// `Op::TypeofGlobal`: `typeof globalName` without throwing `ReferenceError` on undeclared globals.
+/// `Op::TypeofGlobal`: `typeof globalName` without throwing `ReferenceError` on undeclared globals
+/// (still throws `ReferenceError` when accessing a top-level lexical `let`/`const`/`class` in TDZ!).
 pub extern "C" fn jit_typeof_global(vm: *mut Vm, atom: u32) -> u64 {
     let vm = unsafe { &mut *vm };
     let a = Atom(atom);
     let v = if let Some(v) = vm.get_global(a) {
         v
+    } else if vm.global_lex_flags.get(&a).is_some_and(|&f| (f & 4) != 0) {
+        let name = vm.interner.resolve(a).to_owned();
+        let err = vm.throw_reference_error(format!("Cannot access '{name}' before initialization"));
+        vm.sync_jit_ptrs();
+        return fail_v06(vm, err);
     } else {
         match vm.get_global_obj_fallback(a) {
             Ok(opt) => opt.unwrap_or(Value::UNDEFINED),

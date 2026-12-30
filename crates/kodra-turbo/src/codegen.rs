@@ -2312,7 +2312,10 @@ impl<'a> Emitter<'a> {
                     self.a
                         .movsd_m64_xmm(Reg::Rsp, self.spill_off(ds), SCRATCH_XMM0);
                 }
-                _ => {}
+                _ => unreachable!(
+                    "emit_loc_copy: invalid XMM bank move {:?} -> {:?}",
+                    src, dst
+                ),
             }
         } else {
             match (src, dst) {
@@ -2327,7 +2330,10 @@ impl<'a> Emitter<'a> {
                     self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, self.spill_off(ss));
                     self.a.mov_mr64(Reg::Rsp, self.spill_off(ds), SCRATCH_GPR0);
                 }
-                _ => {}
+                _ => unreachable!(
+                    "emit_loc_copy: invalid GPR bank move {:?} -> {:?}",
+                    src, dst
+                ),
             }
         }
     }
@@ -3275,6 +3281,18 @@ impl<'a> Emitter<'a> {
                     _ => SCRATCH_XMM0,
                 };
                 self.a.cvtsi2sd_xmm_r32(dst, vr);
+                if !matches!(self.loc_of(res), Loc::Xmm(_)) {
+                    self.store_xmm(res, dst);
+                }
+            }
+            Op::U32ToF64 { val } => {
+                let vr = self.ensure_gpr(val, SCRATCH_GPR0);
+                let dst = match self.loc_of(res) {
+                    Loc::Xmm(x) => x,
+                    _ => SCRATCH_XMM0,
+                };
+                self.a.mov32_rr(SCRATCH_GPR0, vr);
+                self.a.cvtsi2sd_xmm_r64(dst, SCRATCH_GPR0);
                 if !matches!(self.loc_of(res), Loc::Xmm(_)) {
                     self.store_xmm(res, dst);
                 }
@@ -5073,9 +5091,11 @@ impl<'a> Emitter<'a> {
                     self.store_gpr32(res, SCRATCH_GPR0);
                 }
             }
-            Op::LoadLazyArrayLen { val } => {
+            Op::LoadLazyArrayLen { val, deopt } => {
                 // Happy path (`val == Value::EMPTY`): 4 instructions -> `0` (0 memory loads!).
-                // Materialized path (`val == TAG_OBJ | oid`): direct `ArrayHeader.len` load!
+                // Materialized path (`val == TAG_OBJ | oid`): deopt if sparse arrays exist or
+                // `len > i32::MAX`, else direct `ArrayHeader.len` load!
+                let dlbl = self.deopt_label(deopt);
                 let non_empty = self.a.create_label();
                 let done = self.a.create_label();
                 let vr = self.ensure_gpr(val, SCRATCH_GPR1);
@@ -5085,6 +5105,8 @@ impl<'a> Emitter<'a> {
                 self.a.xor32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
                 self.a.jmp(done);
                 self.a.bind_label(non_empty);
+                self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+                self.a.jcc(Cc::Ne, dlbl);
                 self.a.mov32_rr(SCRATCH_GPR1, vr);
                 self.a.shl_ri(SCRATCH_GPR1, 6);
                 self.a.add_rr(SCRATCH_GPR1, Reg::R12);
@@ -5094,8 +5116,64 @@ impl<'a> Emitter<'a> {
                     .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
                 self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
                 self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+                self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jcc(Cc::S, dlbl);
                 self.a.bind_label(done);
                 self.store_gpr32(res, SCRATCH_GPR0);
+            }
+            Op::LoadLazyArrayLenVal { val } => {
+                // Happy path (`val == Value::EMPTY`): `TAG_INT | 0` (0 memory loads!).
+                // Warm dense path: `TAG_INT | ArrayHeader.len`.
+                // Cold sparse / `> i32::MAX` path: `jit_get_length(vm, val)` -> exact Value!
+                let non_empty = self.a.create_label();
+                let slow = self.a.create_label();
+                let done = self.a.create_label();
+                let vr = self.ensure_gpr(val, SCRATCH_GPR1);
+                self.a.mov_r_imm64(SCRATCH_GPR0, Value::EMPTY.bits());
+                self.a.cmp_rr(vr, SCRATCH_GPR0);
+                self.a.jcc(Cc::Ne, non_empty);
+                self.a.mov_r_imm64(SCRATCH_GPR0, Value::from_int(0).bits());
+                self.a.jmp(done);
+                self.a.bind_label(non_empty);
+                self.a.cmp_m8_i(Reg::Rbx, VM_HAS_SPARSE_ARRAYS_OFF, 0);
+                self.a.jcc(Cc::Ne, slow);
+                self.a.mov32_rr(SCRATCH_GPR1, vr);
+                self.a.shl_ri(SCRATCH_GPR1, 6);
+                self.a.add_rr(SCRATCH_GPR1, Reg::R12);
+                self.a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, OBJ_EXTRA_OFF);
+                self.a.shl_ri(SCRATCH_GPR1, 4);
+                self.a
+                    .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
+                self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
+                self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+                self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jcc(Cc::S, slow);
+                self.a.mov_r_imm64(SCRATCH_GPR1, TAG_INT);
+                self.a.or_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                self.a.bind_label(done);
+                self.store_gpr(res, SCRATCH_GPR0);
+
+                self.a.enter_cold();
+                let mask = self
+                    .ra
+                    .live_across_inst
+                    .get(&iid)
+                    .copied()
+                    .unwrap_or_default();
+                self.a.bind_label(slow);
+                self.save_caller_saved(mask);
+                self.load_arg_from_saved(Reg::Rsi, val, mask);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a
+                    .call_abs(jit_helpers::jit_get_length as *const () as usize);
+                self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
+                self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
+                self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                self.a.jcc(Cc::E, self.epilogue_lbl);
+                self.a.mov_rr(SCRATCH_GPR0, Reg::Rax);
+                self.restore_caller_saved(mask);
+                self.a.jmp(done);
+                self.a.leave_cold();
             }
             Op::LoadArrayElem {
                 obj_ptr,
@@ -5384,6 +5462,8 @@ impl<'a> Emitter<'a> {
                     .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
                 self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
                 self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+                self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jcc(Cc::S, slow);
                 self.a.jmp(tag_int_done);
 
                 self.a.bind_label(try_str);
@@ -5492,6 +5572,8 @@ impl<'a> Emitter<'a> {
                     .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_ARRAY_HEADERS_PTR_OFF);
                 self.a.add_rr(SCRATCH_GPR1, SCRATCH_GPR0);
                 self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR1, ARR_HDR_LEN_OFF);
+                self.a.test32_rr(SCRATCH_GPR0, SCRATCH_GPR0);
+                self.a.jcc(Cc::S, dlbl);
                 self.a.jmp(done);
 
                 self.a.bind_label(not_obj);

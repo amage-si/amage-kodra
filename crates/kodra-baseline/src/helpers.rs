@@ -3651,7 +3651,7 @@ pub extern "C" fn baseline_gen_load_cells(
 /// `Op::WrapPromise` inside native x86-64 `async` Baseline JIT.
 pub extern "C" fn baseline_wrap_promise(vm: *mut Vm, val_bits: u64) -> u64 {
     let vm_ref = unsafe { &mut *vm };
-    let p = vm_ref.alloc_resolved_promise(Value::from_bits(val_bits));
+    let p = vm_ref.wrap_promise_value(Value::from_bits(val_bits));
     vm_ref.sync_jit_ptrs();
     p.bits()
 }
@@ -6379,8 +6379,14 @@ pub extern "C" fn baseline_define_global_hoist(vm: *mut Vm, atom_raw: u32) {
     let has_on_obj = g != INVALID_OBJ
         && (vm_ref.heap.get_own_prop(g, atom).is_some()
             || vm_ref.heap.accessors.contains_key(&(g, atom)));
-    if vm_ref.get_global(atom).is_none() && !has_on_obj {
+    if vm_ref.get_global(atom).is_none()
+        && !vm_ref.global_lex_flags.contains_key(&atom)
+        && !has_on_obj
+    {
         jit_helpers::jit_set_global(vm, atom_raw, Value::UNDEFINED.bits());
+        if vm_ref.in_eval_depth == 0 && g != INVALID_OBJ {
+            kodra_vm::builtins::set_prop_attrs(vm_ref, g, atom, true, true, false);
+        }
         vm_ref.sync_jit_ptrs();
     }
 }
@@ -6833,10 +6839,18 @@ pub extern "C" fn baseline_iter_close(
     if vm.is_truthy(Value::from_bits(done_bits)) {
         return 0;
     }
-    let iter_val = Value::from_bits(iter_bits);
-    let Some(iter_oid) = iter_val.as_obj_id() else {
+    let mut iter_val = Value::from_bits(iter_bits);
+    let Some(mut iter_oid) = iter_val.as_obj_id() else {
         return 0;
     };
+    if vm.heap.objects[iter_oid as usize].kind == ObjKind::Iterator {
+        if let kodra_vm::heap::IterKind::Custom { target, .. } =
+            vm.heap.iters[vm.heap.objects[iter_oid as usize].extra as usize].kind
+        {
+            iter_oid = target;
+            iter_val = Value::from_obj_id(target);
+        }
+    }
     if vm.heap.objects[iter_oid as usize].kind == ObjKind::Generator {
         flush_internal_ys_pool_for_root(vm, iter_oid);
     }

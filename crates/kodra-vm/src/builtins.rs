@@ -162,7 +162,7 @@ fn parse_sym_key(s: &str) -> Option<u32> {
     s.strip_prefix("\x01sym:").and_then(|n| n.parse::<u32>().ok())
 }
 
-pub(crate) fn set_prop_attrs(
+pub fn set_prop_attrs(
     vm: &mut Vm,
     oid: u32,
     key: Atom,
@@ -603,10 +603,10 @@ fn box_primitive_obj_with_proto(vm: &mut Vm, v: Value, proto: u32) -> Value {
             vm.heap.set_own_prop(oid, atoms::LENGTH, Value::from_int(len as i32));
             set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
         } else {
-            let units: Vec<u16> = s.encode_utf16().collect();
+            let units: Vec<u16> = kodra_ast::wtf16::utf16_units(&s).collect();
             for (i, &u) in units.iter().enumerate() {
                 let k = vm.u32_key_atom(i as u32);
-                let cs = String::from_utf16_lossy(&[u]);
+                let cs = kodra_ast::wtf16::encode_single_u16(u);
                 let cv = Value::from_str_id(vm.heap.alloc_string(cs));
                 vm.heap.set_own_prop(oid, k, cv);
                 set_prop_attrs(vm, oid, k, false, true, false);
@@ -727,9 +727,12 @@ pub(crate) fn get_prop_atom_checked(vm: &mut Vm, oid: u32, atom: Atom) -> Result
         if let Some(v) = vm.heap.get_own_prop(cur, atom) {
             return Ok(v);
         }
-        // Check array elements on prototype objects (e.g. `Array.prototype[1] = 1`)
+        // Check array elements & length on prototype objects (e.g. `Array.prototype[1] = 1`, `Foo.prototype = [1,2,3]`)
         let cur_obj = vm.heap.objects[cur as usize];
         if cur != oid && cur_obj.kind == ObjKind::Array && (cur_obj.flags & FLAG_IS_ITERATOR) == 0 {
+            if atom == atoms::LENGTH {
+                return Ok(vm.heap.array_len_value(cur_obj.extra as usize));
+            }
             let ks = vm.interner.resolve(atom);
             if let Some(idx) = parse_canonical_array_index(ks) {
                 let arr = &vm.heap.arrays[cur_obj.extra as usize];
@@ -759,14 +762,12 @@ pub(crate) fn get_val_prop_atom(vm: &mut Vm, val: Value, atom: Atom) -> Result<V
     }
     if let Some(sid) = val.as_str_id() {
         if atom == atoms::LENGTH {
-            return Ok(Value::from_int(vm.heap.str_ref(sid).encode_utf16().count() as i32));
+            return Ok(Value::from_int(vm.utf16_cache.utf16_len(&vm.heap, sid) as i32));
         }
         let ks = vm.interner.resolve(atom);
         if let Some(idx) = parse_canonical_array_index(ks) {
-            let s = vm.heap.str_ref(sid);
-            if let Some(ch) = s.chars().nth(idx as usize) {
-                let mut buf = [0u8; 4];
-                return Ok(Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf))));
+            if let Some(ch_val) = utf16_char_at_sid(vm, sid, idx as usize) {
+                return Ok(ch_val);
             }
         }
     }
@@ -1231,10 +1232,29 @@ where
                             && vm.heap.get_own_prop(vm.heap.array_proto, sym_atom)
                                 == Some(iter_method) =>
                     {
-                        let elems = vm.heap.arrays[obj.extra as usize].clone();
-                        for raw in elems {
-                            let v = if raw == Value::EMPTY { Value::UNDEFINED } else { raw };
+                        // Live indexed loop (zero Vec clone; observes mutations by `mapFn`/callbacks!)
+                        let mut i = 0u64;
+                        loop {
+                            let aid = vm.heap.objects[oid as usize].extra as usize;
+                            let cur_len = vm.heap.array_len_u32(aid) as u64;
+                            if i >= cur_len {
+                                break;
+                            }
+                            let v = if (i as usize) < vm.heap.arrays[aid].len() {
+                                let raw = vm.heap.arrays[aid][i as usize];
+                                if raw != Value::EMPTY {
+                                    raw
+                                } else if vm.is_array_oob_clean(vm.heap.objects[oid as usize].shape)
+                                {
+                                    Value::UNDEFINED
+                                } else {
+                                    get_array_like_elem(vm, iterable, i)?
+                                }
+                            } else {
+                                get_array_like_elem(vm, iterable, i)?
+                            };
                             f(vm, v)?;
+                            i += 1;
                         }
                         return Ok(());
                     }
@@ -2758,15 +2778,14 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                         return Ok(make_iter_result(vm, Value::UNDEFINED, true));
                     };
                     let s = vm.heap.str_ref(sid);
-                    if byte_idx >= s.len() {
+                    let Some((ch_slice, next_byte)) =
+                        kodra_ast::wtf16::next_code_point_slice(s, byte_idx)
+                    else {
                         vm.heap.iters[iter_id].kind = IterKind::Empty;
                         return Ok(make_iter_result(vm, Value::UNDEFINED, true));
-                    }
-                    let ch = s[byte_idx..].chars().next().unwrap();
-                    let next_byte = byte_idx + ch.len_utf8();
-                    let mut buf = [0u8; 4];
-                    let ch_str = ch.encode_utf8(&mut buf);
-                    let ch_val = Value::from_str_id(vm.heap.alloc_str(ch_str));
+                    };
+                    let ch_owned = ch_slice.to_owned();
+                    let ch_val = Value::from_str_id(vm.heap.alloc_str(&ch_owned));
                     vm.heap.iters[iter_id].index = next_byte;
                     return Ok(make_iter_result(vm, ch_val, false));
                 }
@@ -2824,7 +2843,15 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
             }
             IterKind::String(sid) => {
                 let s = vm.heap.str_ref(sid);
-                if let Some(ch) = s.chars().nth(idx) {
+                if kodra_ast::wtf16::has_sentinel(s.as_bytes()) {
+                    if let Some(item) = kodra_ast::wtf16::iter_code_point_str(s, idx) {
+                        vm.heap.iters[iter_id].index = idx + 1;
+                        (Value::from_str_id(vm.heap.alloc_string(item)), false)
+                    } else {
+                        vm.heap.iters[iter_id].kind = IterKind::Empty;
+                        (Value::UNDEFINED, true)
+                    }
+                } else if let Some(ch) = s.chars().nth(idx) {
                     vm.heap.iters[iter_id].index = idx + 1;
                     let mut buf = [0u8; 4];
                     let cs = ch.encode_utf8(&mut buf);
@@ -2865,7 +2892,9 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                     (Value::UNDEFINED, true)
                 }
             }
-            IterKind::Empty | IterKind::Builtin { .. } => (Value::UNDEFINED, true),
+            IterKind::Empty | IterKind::Builtin { .. } | IterKind::Custom { .. } => {
+                (Value::UNDEFINED, true)
+            }
         };
         return Ok(make_iter_result(vm, val, done));
     }
@@ -3206,6 +3235,16 @@ fn performance_now(vm: &mut Vm, _this: Value, _args: &[Value]) -> Result<Value, 
 // ---------- Object ----------
 
 fn object_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if !vm.current_new_target.is_undefined()
+        && vm.get_global(atoms::OBJECT) != Some(vm.current_new_target)
+    {
+        let proto = proto_from_new_target(vm, vm.heap.object_proto)?;
+        let oid = vm.heap.alloc_plain_obj();
+        if proto != vm.heap.object_proto {
+            vm.heap.set_proto(oid, proto);
+        }
+        return Ok(Value::from_obj_id(oid));
+    }
     if let Some(&v) = args.first() {
         if v.is_obj() {
             return Ok(v);
@@ -3224,8 +3263,7 @@ pub(crate) fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<
             return Ok(true);
         }
         if let Some(idx) = parse_canonical_array_index(vm.interner.resolve(atom)) {
-            let s = vm.heap.str_ref(sid);
-            let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+            let len = vm.utf16_cache.utf16_len(&vm.heap, sid);
             return Ok((idx as usize) < len);
         }
         return Ok(false);
@@ -3238,6 +3276,15 @@ pub(crate) fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<
         let kv = atom_to_key_val(vm, atom);
         let desc = crate::proxy_reflect::proxy_get_own_prop_desc(vm, oid, kv)?;
         return Ok(!desc.is_undefined());
+    }
+    if obj.kind == ObjKind::ModuleNamespace {
+        if crate::modules::module_ns_has(vm, oid, atom) {
+            if !vm.interner.resolve(atom).starts_with("\x01sym:") {
+                crate::modules::module_ns_get(vm, oid, atom)?;
+            }
+            return Ok(true);
+        }
+        return Ok(false);
     }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         if atom == atoms::LENGTH {
@@ -3267,11 +3314,18 @@ pub(crate) fn has_own_key(vm: &mut Vm, target: Value, key_val: Value) -> Result<
 }
 
 fn obj_has_own_property(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if this.is_nullish() {
-        return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
-    }
     let key = args.first().copied().unwrap_or(Value::UNDEFINED);
-    Ok(Value::from_bool(has_own_key(vm, this, key)?))
+    // ECMA-262 §20.1.3.2: ToPropertyKey(V) BEFORE ToObject(this)!
+    let atom = val_to_prop_key_atom(vm, key)?;
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot convert undefined or null to object",
+        ));
+    }
+    let kv = atom_to_key_val(vm, atom);
+    Ok(Value::from_bool(has_own_key(vm, this, kv)?))
 }
 
 fn obj_value_of(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -3318,8 +3372,7 @@ fn obj_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value]) -> Resul
     let ks = vm.interner.resolve(atom).to_owned();
     if let Some(sid) = this.as_str_id() {
         if let Some(idx) = parse_canonical_array_index(&ks) {
-            let s = vm.heap.str_ref(sid);
-            let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+            let len = vm.utf16_cache.utf16_len(&vm.heap, sid);
             return Ok(Value::from_bool((idx as usize) < len));
         }
         return Ok(Value::FALSE);
@@ -3328,6 +3381,16 @@ fn obj_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value]) -> Resul
         return Ok(Value::FALSE);
     };
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::ModuleNamespace {
+        if !crate::modules::module_ns_has(vm, oid, atom) {
+            return Ok(Value::FALSE);
+        }
+        if vm.interner.resolve(atom).starts_with("\x01sym:") {
+            return Ok(Value::FALSE);
+        }
+        crate::modules::module_ns_get(vm, oid, atom)?;
+        return Ok(Value::TRUE);
+    }
     if obj.kind == ObjKind::Array && (obj.flags & FLAG_IS_ITERATOR) == 0 {
         if ks == "length" {
             return Ok(Value::FALSE);
@@ -3355,9 +3418,15 @@ fn obj_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value]) -> Resul
 }
 
 fn obj_to_locale_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let o = box_primitive_obj(vm, this)?;
-    let oid = o.as_obj_id().unwrap();
-    let to_str = get_prop_atom_checked(vm, oid, atoms::TO_STRING)?;
+    if this.is_nullish() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Cannot convert undefined or null to object",
+        ));
+    }
+    // ECMA-262 §20.1.3.5: Invoke(this, "toString") preserves unboxed primitive `this`!
+    let to_str = get_val_prop_atom(vm, this, atoms::TO_STRING)?;
     if !is_callable(vm, to_str) {
         return Err(throw_error_kind(vm, "TypeError", "toString is not a function"));
     }
@@ -3930,8 +3999,7 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
     }
     let mut keys = Vec::new();
     if let Some(sid) = target.as_str_id() {
-        let s = vm.heap.str_ref(sid);
-        let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+        let len = vm.utf16_cache.utf16_len(&vm.heap, sid);
         keys.reserve(len);
         for i in 0..len {
             let mut buf = [0u8; 36];
@@ -4067,6 +4135,9 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         let ordered = own_property_keys_ordered(vm, oid, false);
         keys.reserve(ordered.len());
         for atom in ordered {
+            if kind == ObjKind::ModuleNamespace {
+                crate::modules::module_ns_get(vm, oid, atom)?;
+            }
             if is_own_slot_enumerable(vm, oid, atom) {
                 let s = vm.interner.resolve(atom).to_owned();
                 keys.push(Value::from_str_id(vm.heap.alloc_str(&s)));
@@ -4087,10 +4158,20 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
     }
     let mut vals = Vec::new();
     if let Some(sid) = target.as_str_id() {
-        let chars: Vec<char> = vm.heap.str_ref(sid).chars().collect();
-        let mut buf = [0u8; 4];
-        for ch in chars {
-            vals.push(Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf))));
+        let s = vm.heap.str_ref(sid);
+        if s.is_ascii() {
+            let bytes: Vec<u8> = s.as_bytes().to_vec();
+            for b in bytes {
+                let buf = [b];
+                let ch = unsafe { std::str::from_utf8_unchecked(&buf) };
+                vals.push(Value::from_str_id(vm.heap.alloc_str(ch)));
+            }
+        } else {
+            let units: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+            for u in units {
+                let enc = kodra_ast::wtf16::encode_single_u16(u);
+                vals.push(Value::from_str_id(vm.heap.alloc_string(enc)));
+            }
         }
         return Ok(Value::from_obj_id(vm.heap.alloc_array(vals)));
     }
@@ -4228,6 +4309,11 @@ fn object_values(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
         let ordered = own_property_keys_ordered(vm, oid, false);
         vals.reserve(ordered.len());
         for atom in ordered {
+            if kind == ObjKind::ModuleNamespace {
+                let v = crate::modules::module_ns_get(vm, oid, atom)?;
+                vals.push(v);
+                continue;
+            }
             if is_own_prop_present_and_enumerable(vm, oid, atom) {
                 vals.push(get_prop_atom_checked(vm, oid, atom)?);
             }
@@ -4247,12 +4333,24 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
     }
     let mut out = Vec::new();
     if let Some(sid) = target.as_str_id() {
-        let chars: Vec<char> = vm.heap.str_ref(sid).chars().collect();
-        let mut buf = [0u8; 4];
-        for (i, ch) in chars.into_iter().enumerate() {
-            let ks = Value::from_str_id(vm.heap.alloc_string(i.to_string()));
-            let cv = Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf)));
-            out.push(Value::from_obj_id(vm.heap.alloc_array(vec![ks, cv])));
+        let s = vm.heap.str_ref(sid);
+        if s.is_ascii() {
+            let bytes: Vec<u8> = s.as_bytes().to_vec();
+            for (i, b) in bytes.into_iter().enumerate() {
+                let ks = Value::from_str_id(vm.heap.alloc_string(i.to_string()));
+                let buf = [b];
+                let ch = unsafe { std::str::from_utf8_unchecked(&buf) };
+                let cv = Value::from_str_id(vm.heap.alloc_str(ch));
+                out.push(Value::from_obj_id(vm.heap.alloc_array(vec![ks, cv])));
+            }
+        } else {
+            let units: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+            for (i, u) in units.into_iter().enumerate() {
+                let ks = Value::from_str_id(vm.heap.alloc_string(i.to_string()));
+                let enc = kodra_ast::wtf16::encode_single_u16(u);
+                let cv = Value::from_str_id(vm.heap.alloc_string(enc));
+                out.push(Value::from_obj_id(vm.heap.alloc_array(vec![ks, cv])));
+            }
         }
         return Ok(Value::from_obj_id(vm.heap.alloc_array(out)));
     }
@@ -4430,6 +4528,13 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
         let ordered = own_property_keys_ordered(vm, oid, false);
         out.reserve(ordered.len());
         for atom in ordered {
+            if kind == ObjKind::ModuleNamespace {
+                let v = crate::modules::module_ns_get(vm, oid, atom)?;
+                let s = vm.interner.resolve(atom).to_owned();
+                let ks = Value::from_str_id(vm.heap.alloc_str(&s));
+                out.push(Value::from_obj_id(vm.heap.alloc_array(vec![ks, v])));
+                continue;
+            }
             if is_own_prop_present_and_enumerable(vm, oid, atom) {
                 let s = vm.interner.resolve(atom).to_owned();
                 let ks = Value::from_str_id(vm.heap.alloc_str(&s));
@@ -4654,6 +4759,7 @@ pub(crate) fn record_key_order_for_accessor(vm: &mut Vm, oid: u32, atom: Atom) {
         let vals: Vec<Value> = snap.into_iter().map(|a| Value::from_int(a.0 as i32)).collect();
         let arr_oid = vm.heap.alloc_array(vals);
         internal_map_set_u32(vm, STORE_KEY_ORDER, oid, Value::from_obj_id(arr_oid));
+        vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
         arr_oid
     };
     let aid = vm.heap.objects[order_oid as usize].extra as usize;
@@ -4886,12 +4992,24 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
             continue;
         }
         if let Some(sid) = src.as_str_id() {
-            let chars: Vec<char> = vm.heap.str_ref(sid).chars().collect();
-            let mut buf = [0u8; 4];
-            for (i, ch) in chars.into_iter().enumerate() {
-                let k = idx_to_atom(vm, i as u64);
-                let cv = Value::from_str_id(vm.heap.alloc_str(ch.encode_utf8(&mut buf)));
-                set_prop_atom_strict(vm, toid, k, cv)?;
+            let s = vm.heap.str_ref(sid);
+            if s.is_ascii() {
+                let bytes: Vec<u8> = s.as_bytes().to_vec();
+                for (i, b) in bytes.into_iter().enumerate() {
+                    let k = idx_to_atom(vm, i as u64);
+                    let buf = [b];
+                    let ch = unsafe { std::str::from_utf8_unchecked(&buf) };
+                    let cv = Value::from_str_id(vm.heap.alloc_str(ch));
+                    set_prop_atom_strict(vm, toid, k, cv)?;
+                }
+            } else {
+                let units: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+                for (i, u) in units.into_iter().enumerate() {
+                    let k = idx_to_atom(vm, i as u64);
+                    let enc = kodra_ast::wtf16::encode_single_u16(u);
+                    let cv = Value::from_str_id(vm.heap.alloc_string(enc));
+                    set_prop_atom_strict(vm, toid, k, cv)?;
+                }
             }
             continue;
         }
@@ -5257,7 +5375,7 @@ fn object_get_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
 
 fn object_set_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let proto = args.get(1).copied().unwrap_or(Value::NULL);
+    let proto = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if obj.is_nullish() {
         return Err(throw_error_kind(vm, "TypeError", "Object.setPrototypeOf called on null or undefined"));
     }
@@ -5273,6 +5391,17 @@ fn object_set_proto(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, 
             return Ok(obj);
         }
         let p = proto.as_obj_id().unwrap_or(INVALID_OBJ);
+        // ECMA-262 §10.4.7: Immutable Prototype Exotic Object (`Object.prototype` / `ModuleNamespace`).
+        if oid == vm.heap.object_proto || vm.heap.objects[oid as usize].kind == ObjKind::ModuleNamespace {
+            if p == INVALID_OBJ {
+                return Ok(obj);
+            }
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "Immutable prototype object cannot have its prototype set",
+            ));
+        }
         if vm.heap.get_proto(oid) == p {
             return Ok(obj);
         }
@@ -5516,25 +5645,31 @@ fn array_set_length_spec(
     let len_writable = get_prop_attrs(vm, oid, atoms::LENGTH)
         .map_or((flags & FLAG_FROZEN) == 0, |(w, _, _)| w)
         && (flags & FLAG_FROZEN) == 0;
+    // ECMA-262 §10.4.2.4 steps 3-5: validate `desc.value` with ToUint32/ToNumber (`RangeError`)
+    // BEFORE checking configurable/enumerable/writable descriptor compatibility (`TypeError`)!
+    let new_len_opt = if let Some(lv) = desc.value {
+        let n1 = to_number_checked(vm, lv)?;
+        let new_len_u32 = Value::to_i32_from_f64(n1) as u32;
+        let n2 = if lv.is_obj() { to_number_checked(vm, lv)? } else { n1 };
+        if !n2.is_finite() || (new_len_u32 as f64) != n2 {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
+        }
+        Some(new_len_u32)
+    } else {
+        None
+    };
     if desc.configurable == Some(true) || desc.enumerable == Some(true) || desc.is_accessor() {
         return Err(throw_error_kind(vm, "TypeError", "Cannot redefine property: length"));
     }
     if !len_writable && desc.writable == Some(true) {
         return Err(throw_error_kind(vm, "TypeError", "Cannot redefine property: length"));
     }
-    let Some(lv) = desc.value else {
+    let Some(new_len_u32) = new_len_opt else {
         if desc.writable == Some(false) {
             set_prop_attrs(vm, oid, atoms::LENGTH, false, false, false);
         }
         return Ok(());
     };
-    // ECMA-262 §10.4.2.4 steps 3-5: ToUint32 + ToNumber equality check
-    let n1 = to_number_checked(vm, lv)?;
-    let new_len_u32 = Value::to_i32_from_f64(n1) as u32;
-    let n2 = if lv.is_obj() { to_number_checked(vm, lv)? } else { n1 };
-    if !n2.is_finite() || (new_len_u32 as f64) != n2 {
-        return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
-    }
 
     let old_len = vm.heap.array_len_u32(aid);
     if !len_writable && new_len_u32 != old_len {
@@ -5649,13 +5784,34 @@ fn define_property_parsed(
         set_prop_attrs(vm, oid, atom, cur_w, false, false);
     }
     // Materialize virtual Closure/BoundFn `length` & `name` own properties on first `Object.defineProperty`
-    // (ECMA-262 §10.2.9 / §10.2.10: `{ writable: false, enumerable: false, configurable: true }`)
+    // (ECMA-262 §10.2.9 / §10.2.10: `{ writable: false, enumerable: false, configurable: true }`),
+    // preserving their canonical key order BEFORE any subsequently-added own properties!
     if matches!(obj.kind, ObjKind::Closure | ObjKind::BoundFn)
         && (atom == atoms::LENGTH || atom == atoms::NAME)
         && vm.heap.get_own_prop(oid, atom).is_none()
         && !vm.heap.accessors.contains_key(&(oid, atom))
         && !is_virtual_prop_deleted(vm, oid, atom)
     {
+        if !vm.heap.shapes.get(obj.shape).prop_order.is_empty()
+            && internal_map_get_u32(vm, STORE_KEY_ORDER, oid).is_none()
+        {
+            let mut order: Vec<Value> = Vec::new();
+            if !is_virtual_prop_deleted(vm, oid, atoms::LENGTH) {
+                order.push(Value::from_int(atoms::LENGTH.0 as i32));
+            }
+            if !is_virtual_prop_deleted(vm, oid, atoms::NAME) {
+                order.push(Value::from_int(atoms::NAME.0 as i32));
+            }
+            for a in own_property_keys_ordered(vm, oid, true) {
+                let v = Value::from_int(a.0 as i32);
+                if !order.contains(&v) {
+                    order.push(v);
+                }
+            }
+            let arr_oid = vm.heap.alloc_array(order);
+            internal_map_set_u32(vm, STORE_KEY_ORDER, oid, Value::from_obj_id(arr_oid));
+            vm.heap.objects[oid as usize].flags |= FLAG_HAS_OWN_META;
+        }
         let init_v = if atom == atoms::LENGTH {
             Value::from_int(fn_length_of_obj(vm, oid))
         } else {
@@ -5665,6 +5821,29 @@ fn define_property_parsed(
         vm.heap.set_own_prop(oid, atom, init_v);
         set_prop_attrs(vm, oid, atom, false, false, true);
     }
+
+    // ECMA-262 §10.4.4.3 Mapped Arguments `[[DefineOwnProperty]]`: sync mapped parameter before
+    // validation so `Object.defineProperty(arguments, "0", { value: 20, writable: false })` updates `a`!
+    let mapped_arg_idx: Option<usize> = if (flags & crate::heap::FLAG_ARGUMENTS) != 0
+        && !vm.heap.arguments_map.is_empty()
+    {
+        parse_canonical_array_index(vm.interner.resolve(atom)).and_then(|idx| {
+            let u = idx as usize;
+            let uv_id = vm
+                .heap
+                .arguments_map
+                .get(&oid)
+                .and_then(|uvs| uvs.get(u).copied().flatten())?;
+            let cur_v = match vm.heap.upvalues[uv_id as usize] {
+                crate::heap::UpvalueState::Open(slot) => vm.regs[slot],
+                crate::heap::UpvalueState::Closed(v) => v,
+            };
+            vm.heap.set_own_prop(oid, atom, cur_v);
+            Some(u)
+        })
+    } else {
+        None
+    };
 
     let arr_idx = if is_arr {
         parse_canonical_array_index(vm.interner.resolve(atom))
@@ -5830,6 +6009,13 @@ fn define_property_parsed(
             if let Some(idx) = arr_idx {
                 bump_arr_len(vm, idx);
             }
+            if let Some(u) = mapped_arg_idx {
+                if let Some(uvs) = vm.heap.arguments_map.get_mut(&oid) {
+                    if u < uvs.len() {
+                        uvs[u] = None;
+                    }
+                }
+            }
             vm.note_proto_mutation(oid);
         } else if is_data {
             // Converting accessor -> data defaults omitted `writable` to `false` and `value` to `undefined`!
@@ -5847,6 +6033,22 @@ fn define_property_parsed(
                 desc.value
             };
             if let Some(val) = val_to_write {
+                if let Some(u) = mapped_arg_idx {
+                    if let Some(uv_id) = vm
+                        .heap
+                        .arguments_map
+                        .get(&oid)
+                        .and_then(|uvs| uvs.get(u).copied().flatten())
+                    {
+                        match &mut vm.heap.upvalues[uv_id as usize] {
+                            crate::heap::UpvalueState::Open(slot) => {
+                                let s = *slot;
+                                vm.regs[s] = val;
+                            }
+                            crate::heap::UpvalueState::Closed(v) => *v = val,
+                        }
+                    }
+                }
                 if let Some(i) = arr_idx {
                     let aid = obj.extra as usize;
                     if (i as usize) < vm.heap.arrays[aid].len() {
@@ -5860,6 +6062,15 @@ fn define_property_parsed(
                     vm.heap.set_own_prop(oid, atom, val);
                     if oid == vm.global_obj {
                         vm.set_global(atom, val);
+                    }
+                }
+            }
+            if !new_w {
+                if let Some(u) = mapped_arg_idx {
+                    if let Some(uvs) = vm.heap.arguments_map.get_mut(&oid) {
+                        if u < uvs.len() {
+                            uvs[u] = None;
+                        }
                     }
                 }
             }
@@ -6321,21 +6532,30 @@ pub fn utf16_char_at_sid(vm: &mut Vm, sid: u32, idx: usize) -> Option<Value> {
         let &b = vm.heap.strings[sid as usize].as_bytes().get(idx)?;
         return Some(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
     }
+    if vm.utf16_cache.has_sentinel(&vm.heap, sid) {
+        let u = kodra_ast::wtf16::char_code_at(vm.heap.str_ref(sid), idx)?;
+        let cs = kodra_ast::wtf16::encode_single_u16(u);
+        return Some(Value::from_str_id(vm.heap.alloc_string(cs)));
+    }
     let u16_len = vm.utf16_cache.utf16_len(&vm.heap, sid);
     if idx >= u16_len {
         return None;
     }
     let (b_off, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, idx);
-    if is_lo {
-        return Some(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
-    }
     let bytes = vm.heap.strings[sid as usize].as_bytes();
+    if is_lo {
+        let (_, lo) = kodra_ast::wtf16::split_astral_surrogates(bytes, b_off);
+        let cs = kodra_ast::wtf16::encode_single_u16(lo);
+        return Some(Value::from_str_id(vm.heap.alloc_string(cs)));
+    }
     let b0 = bytes[b_off];
     if b0 < 0x80 {
         return Some(Value::from_str_id(vm.heap.ascii_char_sids[b0 as usize]));
     }
     if b0 >= 0xF0 {
-        return Some(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
+        let (hi, _) = kodra_ast::wtf16::split_astral_surrogates(bytes, b_off);
+        let cs = kodra_ast::wtf16::encode_single_u16(hi);
+        return Some(Value::from_str_id(vm.heap.alloc_string(cs)));
     }
     let clen = if b0 < 0xE0 { 2 } else { 3 };
     let mut buf = [0u8; 3];
@@ -6594,12 +6814,7 @@ fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value]) -> R
             }
         }
     } else if let Some(sid) = target.as_str_id() {
-        let s = vm.heap.str_ref(sid);
-        let len = if s.is_ascii() {
-            s.len()
-        } else {
-            s.encode_utf16().count()
-        };
+        let len = vm.utf16_cache.utf16_len(&vm.heap, sid);
         keys.reserve(len + 1);
         for i in 0..len {
             let mut buf = [0u8; 36];
@@ -6758,11 +6973,18 @@ fn global_eval(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
         return Ok(arg);
     };
     let src = vm.heap.str_ref(sid).to_owned();
+    let eval_src_id = vm
+        .sources
+        .register("<eval>", src.clone(), kodra_diag::SourceKind::Js, None);
     let ast = kodra_parser::parse(&src, &mut vm.interner)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e.to_string()))?;
-    let compiled = kodra_bytecode::compile(&ast, &mut vm.interner)
+    let mut compiled = kodra_bytecode::compile(&ast, &mut vm.interner)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e.to_string()))?;
-    vm.run_program(compiled).map_err(|re| {
+    compiled.set_source_id(eval_src_id);
+    vm.in_eval_depth = vm.in_eval_depth.saturating_add(1);
+    let res = vm.run_program(compiled);
+    vm.in_eval_depth = vm.in_eval_depth.saturating_sub(1);
+    res.map_err(|re| {
         if re.thrown != Value::UNDEFINED {
             re.thrown
         } else {
@@ -6997,6 +7219,26 @@ fn fn_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Valu
             "Function.prototype.toString requires that 'this' be a Function",
         ));
     }
+    if kind == ObjKind::Closure {
+        let cl_idx = vm.heap.objects[oid as usize].extra as usize;
+        let chunk_idx = vm.heap.closures[cl_idx].chunk_idx as usize;
+        if let Some(ch) = vm.program.chunks.get(chunk_idx) {
+            if !ch.span.is_none() {
+                if let Some(sf) = vm.sources.get(ch.source_id) {
+                    let start = ch.span.start as usize;
+                    let end = ch.span.end as usize;
+                    if start < end
+                        && end <= sf.source.len()
+                        && sf.source.is_char_boundary(start)
+                        && sf.source.is_char_boundary(end)
+                    {
+                        let snippet = sf.source[start..end].to_owned();
+                        return Ok(Value::from_str_id(vm.heap.alloc_string(snippet)));
+                    }
+                }
+            }
+        }
+    }
     let name = fn_name_of_obj(vm, oid);
     let valid_ident = !name.is_empty()
         && name
@@ -7129,8 +7371,7 @@ fn read_array_like_len(vm: &mut Vm, target: Value) -> Result<u64, Value> {
 
 fn has_array_like_elem(vm: &mut Vm, target: Value, idx: u64) -> Result<bool, Value> {
     if let Some(sid) = target.as_str_id() {
-        let s = vm.heap.str_ref(sid);
-        let len = if s.is_ascii() { s.len() } else { s.encode_utf16().count() };
+        let len = vm.utf16_cache.utf16_len(&vm.heap, sid);
         return Ok((idx as usize) < len);
     }
     let Some(oid) = target.as_obj_id() else {
@@ -7555,8 +7796,8 @@ fn array_is_array(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn array_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let is_custom_ctor = is_callable(vm, this)
-        && vm.get_global(atoms::ARRAY) != Some(this);
+    let is_custom_ctor =
+        crate::proxy_reflect::is_constructor(vm, this) && vm.get_global(atoms::ARRAY) != Some(this);
     if is_custom_ctor {
         let out = vm.construct_value(this, &[Value::from_int(args.len() as i32)])?;
         for (i, &v) in args.iter().enumerate() {
@@ -7581,12 +7822,14 @@ fn array_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         return Err(throw_error_kind(vm, "TypeError", "Cannot convert undefined or null to object"));
     }
 
-    let is_custom_ctor = is_callable(vm, this) && vm.get_global(atoms::ARRAY) != Some(this);
+    let is_custom_ctor =
+        crate::proxy_reflect::is_constructor(vm, this) && vm.get_global(atoms::ARRAY) != Some(this);
     let iter_method = get_sym_prop_val(vm, src, SYM_ITERATOR)?;
     let has_iter = !iter_method.is_nullish();
 
-    // Streaming iterable path when custom constructor or mapFn is given (guarantees IteratorClose on throw!)
-    if has_iter && (is_custom_ctor || map_fn.is_some()) && fast_dense_array_ro(vm, src).is_none() {
+    // Streaming iterable path when custom constructor or mapFn is given: observes live mutations
+    // by `mapFn` AND guarantees `IteratorClose` on abrupt completion!
+    if has_iter && (is_custom_ctor || map_fn.is_some()) {
         let out = if is_custom_ctor {
             vm.construct_value(this, &[])?
         } else {
@@ -7611,10 +7854,26 @@ fn array_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         collect_iterable_es(vm, src)?
     } else {
         let len = read_array_like_len(vm, src)?;
+        if !is_custom_ctor && len > u32::MAX as u64 {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
+        }
+        if vm.heap.max_heap_bytes != 0 {
+            let est_bytes = (len as usize).saturating_mul(std::mem::size_of::<Value>());
+            vm.ensure_heap_budget_or_oom(est_bytes)?;
+        }
         let n = len.min(MAX_DENSE_ARRAY_LEN as u64) as usize;
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(4096));
         for i in 0..n {
+            poll_array_loop(vm, i as u64)?;
+            if (i & 1023) == 1023 && vm.heap.max_heap_bytes != 0 {
+                vm.ensure_heap_budget_or_oom(
+                    out.len().saturating_mul(std::mem::size_of::<Value>()),
+                )?;
+            }
             out.push(get_array_like_elem(vm, src, i as u64)?);
+        }
+        if len > MAX_DENSE_ARRAY_LEN as u64 {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
         }
         out
     };
@@ -8241,7 +8500,23 @@ fn arr_shift(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
         return Ok(Value::UNDEFINED);
     }
     let first = get_array_like_elem(vm, o, 0)?;
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 1, len) {
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, o, k)? {
+                    let v = get_array_like_elem(vm, o, k)?;
+                    set_array_like_elem(vm, o, k - 1, v)?;
+                    delete_array_like_elem(vm, o, k)?;
+                }
+            }
+            delete_array_like_elem(vm, o, len - 1)?;
+            set_array_like_len(vm, o, len - 1)?;
+            return Ok(first);
+        }
+    }
     for k in 1..len {
+        poll_array_loop(vm, k)?;
         let to = k - 1;
         if has_array_like_elem(vm, o, k)? {
             let v = get_array_like_elem(vm, o, k)?;
@@ -8279,7 +8554,27 @@ fn arr_unshift(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         if len + arg_count > 9_007_199_254_740_991 {
             return Err(throw_error_kind(vm, "TypeError", "Array length exceeds 2^53 - 1"));
         }
-        for k in (0..len).rev() {
+        if len > MAX_DENSE_ARRAY_LEN as u64 {
+            if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+                for (iter, k) in present.into_iter().rev().enumerate() {
+                    poll_array_loop(vm, iter as u64)?;
+                    let to = k + arg_count;
+                    if has_array_like_elem(vm, o, k)? {
+                        let v = get_array_like_elem(vm, o, k)?;
+                        set_array_like_elem(vm, o, to, v)?;
+                        delete_array_like_elem(vm, o, k)?;
+                    }
+                }
+                for (j, &a) in args.iter().enumerate() {
+                    set_array_like_elem(vm, o, j as u64, a)?;
+                }
+                let new_len = len + arg_count;
+                set_array_like_len(vm, o, new_len)?;
+                return Ok(Value::from_number(new_len as f64));
+            }
+        }
+        for (iter, k) in (0..len).rev().enumerate() {
+            poll_array_loop(vm, iter as u64)?;
             let to = k + arg_count;
             if has_array_like_elem(vm, o, k)? {
                 let v = get_array_like_elem(vm, o, k)?;
@@ -8370,7 +8665,15 @@ fn is_default_array_species(vm: &mut Vm, val: Value) -> bool {
 
 /// ECMA-262 §10.4.2.3 `ArraySpeciesCreate(originalArray, length)`.
 fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Value, Value> {
-    let is_arr = is_real_array(vm, orig);
+    let is_arr = if let Some(oid) = orig.as_obj_id() {
+        if vm.heap.objects[oid as usize].kind == ObjKind::Proxy {
+            crate::proxy_reflect::proxy_is_array(vm, oid)?
+        } else {
+            is_real_array(vm, orig)
+        }
+    } else {
+        false
+    };
     if !is_arr {
         if length > MAX_DENSE_ARRAY_LEN as u64 {
             return Err(throw_error_kind(vm, "RangeError", "Invalid array length"));
@@ -8421,6 +8724,22 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
         return Err(throw_error_kind(vm, "TypeError", "Cannot define property on non-object"));
     };
     let obj = vm.heap.objects[oid as usize];
+    if obj.kind == ObjKind::Proxy {
+        let kv = Value::from_str_id(vm.heap.alloc_string(idx.to_string()));
+        let desc = vm.heap.alloc_plain_obj();
+        let a_w = vm.cached_atoms.writable;
+        let a_e = vm.cached_atoms.enumerable;
+        let a_c = vm.cached_atoms.configurable;
+        vm.heap.set_own_prop(desc, atoms::VALUE, val);
+        vm.heap.set_own_prop(desc, a_w, Value::TRUE);
+        vm.heap.set_own_prop(desc, a_e, Value::TRUE);
+        vm.heap.set_own_prop(desc, a_c, Value::TRUE);
+        let ok = crate::proxy_reflect::proxy_define_prop(vm, oid, kv, Value::from_obj_id(desc))?;
+        if !ok {
+            return Err(throw_error_kind(vm, "TypeError", "Proxy defineProperty returned false"));
+        }
+        return Ok(());
+    }
     // Fast path for normal mutable Array
     if obj.kind == ObjKind::Array
         && (obj.flags & (FLAG_IS_ITERATOR | FLAG_HAS_OWN_META | FLAG_NON_EXTENSIBLE | FLAG_SEALED | FLAG_FROZEN)) == 0
@@ -8498,6 +8817,85 @@ fn create_data_property_or_throw(vm: &mut Vm, target: Value, idx: u64, val: Valu
     Ok(())
 }
 
+/// Periodic interrupt / CPU timeout / fuel / OOM check for native array loops.
+/// Zero-overhead in unrestricted runs (single branch per 1024 iterations).
+#[inline(always)]
+fn poll_array_loop(vm: &mut Vm, iter: u64) -> Result<(), Value> {
+    if (iter & 1023) == 1023
+        && (vm.interrupt_word_fast() != 0
+            || vm.sandbox.config.timeout_ms.is_some()
+            || vm.sandbox.config.max_fuel.is_some()
+            || vm.heap.max_heap_bytes != 0)
+    {
+        vm.check_interrupt_or_budget(1024)?;
+    }
+    Ok(())
+}
+
+/// For huge sparse array-likes (`end - start > MAX_DENSE_ARRAY_LEN`) with NO `Proxy` anywhere
+/// along their prototype chain, collect all actually present numeric indices in `[start, end)`
+/// in ascending order so hole-skipping methods run in `O(actual_elements)` instead of `O(2^32)`.
+#[cold]
+#[inline(never)]
+fn collect_sparse_present_indices(
+    vm: &Vm,
+    val: Value,
+    start: u64,
+    end: u64,
+) -> Option<Vec<u64>> {
+    let oid = val.as_obj_id()?;
+    let mut present: Vec<u64> = Vec::new();
+    let mut cur = oid;
+    let mut depth = 0usize;
+    while cur != INVALID_OBJ && depth < 64 {
+        let co = vm.heap.objects[cur as usize];
+        if co.kind == ObjKind::Proxy {
+            return None;
+        }
+        if co.kind == ObjKind::Array && (co.flags & FLAG_IS_ITERATOR) == 0 {
+            let arr = &vm.heap.arrays[co.extra as usize];
+            let lo = (start as usize).min(arr.len());
+            let hi = (end.min(arr.len() as u64)) as usize;
+            if lo < hi {
+                for (i, &ev) in arr[lo..hi].iter().enumerate() {
+                    if ev != Value::EMPTY {
+                        present.push((lo + i) as u64);
+                    }
+                }
+            }
+        }
+        for &atom in &vm.heap.shapes.get(co.shape).prop_order {
+            let s = vm.interner.resolve(atom);
+            if !is_internal_key(s) {
+                if let Ok(k) = s.parse::<u64>() {
+                    if k >= start && k < end && k.to_string() == s {
+                        present.push(k);
+                    }
+                }
+            }
+        }
+        if !vm.heap.accessors.is_empty() {
+            for &(ao, atom) in vm.heap.accessors.keys() {
+                if ao == cur {
+                    let s = vm.interner.resolve(atom);
+                    if !is_internal_key(s) {
+                        if let Ok(k) = s.parse::<u64>() {
+                            if k >= start && k < end && k.to_string() == s {
+                                present.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = vm.heap.get_proto(cur);
+        depth += 1;
+    }
+    present.sort_unstable();
+    present.dedup();
+    Some(present)
+}
+
 /// Cold helper invoked ONLY when a dense array fast path encounters a hole (`Value::EMPTY`)
 /// or out-of-bounds index (array shrunk by callback) — preserves full prototype lookup semantics
 /// with zero overhead on truly dense arrays!
@@ -8532,7 +8930,9 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_array_species(vm, this) {
-        if let Some(aid) = fast_dense_array_ro(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
             let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
             let native_fast = if jit_target.is_none() {
                 resolve_native_hof_fast(vm, cb)
@@ -8864,7 +9264,15 @@ fn arr_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.map callback is not a function"));
     }
     let a = array_species_create(vm, o, len)?;
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(a);
+            }
+        }
+    }
     for i in 0..len {
+        poll_array_loop(vm, i)?;
         if has_array_like_elem(vm, o, i)? {
             let elem = get_array_like_elem(vm, o, i)?;
             let mapped = vm.call_value(cb, this_arg, &[elem, Value::from_number(i as f64), o])?;
@@ -8878,7 +9286,9 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_array_species(vm, this) {
-        if let Some(aid) = fast_dense_array_ro(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
             let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
             let native_fast = if jit_target.is_none() {
                 resolve_native_hof_fast(vm, cb)
@@ -9262,8 +9672,16 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.filter callback is not a function"));
     }
     let a = array_species_create(vm, o, 0)?;
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(a);
+            }
+        }
+    }
     let mut to = 0u64;
     for i in 0..len {
+        poll_array_loop(vm, i)?;
         if has_array_like_elem(vm, o, i)? {
             let elem = get_array_like_elem(vm, o, i)?;
             let keep = vm.call_value(cb, this_arg, &[elem, Value::from_number(i as f64), o])?;
@@ -9278,7 +9696,9 @@ fn arr_filter(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 
 fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_info = resolve_jit_chunk(vm, cb);
         if jit_info.is_none() && !is_callable(vm, cb) {
@@ -9442,12 +9862,24 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     if !is_callable(vm, cb) {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.reduce callback is not a function"));
     }
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return if args.len() >= 2 {
+                    Ok(args[1])
+                } else {
+                    Err(throw_error_kind(vm, "TypeError", "Reduce of empty array with no initial value"))
+                };
+            }
+        }
+    }
     let (mut acc, mut k) = if args.len() >= 2 {
         (args[1], 0u64)
     } else {
         let mut idx = 0u64;
         let mut found = None;
         while idx < len {
+            poll_array_loop(vm, idx)?;
             if has_array_like_elem(vm, o, idx)? {
                 found = Some(get_array_like_elem(vm, o, idx)?);
                 idx += 1;
@@ -9461,6 +9893,7 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         }
     };
     while k < len {
+        poll_array_loop(vm, k)?;
         if has_array_like_elem(vm, o, k)? {
             let elem = get_array_like_elem(vm, o, k)?;
             acc = vm.call_value(cb, Value::UNDEFINED, &[acc, elem, Value::from_number(k as f64), o])?;
@@ -9473,7 +9906,9 @@ fn arr_reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         if jit_target.is_none() && !is_callable(vm, cb) {
@@ -9650,7 +10085,15 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     if !is_callable(vm, cb) {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.forEach callback is not a function"));
     }
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(Value::UNDEFINED);
+            }
+        }
+    }
     for i in 0..len {
+        poll_array_loop(vm, i)?;
         if has_array_like_elem(vm, o, i)? {
             let elem = get_array_like_elem(vm, o, i)?;
             vm.call_value(cb, this_arg, &[elem, Value::from_number(i as f64), o])?;
@@ -9661,7 +10104,9 @@ fn arr_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 
 fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         if !is_callable(vm, cb) {
             return Err(throw_error_kind(vm, "TypeError", "Array.prototype.reduceRight callback is not a function"));
@@ -9707,13 +10152,27 @@ fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     if !is_callable(vm, cb) {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.reduceRight callback is not a function"));
     }
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return if args.len() >= 2 {
+                    Ok(args[1])
+                } else {
+                    Err(throw_error_kind(vm, "TypeError", "Reduce of empty array with no initial value"))
+                };
+            }
+        }
+    }
     let (mut acc, mut rem) = if args.len() >= 2 {
         (args[1], len)
     } else {
         let mut k = len;
         let mut found = None;
+        let mut iter = 0u64;
         while k > 0 {
             k -= 1;
+            poll_array_loop(vm, iter)?;
+            iter += 1;
             if has_array_like_elem(vm, o, k)? {
                 found = Some(get_array_like_elem(vm, o, k)?);
                 break;
@@ -9724,8 +10183,11 @@ fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             None => return Err(throw_error_kind(vm, "TypeError", "Reduce of empty array with no initial value")),
         }
     };
+    let mut iter = 0u64;
     while rem > 0 {
         rem -= 1;
+        poll_array_loop(vm, iter)?;
+        iter += 1;
         if has_array_like_elem(vm, o, rem)? {
             let elem = get_array_like_elem(vm, o, rem)?;
             acc = vm.call_value(cb, Value::UNDEFINED, &[acc, elem, Value::from_number(rem as f64), o])?;
@@ -9737,7 +10199,9 @@ fn arr_reduce_right(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
 fn arr_find(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         let native_fast = if jit_target.is_none() {
@@ -9910,7 +10374,9 @@ fn arr_find(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 fn arr_find_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         let native_fast = if jit_target.is_none() {
@@ -10083,7 +10549,9 @@ fn arr_find_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
 fn arr_find_last(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         if jit_target.is_none() && !is_callable(vm, cb) {
@@ -10225,7 +10693,9 @@ fn arr_find_last(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
 fn arr_find_last_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         if jit_target.is_none() && !is_callable(vm, cb) {
@@ -10367,7 +10837,9 @@ fn arr_find_last_index(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value
 fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         let native_fast = if jit_target.is_none() {
@@ -10574,7 +11046,15 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if !is_callable(vm, cb) {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.some callback is not a function"));
     }
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(Value::FALSE);
+            }
+        }
+    }
     for i in 0..len {
+        poll_array_loop(vm, i)?;
         if has_array_like_elem(vm, o, i)? {
             let elem = get_array_like_elem(vm, o, i)?;
             let ok = vm.call_value(cb, this_arg, &[elem, Value::from_number(i as f64), o])?;
@@ -10589,7 +11069,9 @@ fn arr_some(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
 fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len();
         let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
         let native_fast = if jit_target.is_none() {
@@ -10796,7 +11278,15 @@ fn arr_every(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if !is_callable(vm, cb) {
         return Err(throw_error_kind(vm, "TypeError", "Array.prototype.every callback is not a function"));
     }
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(Value::TRUE);
+            }
+        }
+    }
     for i in 0..len {
+        poll_array_loop(vm, i)?;
         if has_array_like_elem(vm, o, i)? {
             let elem = get_array_like_elem(vm, o, i)?;
             let ok = vm.call_value(cb, this_arg, &[elem, Value::from_number(i as f64), o])?;
@@ -10816,7 +11306,9 @@ fn same_value_zero(vm: &Vm, a: Value, b: Value) -> bool {
 
 fn arr_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let needle = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len() as u64;
         if len == 0 {
             return Ok(Value::FALSE);
@@ -10864,7 +11356,38 @@ fn arr_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     } else {
         (n as u64).min(len)
     };
+    if len.saturating_sub(start) > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, start, len) {
+            if present.is_empty() {
+                return Ok(Value::from_bool(needle.is_undefined()));
+            }
+            if needle.is_undefined() && (present.len() as u64) < len - start {
+                // Check any present indices strictly before the first hole (in case a getter throws)
+                let mut expected = start;
+                for &k in &present {
+                    if k > expected {
+                        return Ok(Value::TRUE);
+                    }
+                    let e = get_array_like_elem(vm, o, k)?;
+                    if same_value_zero(vm, e, needle) {
+                        return Ok(Value::TRUE);
+                    }
+                    expected = k + 1;
+                }
+                return Ok(Value::TRUE);
+            }
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                let e = get_array_like_elem(vm, o, k)?;
+                if same_value_zero(vm, e, needle) {
+                    return Ok(Value::TRUE);
+                }
+            }
+            return Ok(Value::FALSE);
+        }
+    }
     for k in start..len {
+        poll_array_loop(vm, k - start)?;
         let e = get_array_like_elem(vm, o, k)?;
         if same_value_zero(vm, e, needle) {
             return Ok(Value::TRUE);
@@ -10875,7 +11398,9 @@ fn arr_includes(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 
 fn arr_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let needle = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len() as u64;
         if len == 0 {
             return Ok(Value::from_int(-1));
@@ -10924,7 +11449,22 @@ fn arr_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     } else {
         n as u64
     };
+    if len.saturating_sub(start) > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, start, len) {
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, o, k)? {
+                    let e = get_array_like_elem(vm, o, k)?;
+                    if vm.strict_eq(e, needle) {
+                        return Ok(Value::from_number(k as f64));
+                    }
+                }
+            }
+            return Ok(Value::from_int(-1));
+        }
+    }
     for k in start..len {
+        poll_array_loop(vm, k - start)?;
         if has_array_like_elem(vm, o, k)? {
             let e = get_array_like_elem(vm, o, k)?;
             if vm.strict_eq(e, needle) {
@@ -10937,7 +11477,9 @@ fn arr_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
 
 fn arr_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let needle = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len() as u64;
         if len == 0 {
             return Ok(Value::from_int(-1));
@@ -11012,7 +11554,22 @@ fn arr_last_index_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     if k < 0.0 {
         return Ok(Value::from_int(-1));
     }
-    for i in (0..=(k as u64)).rev() {
+    if (k as u64) > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, (k as u64).saturating_add(1)) {
+            for (iter, i) in present.into_iter().rev().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, o, i)? {
+                    let e = get_array_like_elem(vm, o, i)?;
+                    if vm.strict_eq(e, needle) {
+                        return Ok(Value::from_number(i as f64));
+                    }
+                }
+            }
+            return Ok(Value::from_int(-1));
+        }
+    }
+    for (iter, i) in (0..=(k as u64)).rev().enumerate() {
+        poll_array_loop(vm, iter as u64)?;
         if has_array_like_elem(vm, o, i)? {
             let e = get_array_like_elem(vm, o, i)?;
             if vm.strict_eq(e, needle) {
@@ -11100,7 +11657,9 @@ pub(crate) fn arr_slice_fast_jit(
 
 fn arr_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if is_default_array_species(vm, this) {
-        if let Some(aid) = fast_dense_array_ro(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
             let len = vm.heap.arrays[aid].len() as u64;
             let mut ran_user_code = false;
             let start = match args.first().copied() {
@@ -11191,8 +11750,22 @@ fn arr_slice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     };
     let count = end.saturating_sub(start);
     let a = array_species_create(vm, o, count)?;
+    if count > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, start, end) {
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, o, k)? {
+                    let v = get_array_like_elem(vm, o, k)?;
+                    create_data_property_or_throw(vm, a, k - start, v)?;
+                }
+            }
+            set_array_like_len(vm, a, count)?;
+            return Ok(a);
+        }
+    }
     let mut n = 0u64;
     for k in start..end {
+        poll_array_loop(vm, n)?;
         if has_array_like_elem(vm, o, k)? {
             let v = get_array_like_elem(vm, o, k)?;
             create_data_property_or_throw(vm, a, n, v)?;
@@ -11275,16 +11848,65 @@ fn arr_splice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         return Err(throw_error_kind(vm, "TypeError", "Array length exceeds 2^53 - 1"));
     }
     let a = array_species_create(vm, o, actual_delete_count)?;
-    for k in 0..actual_delete_count {
-        let from = actual_start + k;
-        if has_array_like_elem(vm, o, from)? {
-            let v = get_array_like_elem(vm, o, from)?;
-            create_data_property_or_throw(vm, a, k, v)?;
+    if actual_delete_count > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, actual_start, actual_start + actual_delete_count) {
+            for (iter, from) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, o, from)? {
+                    let v = get_array_like_elem(vm, o, from)?;
+                    create_data_property_or_throw(vm, a, from - actual_start, v)?;
+                }
+            }
+        } else {
+            for k in 0..actual_delete_count {
+                poll_array_loop(vm, k)?;
+                let from = actual_start + k;
+                if has_array_like_elem(vm, o, from)? {
+                    let v = get_array_like_elem(vm, o, from)?;
+                    create_data_property_or_throw(vm, a, k, v)?;
+                }
+            }
+        }
+    } else {
+        for k in 0..actual_delete_count {
+            poll_array_loop(vm, k)?;
+            let from = actual_start + k;
+            if has_array_like_elem(vm, o, from)? {
+                let v = get_array_like_elem(vm, o, from)?;
+                create_data_property_or_throw(vm, a, k, v)?;
+            }
         }
     }
     set_array_like_len(vm, a, actual_delete_count)?;
+    let tail_count = len - actual_delete_count - actual_start;
     if insert_count < actual_delete_count {
+        if tail_count > MAX_DENSE_ARRAY_LEN as u64 || (actual_delete_count - insert_count) > MAX_DENSE_ARRAY_LEN as u64 {
+            if let Some(present) = collect_sparse_present_indices(vm, o, actual_start, len) {
+                let mut shifted: Vec<(u64, Value)> = Vec::new();
+                for (iter, idx) in present.iter().copied().enumerate() {
+                    poll_array_loop(vm, iter as u64)?;
+                    if idx >= actual_start + actual_delete_count && has_array_like_elem(vm, o, idx)? {
+                        let v = get_array_like_elem(vm, o, idx)?;
+                        shifted.push((idx - actual_delete_count + insert_count, v));
+                    }
+                }
+                for (iter, idx) in present.into_iter().enumerate() {
+                    poll_array_loop(vm, iter as u64)?;
+                    delete_array_like_elem(vm, o, idx)?;
+                }
+                for (iter, (to, v)) in shifted.into_iter().enumerate() {
+                    poll_array_loop(vm, iter as u64)?;
+                    set_array_like_elem(vm, o, to, v)?;
+                }
+                for (i, &val) in insert.iter().enumerate() {
+                    set_array_like_elem(vm, o, actual_start + i as u64, val)?;
+                }
+                set_array_like_len(vm, o, len - actual_delete_count + insert_count)?;
+                return Ok(a);
+            }
+        }
         for k in actual_start..(len - actual_delete_count) {
+            poll_array_loop(vm, k - actual_start)?;
             let from = k + actual_delete_count;
             let to = k + insert_count;
             if has_array_like_elem(vm, o, from)? {
@@ -11294,11 +11916,31 @@ fn arr_splice(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                 delete_array_like_elem(vm, o, to)?;
             }
         }
-        for k in ((len - actual_delete_count + insert_count)..len).rev() {
+        for (iter, k) in ((len - actual_delete_count + insert_count)..len).rev().enumerate() {
+            poll_array_loop(vm, iter as u64)?;
             delete_array_like_elem(vm, o, k)?;
         }
     } else if insert_count > actual_delete_count {
-        for k in (actual_start..(len - actual_delete_count)).rev() {
+        if tail_count > MAX_DENSE_ARRAY_LEN as u64 {
+            if let Some(present) = collect_sparse_present_indices(vm, o, actual_start + actual_delete_count, len) {
+                for (iter, from) in present.into_iter().rev().enumerate() {
+                    poll_array_loop(vm, iter as u64)?;
+                    let to = from - actual_delete_count + insert_count;
+                    if has_array_like_elem(vm, o, from)? {
+                        let v = get_array_like_elem(vm, o, from)?;
+                        set_array_like_elem(vm, o, to, v)?;
+                        delete_array_like_elem(vm, o, from)?;
+                    }
+                }
+                for (i, &val) in insert.iter().enumerate() {
+                    set_array_like_elem(vm, o, actual_start + i as u64, val)?;
+                }
+                set_array_like_len(vm, o, len - actual_delete_count + insert_count)?;
+                return Ok(a);
+            }
+        }
+        for (iter, k) in (actual_start..(len - actual_delete_count)).rev().enumerate() {
+            poll_array_loop(vm, iter as u64)?;
             let from = k + actual_delete_count;
             let to = k + insert_count;
             if has_array_like_elem(vm, o, from)? {
@@ -11338,7 +11980,9 @@ fn arr_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
     // dense array without `@@isConcatSpreadable`, or a non-Array non-Proxy object without
     // `@@isConcatSpreadable` (e.g. `n = Object.freeze(n.concat(tagObj))` in `yaml`).
     if is_default_array_species(vm, this) {
-        if let Some(aid) = fast_dense_array_ro(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
             let sym_atom = sym_key_atom(vm, SYM_IS_CONCAT_SPREADABLE);
             let this_oid = this.as_obj_id().unwrap();
             let obj_proto = vm.heap.object_proto;
@@ -11501,7 +12145,9 @@ fn arr_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
 }
 
 fn arr_join(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let sep_arg = args.first().copied();
         let sep_fast: Option<Option<u32>> = match sep_arg {
             None => Some(None),
@@ -11798,14 +12444,69 @@ fn arr_join(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
         _ => ",".to_owned(),
     };
+    if len > 1 && !sep.is_empty() {
+        let min_bytes = (len - 1).saturating_mul(sep.len() as u64);
+        let max_str = if vm.heap.max_string_bytes != 0 {
+            vm.heap.max_string_bytes as u64
+        } else {
+            256 * 1024 * 1024
+        };
+        if vm.heap.max_heap_bytes != 0 && min_bytes > vm.heap.max_heap_bytes as u64 {
+            vm.ensure_heap_budget_or_oom(min_bytes.min(usize::MAX as u64) as usize)?;
+        }
+        if min_bytes > max_str {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+        }
+        if vm.heap.max_heap_bytes != 0 {
+            vm.ensure_heap_budget_or_oom(min_bytes as usize)?;
+        }
+    }
+    if sep.is_empty() && len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            let mut out = String::new();
+            let max_str = if vm.heap.max_string_bytes != 0 {
+                vm.heap.max_string_bytes
+            } else {
+                256 * 1024 * 1024
+            };
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                let e = get_array_like_elem(vm, o, k)?;
+                if !e.is_nullish() && e != Value::EMPTY && e != o {
+                    let part = to_string_checked(vm, e)?;
+                    if out.len().saturating_add(part.len()) > max_str {
+                        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+                    }
+                    out.push_str(&part);
+                }
+            }
+            return Ok(Value::from_str_id(vm.heap.alloc_string(out)));
+        }
+    }
     let mut out = String::new();
+    let max_str = if vm.heap.max_string_bytes != 0 {
+        vm.heap.max_string_bytes
+    } else {
+        256 * 1024 * 1024
+    };
     for k in 0..len {
+        poll_array_loop(vm, k)?;
         if k > 0 {
+            if out.len().saturating_add(sep.len()) > max_str {
+                return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+            }
             out.push_str(&sep);
         }
         let e = get_array_like_elem(vm, o, k)?;
         if !e.is_nullish() && e != Value::EMPTY && e != o {
-            out.push_str(&to_string_checked(vm, e)?);
+            let part = to_string_checked(vm, e)?;
+            if out.len().saturating_add(part.len()) > max_str {
+                return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+            }
+            out.push_str(&part);
+        }
+        if (k & 1023) == 1023 && vm.heap.max_heap_bytes != 0 {
+            vm.ensure_heap_budget_or_oom(out.len())?;
         }
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
@@ -11825,9 +12526,24 @@ fn arr_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
 fn arr_to_locale_string(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = box_primitive_obj(vm, this)?;
     let len = read_array_like_len(vm, o)?;
+    if len > 1 {
+        let min_bytes = len - 1;
+        let max_str = if vm.heap.max_string_bytes != 0 {
+            vm.heap.max_string_bytes as u64
+        } else {
+            256 * 1024 * 1024
+        };
+        if vm.heap.max_heap_bytes != 0 && min_bytes > vm.heap.max_heap_bytes as u64 {
+            vm.ensure_heap_budget_or_oom(min_bytes.min(usize::MAX as u64) as usize)?;
+        }
+        if min_bytes > max_str {
+            return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+        }
+    }
     let a_tls = vm.interner.intern("toLocaleString");
     let mut out = String::new();
     for k in 0..len {
+        poll_array_loop(vm, k)?;
         if k > 0 {
             out.push(',');
         }
@@ -11854,7 +12570,45 @@ fn arr_reverse(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value
     let o = box_primitive_obj(vm, this)?;
     let len = read_array_like_len(vm, o)?;
     let middle = len / 2;
+    if middle > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            let mut lowers: Vec<u64> = Vec::with_capacity(present.len());
+            for k in present {
+                let lo = k.min(len - 1 - k);
+                if lo < middle {
+                    lowers.push(lo);
+                }
+            }
+            lowers.sort_unstable();
+            lowers.dedup();
+            for (iter, lower) in lowers.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                let upper = len - lower - 1;
+                let lower_exists = has_array_like_elem(vm, o, lower)?;
+                let lower_val = if lower_exists { get_array_like_elem(vm, o, lower)? } else { Value::UNDEFINED };
+                let upper_exists = has_array_like_elem(vm, o, upper)?;
+                let upper_val = if upper_exists { get_array_like_elem(vm, o, upper)? } else { Value::UNDEFINED };
+                match (lower_exists, upper_exists) {
+                    (true, true) => {
+                        set_array_like_elem(vm, o, lower, upper_val)?;
+                        set_array_like_elem(vm, o, upper, lower_val)?;
+                    }
+                    (false, true) => {
+                        set_array_like_elem(vm, o, lower, upper_val)?;
+                        delete_array_like_elem(vm, o, upper)?;
+                    }
+                    (true, false) => {
+                        delete_array_like_elem(vm, o, lower)?;
+                        set_array_like_elem(vm, o, upper, lower_val)?;
+                    }
+                    (false, false) => {}
+                }
+            }
+            return Ok(o);
+        }
+    }
     for lower in 0..middle {
+        poll_array_loop(vm, lower)?;
         let upper = len - lower - 1;
         let lower_exists = has_array_like_elem(vm, o, lower)?;
         let lower_val = if lower_exists { get_array_like_elem(vm, o, lower)? } else { Value::UNDEFINED };
@@ -13094,22 +13848,42 @@ fn sort_defined_values_with_scratch(
             })?;
         }
     } else {
-        // Default lexicographic string sort (ECMA-262): fast path when all elements are strings
+        // Default lexicographic UTF-16 code-unit string sort (ECMA-262) with cooperative
+        // interrupt/timeout polling so adversarial large-string sorts respect sandbox timeouts.
         if defined.iter().all(|v| v.is_str()) {
-            defined.sort_by(|a, b| {
+            let mut cmp_ticks = 0u32;
+            timsort_with_cmp(vm, defined.as_mut_slice(), 0, scratch, &mut |vm, a, b| {
+                cmp_ticks = cmp_ticks.wrapping_add(1);
+                if (cmp_ticks & 1023) == 0 && vm.interrupt_word_fast() != 0 {
+                    vm.poll_budget_tick_cold()?;
+                }
                 let sa = vm.heap.str_ref(a.as_str_id().unwrap());
                 let sb = vm.heap.str_ref(b.as_str_id().unwrap());
-                sa.cmp(sb)
-            });
+                Ok(crate::vm::cmp_str_utf16(sa, sb).is_le())
+            })?;
             return Ok(());
         }
         let mut keyed: Vec<(String, Value)> = Vec::with_capacity(n);
-        for v in defined.drain(..) {
+        for (idx, v) in defined.drain(..).enumerate() {
+            if (idx & 255) == 0 && vm.interrupt_word_fast() != 0 {
+                vm.poll_budget_tick_cold()?;
+            }
             let s = to_string_checked(vm, v)?;
             keyed.push((s, v));
         }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        defined.extend(keyed.into_iter().map(|(_, v)| v));
+        // Sort index permutation via `timsort_with_cmp` so interrupt/timeout checks fire cleanly!
+        let mut indices: Vec<Value> = (0..keyed.len()).map(|i| Value::from_int(i as i32)).collect();
+        let mut cmp_ticks = 0u32;
+        timsort_with_cmp(vm, indices.as_mut_slice(), 0, scratch, &mut |vm, a, b| {
+            cmp_ticks = cmp_ticks.wrapping_add(1);
+            if (cmp_ticks & 1023) == 0 && vm.interrupt_word_fast() != 0 {
+                vm.poll_budget_tick_cold()?;
+            }
+            let ia = a.as_int_unchecked() as usize;
+            let ib = b.as_int_unchecked() as usize;
+            Ok(crate::vm::cmp_str_utf16(&keyed[ia].0, &keyed[ib].0).is_le())
+        })?;
+        defined.extend(indices.into_iter().map(|idx| keyed[idx.as_int_unchecked() as usize].1));
     }
     Ok(())
 }
@@ -13246,7 +14020,34 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = box_primitive_obj(vm, this)?;
     let len = read_array_like_len(vm, o)?;
     let mut items = Vec::new();
+    let sparse_present = if len > MAX_DENSE_ARRAY_LEN as u64 {
+        collect_sparse_present_indices(vm, o, 0, len)
+    } else {
+        None
+    };
+    if let Some(present) = sparse_present {
+        for (iter, k) in present.iter().copied().enumerate() {
+            poll_array_loop(vm, iter as u64)?;
+            if has_array_like_elem(vm, o, k)? {
+                items.push(get_array_like_elem(vm, o, k)?);
+            }
+        }
+        sort_values(vm, &mut items, cmp)?;
+        let item_count = items.len() as u64;
+        for (j, v) in items.into_iter().enumerate() {
+            poll_array_loop(vm, j as u64)?;
+            set_array_like_elem(vm, o, j as u64, v)?;
+        }
+        for (iter, k) in present.into_iter().enumerate() {
+            poll_array_loop(vm, iter as u64)?;
+            if k >= item_count {
+                delete_array_like_elem(vm, o, k)?;
+            }
+        }
+        return Ok(o);
+    }
     for k in 0..len {
+        poll_array_loop(vm, k)?;
         if has_array_like_elem(vm, o, k)? {
             items.push(get_array_like_elem(vm, o, k)?);
         }
@@ -13254,9 +14055,11 @@ fn arr_sort(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     sort_values(vm, &mut items, cmp)?;
     let item_count = items.len() as u64;
     for (j, v) in items.into_iter().enumerate() {
+        poll_array_loop(vm, j as u64)?;
         set_array_like_elem(vm, o, j as u64, v)?;
     }
     for j in item_count..len {
+        poll_array_loop(vm, j - item_count)?;
         delete_array_like_elem(vm, o, j)?;
     }
     Ok(o)
@@ -13273,7 +14076,9 @@ fn arr_to_sorted(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
             ));
         }
     }
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let total = vm.heap.arrays[aid].len();
         let mut defined = Vec::with_capacity(total);
         let mut undef_count = 0usize;
@@ -13320,7 +14125,9 @@ fn to_relative_index(n: f64, len: usize) -> usize {
 }
 
 fn arr_to_spliced(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len() as u64;
         let actual_start = match args.first().copied() {
             Some(v) => to_relative_index_checked(vm, v, len)? as usize,
@@ -13464,12 +14271,37 @@ fn arr_copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
         _ => len,
     };
     let mut count = fin.saturating_sub(from).min(len.saturating_sub(to));
+    if count > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            let mut src_vals: Vec<(u64, Value)> = Vec::new();
+            for (iter, k) in present.iter().copied().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if k >= from && k < from + count && has_array_like_elem(vm, o, k)? {
+                    src_vals.push((to + (k - from), get_array_like_elem(vm, o, k)?));
+                }
+            }
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if k >= to && k < to + count {
+                    delete_array_like_elem(vm, o, k)?;
+                }
+            }
+            for (iter, (dst, v)) in src_vals.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                set_array_like_elem(vm, o, dst, v)?;
+            }
+            return Ok(o);
+        }
+    }
     let forward = !(from < to && to < from + count);
     if !forward && count > 0 {
         from += count - 1;
         to += count - 1;
     }
+    let mut iter = 0u64;
     while count > 0 {
+        poll_array_loop(vm, iter)?;
+        iter += 1;
         if has_array_like_elem(vm, o, from)? {
             let v = get_array_like_elem(vm, o, from)?;
             set_array_like_elem(vm, o, to, v)?;
@@ -13491,7 +14323,9 @@ fn arr_copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn arr_to_reversed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let mut out: Vec<Value> = vm.heap.arrays[aid]
             .iter()
             .map(|&v| if v == Value::EMPTY { Value::UNDEFINED } else { v })
@@ -13529,7 +14363,9 @@ fn arr_with(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     }
     let replace_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let actual_idx = actual as usize;
-    if let Some(aid) = fast_dense_array_ro(vm, o) {
+    if let Some(aid) = fast_dense_array_ro(vm, o)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[o.as_obj_id().unwrap() as usize].shape))
+    {
         let mut out: Vec<Value> = vm.heap.arrays[aid]
             .iter()
             .map(|&v| if v == Value::EMPTY { Value::UNDEFINED } else { v })
@@ -13612,7 +14448,29 @@ fn flatten_into_array(
     depth: usize,
     target_idx: &mut u64,
 ) -> Result<(), Value> {
+    if source_len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, source, 0, source_len) {
+            for (iter, k) in present.into_iter().enumerate() {
+                poll_array_loop(vm, iter as u64)?;
+                if has_array_like_elem(vm, source, k)? {
+                    let e = get_array_like_elem(vm, source, k)?;
+                    if depth > 0 && is_real_array(vm, e) {
+                        let sub_len = read_array_like_len(vm, e)?;
+                        flatten_into_array(vm, target, e, sub_len, *target_idx, depth - 1, target_idx)?;
+                    } else {
+                        if *target_idx >= 9_007_199_254_740_991 {
+                            return Err(throw_error_kind(vm, "TypeError", "Array length exceeds 2^53 - 1"));
+                        }
+                        create_data_property_or_throw(vm, target, *target_idx, e)?;
+                        *target_idx += 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
     for k in 0..source_len {
+        poll_array_loop(vm, k)?;
         if has_array_like_elem(vm, source, k)? {
             let e = get_array_like_elem(vm, source, k)?;
             if depth > 0 && is_real_array(vm, e) {
@@ -13634,7 +14492,9 @@ fn arr_flat_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if is_default_array_species(vm, this) {
-        if let Some(aid) = fast_dense_array_ro(vm, this) {
+        if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
             let jit_target = resolve_jit_hof_target(vm, cb, this_arg);
             if jit_target.is_none() && !is_callable(vm, cb) {
                 return Err(throw_error_kind(
@@ -13782,8 +14642,16 @@ fn arr_flat_map(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let a = array_species_create(vm, o, 0)?;
+    if len > MAX_DENSE_ARRAY_LEN as u64 {
+        if let Some(present) = collect_sparse_present_indices(vm, o, 0, len) {
+            if present.is_empty() {
+                return Ok(a);
+            }
+        }
+    }
     let mut target_idx = 0u64;
     for k in 0..len {
+        poll_array_loop(vm, k)?;
         if has_array_like_elem(vm, o, k)? {
             let elem = get_array_like_elem(vm, o, k)?;
             let mapped = vm.call_value(cb, this_arg, &[elem, Value::from_number(k as f64), o])?;
@@ -13841,14 +14709,29 @@ fn arr_fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         Some(v) if !v.is_undefined() => to_relative_index_checked(vm, v, len)?,
         _ => len,
     };
+    if end > start && vm.heap.max_heap_bytes != 0 {
+        let count = end - start;
+        if count > MAX_DENSE_ARRAY_LEN as u64 {
+            if let Some(oid) = o.as_obj_id() {
+                if vm.heap.objects[oid as usize].kind == ObjKind::Array {
+                    let est_bytes = (count.min(usize::MAX as u64) as usize)
+                        .saturating_mul(std::mem::size_of::<Value>());
+                    vm.ensure_heap_budget_or_oom(est_bytes)?;
+                }
+            }
+        }
+    }
     for k in start..end {
+        poll_array_loop(vm, k - start)?;
         set_array_like_elem(vm, o, k, val)?;
     }
     Ok(o)
 }
 
 fn arr_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    if let Some(aid) = fast_dense_array_ro(vm, this) {
+    if let Some(aid) = fast_dense_array_ro(vm, this)
+        .filter(|_| vm.is_array_oob_clean(vm.heap.objects[this.as_obj_id().unwrap() as usize].shape))
+    {
         let len = vm.heap.arrays[aid].len() as i64;
         let rel = to_integer_or_infinity(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
         if !rel.is_finite() {
@@ -13930,7 +14813,7 @@ fn string_from_char_code(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Va
     for &a in args {
         let n = to_number_checked(vm, a)?;
         let code = (Value::to_i32_from_f64(n) as u32) & 0xFFFF;
-        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+        kodra_ast::wtf16::push_utf16_unit(&mut out, code as u16);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -13946,7 +14829,7 @@ fn string_from_code_point(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<V
             return Err(throw_error_kind(vm, "RangeError", format!("Invalid code point {n}")));
         }
         let cp = n as u32;
-        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        kodra_ast::wtf16::push_code_point(&mut out, cp);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -14230,559 +15113,6 @@ fn str_locale_compare(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value,
     Ok(Value::from_int(res))
 }
 
-/// Canonical Combining Class (CCC) for common Latin/Unicode diacritical marks.
-#[inline]
-fn combining_class(c: char) -> u8 {
-    match c {
-        '\u{0327}' | '\u{0328}' => 202, // cedilla, ogonek
-        '\u{0316}'..='\u{0319}' | '\u{031C}'..='\u{0320}' | '\u{0323}'..='\u{0326}'
-        | '\u{0329}'..='\u{0333}' => 220, // marks below
-        '\u{0300}'..='\u{0314}' | '\u{033D}'..='\u{0344}' | '\u{0346}' | '\u{034A}'..='\u{034C}'
-        | '\u{0350}'..='\u{0352}' => 230, // marks above (grave, acute, circumflex, tilde, macron, breve, dot, diaeresis, ring, caron, etc.)
-        _ => 0,
-    }
-}
-
-/// Canonical (NFD) decomposition for Latin-1 Supplement (`U+00C0..=U+00FF`) & Latin Extended-A (`U+0100..=U+017F`).
-#[inline]
-fn decompose_canonical_latin(c: char) -> Option<(char, char)> {
-    Some(match c {
-        // Latin-1 Supplement uppercase
-        '\u{00C0}' => ('A', '\u{0300}'), // À
-        '\u{00C1}' => ('A', '\u{0301}'), // Á
-        '\u{00C2}' => ('A', '\u{0302}'), // Â
-        '\u{00C3}' => ('A', '\u{0303}'), // Ã
-        '\u{00C4}' => ('A', '\u{0308}'), // Ä
-        '\u{00C5}' => ('A', '\u{030A}'), // Å
-        '\u{00C7}' => ('C', '\u{0327}'), // Ç
-        '\u{00C8}' => ('E', '\u{0300}'), // È
-        '\u{00C9}' => ('E', '\u{0301}'), // É
-        '\u{00CA}' => ('E', '\u{0302}'), // Ê
-        '\u{00CB}' => ('E', '\u{0308}'), // Ë
-        '\u{00CC}' => ('I', '\u{0300}'), // Ì
-        '\u{00CD}' => ('I', '\u{0301}'), // Í
-        '\u{00CE}' => ('I', '\u{0302}'), // Î
-        '\u{00CF}' => ('I', '\u{0308}'), // Ï
-        '\u{00D1}' => ('N', '\u{0303}'), // Ñ
-        '\u{00D2}' => ('O', '\u{0300}'), // Ò
-        '\u{00D3}' => ('O', '\u{0301}'), // Ó
-        '\u{00D4}' => ('O', '\u{0302}'), // Ô
-        '\u{00D5}' => ('O', '\u{0303}'), // Õ
-        '\u{00D6}' => ('O', '\u{0308}'), // Ö
-        '\u{00D9}' => ('U', '\u{0300}'), // Ù
-        '\u{00DA}' => ('U', '\u{0301}'), // Ú
-        '\u{00DB}' => ('U', '\u{0302}'), // Û
-        '\u{00DC}' => ('U', '\u{0308}'), // Ü
-        '\u{00DD}' => ('Y', '\u{0301}'), // Ý
-        // Latin-1 Supplement lowercase
-        '\u{00E0}' => ('a', '\u{0300}'), // à
-        '\u{00E1}' => ('a', '\u{0301}'), // á
-        '\u{00E2}' => ('a', '\u{0302}'), // â
-        '\u{00E3}' => ('a', '\u{0303}'), // ã
-        '\u{00E4}' => ('a', '\u{0308}'), // ä
-        '\u{00E5}' => ('a', '\u{030A}'), // å
-        '\u{00E7}' => ('c', '\u{0327}'), // ç
-        '\u{00E8}' => ('e', '\u{0300}'), // è
-        '\u{00E9}' => ('e', '\u{0301}'), // é
-        '\u{00EA}' => ('e', '\u{0302}'), // ê
-        '\u{00EB}' => ('e', '\u{0308}'), // ë
-        '\u{00EC}' => ('i', '\u{0300}'), // ì
-        '\u{00ED}' => ('i', '\u{0301}'), // í
-        '\u{00EE}' => ('i', '\u{0302}'), // î
-        '\u{00EF}' => ('i', '\u{0308}'), // ï
-        '\u{00F1}' => ('n', '\u{0303}'), // ñ
-        '\u{00F2}' => ('o', '\u{0300}'), // ò
-        '\u{00F3}' => ('o', '\u{0301}'), // ó
-        '\u{00F4}' => ('o', '\u{0302}'), // ô
-        '\u{00F5}' => ('o', '\u{0303}'), // õ
-        '\u{00F6}' => ('o', '\u{0308}'), // ö
-        '\u{00F9}' => ('u', '\u{0300}'), // ù
-        '\u{00FA}' => ('u', '\u{0301}'), // ú
-        '\u{00FB}' => ('u', '\u{0302}'), // û
-        '\u{00FC}' => ('u', '\u{0308}'), // ü
-        '\u{00FD}' => ('y', '\u{0301}'), // ý
-        '\u{00FF}' => ('y', '\u{0308}'), // ÿ
-        // Latin Extended-A
-        '\u{0100}' => ('A', '\u{0304}'),
-        '\u{0101}' => ('a', '\u{0304}'),
-        '\u{0102}' => ('A', '\u{0306}'),
-        '\u{0103}' => ('a', '\u{0306}'),
-        '\u{0104}' => ('A', '\u{0328}'),
-        '\u{0105}' => ('a', '\u{0328}'),
-        '\u{0106}' => ('C', '\u{0301}'),
-        '\u{0107}' => ('c', '\u{0301}'),
-        '\u{0108}' => ('C', '\u{0302}'),
-        '\u{0109}' => ('c', '\u{0302}'),
-        '\u{010A}' => ('C', '\u{0307}'),
-        '\u{010B}' => ('c', '\u{0307}'),
-        '\u{010C}' => ('C', '\u{030C}'),
-        '\u{010D}' => ('c', '\u{030C}'),
-        '\u{010E}' => ('D', '\u{030C}'),
-        '\u{010F}' => ('d', '\u{030C}'),
-        '\u{0112}' => ('E', '\u{0304}'),
-        '\u{0113}' => ('e', '\u{0304}'),
-        '\u{0114}' => ('E', '\u{0306}'),
-        '\u{0115}' => ('e', '\u{0306}'),
-        '\u{0116}' => ('E', '\u{0307}'),
-        '\u{0117}' => ('e', '\u{0307}'),
-        '\u{0118}' => ('E', '\u{0328}'),
-        '\u{0119}' => ('e', '\u{0328}'),
-        '\u{011A}' => ('E', '\u{030C}'),
-        '\u{011B}' => ('e', '\u{030C}'),
-        '\u{011C}' => ('G', '\u{0302}'),
-        '\u{011D}' => ('g', '\u{0302}'),
-        '\u{011E}' => ('G', '\u{0306}'),
-        '\u{011F}' => ('g', '\u{0306}'),
-        '\u{0120}' => ('G', '\u{0307}'),
-        '\u{0121}' => ('g', '\u{0307}'),
-        '\u{0122}' => ('G', '\u{0327}'),
-        '\u{0123}' => ('g', '\u{0327}'),
-        '\u{0124}' => ('H', '\u{0302}'),
-        '\u{0125}' => ('h', '\u{0302}'),
-        '\u{0128}' => ('I', '\u{0303}'),
-        '\u{0129}' => ('i', '\u{0303}'),
-        '\u{012A}' => ('I', '\u{0304}'),
-        '\u{012B}' => ('i', '\u{0304}'),
-        '\u{012C}' => ('I', '\u{0306}'),
-        '\u{012D}' => ('i', '\u{0306}'),
-        '\u{012E}' => ('I', '\u{0328}'),
-        '\u{012F}' => ('i', '\u{0328}'),
-        '\u{0130}' => ('I', '\u{0307}'),
-        '\u{0134}' => ('J', '\u{0302}'),
-        '\u{0135}' => ('j', '\u{0302}'),
-        '\u{0136}' => ('K', '\u{0327}'),
-        '\u{0137}' => ('k', '\u{0327}'),
-        '\u{0139}' => ('L', '\u{0301}'),
-        '\u{013A}' => ('l', '\u{0301}'),
-        '\u{013B}' => ('L', '\u{0327}'),
-        '\u{013C}' => ('l', '\u{0327}'),
-        '\u{013D}' => ('L', '\u{030C}'),
-        '\u{013E}' => ('l', '\u{030C}'),
-        '\u{0143}' => ('N', '\u{0301}'),
-        '\u{0144}' => ('n', '\u{0301}'),
-        '\u{0145}' => ('N', '\u{0327}'),
-        '\u{0146}' => ('n', '\u{0327}'),
-        '\u{0147}' => ('N', '\u{030C}'),
-        '\u{0148}' => ('n', '\u{030C}'),
-        '\u{014C}' => ('O', '\u{0304}'),
-        '\u{014D}' => ('o', '\u{0304}'),
-        '\u{014E}' => ('O', '\u{0306}'),
-        '\u{014F}' => ('o', '\u{0306}'),
-        '\u{0150}' => ('O', '\u{030B}'),
-        '\u{0151}' => ('o', '\u{030B}'),
-        '\u{0154}' => ('R', '\u{0301}'),
-        '\u{0155}' => ('r', '\u{0301}'),
-        '\u{0156}' => ('R', '\u{0327}'),
-        '\u{0157}' => ('r', '\u{0327}'),
-        '\u{0158}' => ('R', '\u{030C}'),
-        '\u{0159}' => ('r', '\u{030C}'),
-        '\u{015A}' => ('S', '\u{0301}'),
-        '\u{015B}' => ('s', '\u{0301}'),
-        '\u{015C}' => ('S', '\u{0302}'),
-        '\u{015D}' => ('s', '\u{0302}'),
-        '\u{015E}' => ('S', '\u{0327}'),
-        '\u{015F}' => ('s', '\u{0327}'),
-        '\u{0160}' => ('S', '\u{030C}'),
-        '\u{0161}' => ('s', '\u{030C}'),
-        '\u{0162}' => ('T', '\u{0327}'),
-        '\u{0163}' => ('t', '\u{0327}'),
-        '\u{0164}' => ('T', '\u{030C}'),
-        '\u{0165}' => ('t', '\u{030C}'),
-        '\u{0168}' => ('U', '\u{0303}'),
-        '\u{0169}' => ('u', '\u{0303}'),
-        '\u{016A}' => ('U', '\u{0304}'),
-        '\u{016B}' => ('u', '\u{0304}'),
-        '\u{016C}' => ('U', '\u{0306}'),
-        '\u{016D}' => ('u', '\u{0306}'),
-        '\u{016E}' => ('U', '\u{030A}'),
-        '\u{016F}' => ('u', '\u{030A}'),
-        '\u{0170}' => ('U', '\u{030B}'),
-        '\u{0171}' => ('u', '\u{030B}'),
-        '\u{0172}' => ('U', '\u{0328}'),
-        '\u{0173}' => ('u', '\u{0328}'),
-        '\u{0174}' => ('W', '\u{0302}'),
-        '\u{0175}' => ('w', '\u{0302}'),
-        '\u{0176}' => ('Y', '\u{0302}'),
-        '\u{0177}' => ('y', '\u{0302}'),
-        '\u{0178}' => ('Y', '\u{0308}'),
-        '\u{0179}' => ('Z', '\u{0301}'),
-        '\u{017A}' => ('z', '\u{0301}'),
-        '\u{017B}' => ('Z', '\u{0307}'),
-        '\u{017C}' => ('z', '\u{0307}'),
-        '\u{017D}' => ('Z', '\u{030C}'),
-        '\u{017E}' => ('z', '\u{030C}'),
-        _ => return None,
-    })
-}
-
-/// Compatibility (NFKD/NFKC) decompositions for Latin-1 Supplement, ligatures,
-/// vulgar fractions, superscripts/subscripts, and common compatibility characters.
-#[inline]
-fn decompose_compat_latin1(c: char) -> Option<&'static str> {
-    Some(match c {
-        '\u{00A0}' | '\u{3000}' => " ",
-        '\u{00A8}' => " \u{0308}",
-        '\u{00AA}' => "a",
-        '\u{00AF}' => " \u{0304}",
-        '\u{00B2}' => "2",
-        '\u{00B3}' => "3",
-        '\u{00B4}' => " \u{0301}",
-        '\u{00B5}' => "\u{03BC}",
-        '\u{00B8}' => " \u{0327}",
-        '\u{00B9}' => "1",
-        '\u{00BA}' => "o",
-        '\u{00BC}' => "1\u{2044}4",
-        '\u{00BD}' => "1\u{2044}2",
-        '\u{00BE}' => "3\u{2044}4",
-        // Typographic ligatures (Alphabetic Presentation Forms)
-        '\u{FB00}' => "ff",
-        '\u{FB01}' => "fi",
-        '\u{FB02}' => "fl",
-        '\u{FB03}' => "ffi",
-        '\u{FB04}' => "ffl",
-        '\u{FB05}' => "st",
-        '\u{FB06}' => "st",
-        // Common Number Forms & Letterlike Symbols
-        '\u{2026}' => "...",
-        '\u{2070}' => "0",
-        '\u{2074}' => "4",
-        '\u{2075}' => "5",
-        '\u{2076}' => "6",
-        '\u{2077}' => "7",
-        '\u{2078}' => "8",
-        '\u{2079}' => "9",
-        '\u{2080}' => "0",
-        '\u{2081}' => "1",
-        '\u{2082}' => "2",
-        '\u{2083}' => "3",
-        '\u{2084}' => "4",
-        '\u{2085}' => "5",
-        '\u{2086}' => "6",
-        '\u{2087}' => "7",
-        '\u{2088}' => "8",
-        '\u{2089}' => "9",
-        '\u{2103}' => "\u{00B0}C",
-        '\u{2109}' => "\u{00B0}F",
-        '\u{2116}' => "No",
-        '\u{2122}' => "TM",
-        '\u{2150}' => "1\u{2044}7",
-        '\u{2151}' => "1\u{2044}9",
-        '\u{2152}' => "1\u{2044}10",
-        '\u{2153}' => "1\u{2044}3",
-        '\u{2154}' => "2\u{2044}3",
-        '\u{2155}' => "1\u{2044}5",
-        '\u{2156}' => "2\u{2044}5",
-        '\u{2157}' => "3\u{2044}5",
-        '\u{2158}' => "4\u{2044}5",
-        '\u{2159}' => "1\u{2044}6",
-        '\u{215A}' => "5\u{2044}6",
-        '\u{215B}' => "1\u{2044}8",
-        '\u{215C}' => "3\u{2044}8",
-        '\u{215D}' => "5\u{2044}8",
-        '\u{215E}' => "7\u{2044}8",
-        _ => return None,
-    })
-}
-
-/// Canonical (NFC) recomposition inverse of `decompose_canonical_latin`.
-#[inline]
-fn compose_canonical_latin(base: char, comb: char) -> Option<char> {
-    Some(match (base, comb) {
-        ('A', '\u{0300}') => '\u{00C0}',
-        ('A', '\u{0301}') => '\u{00C1}',
-        ('A', '\u{0302}') => '\u{00C2}',
-        ('A', '\u{0303}') => '\u{00C3}',
-        ('A', '\u{0308}') => '\u{00C4}',
-        ('A', '\u{030A}') => '\u{00C5}',
-        ('C', '\u{0327}') => '\u{00C7}',
-        ('E', '\u{0300}') => '\u{00C8}',
-        ('E', '\u{0301}') => '\u{00C9}',
-        ('E', '\u{0302}') => '\u{00CA}',
-        ('E', '\u{0308}') => '\u{00CB}',
-        ('I', '\u{0300}') => '\u{00CC}',
-        ('I', '\u{0301}') => '\u{00CD}',
-        ('I', '\u{0302}') => '\u{00CE}',
-        ('I', '\u{0308}') => '\u{00CF}',
-        ('N', '\u{0303}') => '\u{00D1}',
-        ('O', '\u{0300}') => '\u{00D2}',
-        ('O', '\u{0301}') => '\u{00D3}',
-        ('O', '\u{0302}') => '\u{00D4}',
-        ('O', '\u{0303}') => '\u{00D5}',
-        ('O', '\u{0308}') => '\u{00D6}',
-        ('U', '\u{0300}') => '\u{00D9}',
-        ('U', '\u{0301}') => '\u{00DA}',
-        ('U', '\u{0302}') => '\u{00DB}',
-        ('U', '\u{0308}') => '\u{00DC}',
-        ('Y', '\u{0301}') => '\u{00DD}',
-        ('a', '\u{0300}') => '\u{00E0}',
-        ('a', '\u{0301}') => '\u{00E1}',
-        ('a', '\u{0302}') => '\u{00E2}',
-        ('a', '\u{0303}') => '\u{00E3}',
-        ('a', '\u{0308}') => '\u{00E4}',
-        ('a', '\u{030A}') => '\u{00E5}',
-        ('c', '\u{0327}') => '\u{00E7}',
-        ('e', '\u{0300}') => '\u{00E8}',
-        ('e', '\u{0301}') => '\u{00E9}',
-        ('e', '\u{0302}') => '\u{00EA}',
-        ('e', '\u{0308}') => '\u{00EB}',
-        ('i', '\u{0300}') => '\u{00EC}',
-        ('i', '\u{0301}') => '\u{00ED}',
-        ('i', '\u{0302}') => '\u{00EE}',
-        ('i', '\u{0308}') => '\u{00EF}',
-        ('n', '\u{0303}') => '\u{00F1}',
-        ('o', '\u{0300}') => '\u{00F2}',
-        ('o', '\u{0301}') => '\u{00F3}',
-        ('o', '\u{0302}') => '\u{00F4}',
-        ('o', '\u{0303}') => '\u{00F5}',
-        ('o', '\u{0308}') => '\u{00F6}',
-        ('u', '\u{0300}') => '\u{00F9}',
-        ('u', '\u{0301}') => '\u{00FA}',
-        ('u', '\u{0302}') => '\u{00FB}',
-        ('u', '\u{0308}') => '\u{00FC}',
-        ('y', '\u{0301}') => '\u{00FD}',
-        ('y', '\u{0308}') => '\u{00FF}',
-        ('A', '\u{0304}') => '\u{0100}',
-        ('a', '\u{0304}') => '\u{0101}',
-        ('A', '\u{0306}') => '\u{0102}',
-        ('a', '\u{0306}') => '\u{0103}',
-        ('A', '\u{0328}') => '\u{0104}',
-        ('a', '\u{0328}') => '\u{0105}',
-        ('C', '\u{0301}') => '\u{0106}',
-        ('c', '\u{0301}') => '\u{0107}',
-        ('C', '\u{0302}') => '\u{0108}',
-        ('c', '\u{0302}') => '\u{0109}',
-        ('C', '\u{0307}') => '\u{010A}',
-        ('c', '\u{0307}') => '\u{010B}',
-        ('C', '\u{030C}') => '\u{010C}',
-        ('c', '\u{030C}') => '\u{010D}',
-        ('D', '\u{030C}') => '\u{010E}',
-        ('d', '\u{030C}') => '\u{010F}',
-        ('E', '\u{0304}') => '\u{0112}',
-        ('e', '\u{0304}') => '\u{0113}',
-        ('E', '\u{0306}') => '\u{0114}',
-        ('e', '\u{0306}') => '\u{0115}',
-        ('E', '\u{0307}') => '\u{0116}',
-        ('e', '\u{0307}') => '\u{0117}',
-        ('E', '\u{0328}') => '\u{0118}',
-        ('e', '\u{0328}') => '\u{0119}',
-        ('E', '\u{030C}') => '\u{011A}',
-        ('e', '\u{030C}') => '\u{011B}',
-        ('G', '\u{0302}') => '\u{011C}',
-        ('g', '\u{0302}') => '\u{011D}',
-        ('G', '\u{0306}') => '\u{011E}',
-        ('g', '\u{0306}') => '\u{011F}',
-        ('G', '\u{0307}') => '\u{0120}',
-        ('g', '\u{0307}') => '\u{0121}',
-        ('G', '\u{0327}') => '\u{0122}',
-        ('g', '\u{0327}') => '\u{0123}',
-        ('H', '\u{0302}') => '\u{0124}',
-        ('h', '\u{0302}') => '\u{0125}',
-        ('I', '\u{0303}') => '\u{0128}',
-        ('i', '\u{0303}') => '\u{0129}',
-        ('I', '\u{0304}') => '\u{012A}',
-        ('i', '\u{0304}') => '\u{012B}',
-        ('I', '\u{0306}') => '\u{012C}',
-        ('i', '\u{0306}') => '\u{012D}',
-        ('I', '\u{0328}') => '\u{012E}',
-        ('i', '\u{0328}') => '\u{012F}',
-        ('I', '\u{0307}') => '\u{0130}',
-        ('J', '\u{0302}') => '\u{0134}',
-        ('j', '\u{0302}') => '\u{0135}',
-        ('K', '\u{0327}') => '\u{0136}',
-        ('k', '\u{0327}') => '\u{0137}',
-        ('L', '\u{0301}') => '\u{0139}',
-        ('l', '\u{0301}') => '\u{013A}',
-        ('L', '\u{0327}') => '\u{013B}',
-        ('l', '\u{0327}') => '\u{013C}',
-        ('L', '\u{030C}') => '\u{013D}',
-        ('l', '\u{030C}') => '\u{013E}',
-        ('N', '\u{0301}') => '\u{0143}',
-        ('n', '\u{0301}') => '\u{0144}',
-        ('N', '\u{0327}') => '\u{0145}',
-        ('n', '\u{0327}') => '\u{0146}',
-        ('N', '\u{030C}') => '\u{0147}',
-        ('n', '\u{030C}') => '\u{0148}',
-        ('O', '\u{0304}') => '\u{014C}',
-        ('o', '\u{0304}') => '\u{014D}',
-        ('O', '\u{0306}') => '\u{014E}',
-        ('o', '\u{0306}') => '\u{014F}',
-        ('O', '\u{030B}') => '\u{0150}',
-        ('o', '\u{030B}') => '\u{0151}',
-        ('R', '\u{0301}') => '\u{0154}',
-        ('r', '\u{0301}') => '\u{0155}',
-        ('R', '\u{0327}') => '\u{0156}',
-        ('r', '\u{0327}') => '\u{0157}',
-        ('R', '\u{030C}') => '\u{0158}',
-        ('r', '\u{030C}') => '\u{0159}',
-        ('S', '\u{0301}') => '\u{015A}',
-        ('s', '\u{0301}') => '\u{015B}',
-        ('S', '\u{0302}') => '\u{015C}',
-        ('s', '\u{0302}') => '\u{015D}',
-        ('S', '\u{0327}') => '\u{015E}',
-        ('s', '\u{0327}') => '\u{015F}',
-        ('S', '\u{030C}') => '\u{0160}',
-        ('s', '\u{030C}') => '\u{0161}',
-        ('T', '\u{0327}') => '\u{0162}',
-        ('t', '\u{0327}') => '\u{0163}',
-        ('T', '\u{030C}') => '\u{0164}',
-        ('t', '\u{030C}') => '\u{0165}',
-        ('U', '\u{0303}') => '\u{0168}',
-        ('u', '\u{0303}') => '\u{0169}',
-        ('U', '\u{0304}') => '\u{016A}',
-        ('u', '\u{0304}') => '\u{016B}',
-        ('U', '\u{0306}') => '\u{016C}',
-        ('u', '\u{0306}') => '\u{016D}',
-        ('U', '\u{030A}') => '\u{016E}',
-        ('u', '\u{030A}') => '\u{016F}',
-        ('U', '\u{030B}') => '\u{0170}',
-        ('u', '\u{030B}') => '\u{0171}',
-        ('U', '\u{0328}') => '\u{0172}',
-        ('u', '\u{0328}') => '\u{0173}',
-        ('W', '\u{0302}') => '\u{0174}',
-        ('w', '\u{0302}') => '\u{0175}',
-        ('Y', '\u{0302}') => '\u{0176}',
-        ('y', '\u{0302}') => '\u{0177}',
-        ('Y', '\u{0308}') => '\u{0178}',
-        ('Z', '\u{0301}') => '\u{0179}',
-        ('z', '\u{0301}') => '\u{017A}',
-        ('Z', '\u{0307}') => '\u{017B}',
-        ('z', '\u{0307}') => '\u{017C}',
-        ('Z', '\u{030C}') => '\u{017D}',
-        ('z', '\u{030C}') => '\u{017E}',
-        _ => return None,
-    })
-}
-
-fn normalize_unicode_latin(s: &str, compat: bool, recompose: bool) -> String {
-    let mut chars: Vec<char> = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_ascii() {
-            chars.push(c);
-        } else if let Some((base, comb)) = decompose_canonical_latin(c) {
-            chars.push(base);
-            chars.push(comb);
-        } else if compat {
-            if let Some(rep) = decompose_compat_latin1(c) {
-                chars.extend(rep.chars());
-            } else if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
-                chars.push(((c as u32 - 0xFEE0) as u8) as char);
-            } else {
-                chars.push(c);
-            }
-        } else {
-            chars.push(c);
-        }
-    }
-    // Canonical ordering of combining marks (stable bubble/insertion sort within non-starter runs)
-    let mut i = 0;
-    while i < chars.len() {
-        if combining_class(chars[i]) == 0 {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && combining_class(chars[i]) != 0 {
-            i += 1;
-        }
-        if i - start > 1 {
-            for k in (start + 1)..i {
-                let mut j = k;
-                while j > start && combining_class(chars[j - 1]) > combining_class(chars[j]) {
-                    chars.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
-        }
-    }
-    if !recompose {
-        return chars.into_iter().collect();
-    }
-    // Canonical recomposition (NFC / NFKC)
-    let mut out = String::with_capacity(s.len());
-    let mut idx = 0;
-    while idx < chars.len() {
-        let mut starter = chars[idx];
-        idx += 1;
-        if combining_class(starter) != 0 {
-            out.push(starter);
-            continue;
-        }
-        let mut leftover: Vec<char> = Vec::new();
-        let mut last_ccc: u8 = 0;
-        while idx < chars.len() {
-            let ch = chars[idx];
-            let ccc = combining_class(ch);
-            if ccc == 0 {
-                break;
-            }
-            idx += 1;
-            if (last_ccc == 0 || last_ccc < ccc)
-                && let Some(composed) = compose_canonical_latin(starter, ch)
-            {
-                starter = composed;
-            } else {
-                last_ccc = ccc;
-                leftover.push(ch);
-            }
-        }
-        out.push(starter);
-        for c in leftover {
-            out.push(c);
-        }
-    }
-    out
-}
-
-enum NfdFastResult {
-    Unchanged,
-    Replaced(String),
-    Fallback,
-}
-
-/// Single-pass NFD fast path streaming Latin-1 + Latin Extended-A decompositions directly into
-/// one pre-sized `String` without building intermediate `String` clones or `Vec<char>` buffers.
-/// Falls back to full canonical decomposition + CCC sort if any pre-existing combining mark is found.
-#[inline]
-fn normalize_nfd_latin_fast(s: &str) -> NfdFastResult {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut copied_up_to = 0usize;
-    let mut out: Option<String> = None;
-    while i < len {
-        let b = unsafe { *bytes.get_unchecked(i) };
-        if b < 0x80 {
-            i += 1;
-            continue;
-        }
-        // SAFETY: `i` is always on a valid UTF-8 char boundary.
-        let ch = unsafe { s.get_unchecked(i..).chars().next().unwrap_unchecked() };
-        let clen = ch.len_utf8();
-        if combining_class(ch) != 0 {
-            return NfdFastResult::Fallback;
-        }
-        if let Some((base, comb)) = decompose_canonical_latin(ch) {
-            let buf = out.get_or_insert_with(|| String::with_capacity(len.saturating_add(16)));
-            if i > copied_up_to {
-                buf.push_str(unsafe { s.get_unchecked(copied_up_to..i) });
-            }
-            buf.push(base);
-            buf.push(comb);
-            copied_up_to = i + clen;
-        }
-        i += clen;
-    }
-    match out {
-        None => NfdFastResult::Unchanged,
-        Some(mut buf) => {
-            if copied_up_to < len {
-                buf.push_str(unsafe { s.get_unchecked(copied_up_to..len) });
-            }
-            NfdFastResult::Replaced(buf)
-        }
-    }
-}
-
 #[inline]
 fn parse_normalize_form_str(form: &str) -> Option<(bool, bool)> {
     match form {
@@ -14817,6 +15147,35 @@ fn resolve_normalize_form(vm: &mut Vm, arg: Option<Value>) -> Result<(bool, bool
     })
 }
 
+fn normalize_unicode_full(s: &str, compat: bool, recompose: bool) -> Option<String> {
+    use unicode_normalization::{
+        is_nfc_quick, is_nfd_quick, is_nfkc_quick, is_nfkd_quick, IsNormalized,
+        UnicodeNormalization,
+    };
+    if !kodra_ast::wtf16::has_sentinel(s.as_bytes()) {
+        let quick = match (compat, recompose) {
+            (false, true) => is_nfc_quick(s.chars()),
+            (false, false) => is_nfd_quick(s.chars()),
+            (true, true) => is_nfkc_quick(s.chars()),
+            (true, false) => is_nfkd_quick(s.chars()),
+        };
+        if quick == IsNormalized::Yes {
+            return None;
+        }
+    }
+    let out = kodra_ast::wtf16::map_well_formed_segments(s, |seg, buf| match (compat, recompose) {
+        (false, true) => buf.extend(seg.nfc()),
+        (false, false) => buf.extend(seg.nfd()),
+        (true, true) => buf.extend(seg.nfkc()),
+        (true, false) => buf.extend(seg.nfkd()),
+    });
+    if out == s {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn str_normalize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     // ECMA-262 22.1.3.14: RequireObjectCoercible(this) & ToString(this) MUST precede ToString(form)!
     if let Some(sid) = this.as_str_id() {
@@ -14827,55 +15186,51 @@ fn str_normalize(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
             return Ok(this);
         }
         let s = js.as_str();
-        if !compat && !recompose {
-            match normalize_nfd_latin_fast(s) {
-                NfdFastResult::Unchanged => return Ok(this),
-                NfdFastResult::Replaced(buf) => {
-                    return Ok(Value::from_str_id(vm.heap.alloc_string(buf)));
-                }
-                NfdFastResult::Fallback => {}
-            }
-        } else if !compat && recompose {
-            // NFC with zero combining marks in input is always invariant under canonical Latin tables.
-            if !s.chars().any(|c| combining_class(c) != 0) {
-                return Ok(this);
-            }
+        if let Some(normalized) = normalize_unicode_full(s, compat, recompose) {
+            return Ok(Value::from_str_id(vm.heap.alloc_string(normalized)));
         }
-        let normalized = normalize_unicode_latin(s, compat, recompose);
-        if normalized == s {
-            return Ok(this);
-        }
-        return Ok(Value::from_str_id(vm.heap.alloc_string(normalized)));
+        return Ok(this);
     }
     let s = require_str_this(vm, this)?;
     let (compat, recompose) = resolve_normalize_form(vm, args.first().copied())?;
     if s.is_ascii() {
         return Ok(Value::from_str_id(vm.heap.alloc_string(s)));
     }
-    if !compat && !recompose {
-        match normalize_nfd_latin_fast(&s) {
-            NfdFastResult::Unchanged => return Ok(Value::from_str_id(vm.heap.alloc_string(s))),
-            NfdFastResult::Replaced(buf) => {
-                return Ok(Value::from_str_id(vm.heap.alloc_string(buf)));
-            }
-            NfdFastResult::Fallback => {}
-        }
+    if let Some(normalized) = normalize_unicode_full(&s, compat, recompose) {
+        return Ok(Value::from_str_id(vm.heap.alloc_string(normalized)));
     }
-    let normalized = normalize_unicode_latin(&s, compat, recompose);
-    Ok(Value::from_str_id(vm.heap.alloc_string(normalized)))
+    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
 }
 
 fn str_is_well_formed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let _ = require_str_this(vm, this)?;
-    Ok(Value::TRUE)
+    if let Some(sid) = this.as_str_id() {
+        let js = &vm.heap.strings[sid as usize];
+        if js.is_ascii_fast() {
+            return Ok(Value::TRUE);
+        }
+        return Ok(Value::from_bool(!kodra_ast::wtf16::contains_lone_surrogate(
+            js.as_str(),
+        )));
+    }
+    let s = require_str_this(vm, this)?;
+    Ok(Value::from_bool(!kodra_ast::wtf16::contains_lone_surrogate(&s)))
 }
 
 fn str_to_well_formed(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
-    let s = require_str_this(vm, this)?;
-    if this.is_str() {
-        return Ok(this);
+    if let Some(sid) = this.as_str_id() {
+        let js = &vm.heap.strings[sid as usize];
+        if js.is_ascii_fast() || !kodra_ast::wtf16::has_sentinel(js.as_bytes()) {
+            return Ok(this);
+        }
+        let fixed = match kodra_ast::wtf16::to_well_formed(js.as_str()) {
+            std::borrow::Cow::Borrowed(_) => return Ok(this),
+            std::borrow::Cow::Owned(s) => s,
+        };
+        return Ok(Value::from_str_id(vm.heap.alloc_string(fixed)));
     }
-    Ok(Value::from_str_id(vm.heap.alloc_string(s)))
+    let s = require_str_this(vm, this)?;
+    let fixed = kodra_ast::wtf16::to_well_formed(&s).into_owned();
+    Ok(Value::from_str_id(vm.heap.alloc_string(fixed)))
 }
 
 fn str_repeat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -14944,7 +15299,7 @@ fn str_pad_start(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
         None => 0,
     };
     let s = s_owned.as_str();
-    let cur_len = if s.is_ascii() { s.len() } else { s.chars().count() };
+    let cur_len = if s.is_ascii() { s.len() } else { kodra_ast::wtf16::utf16_len(s) };
     if target_u64 <= cur_len as u64 {
         return if this.is_str() {
             Ok(this)
@@ -15008,11 +15363,11 @@ fn str_pad_start(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Valu
     }
     let need = target - cur_len;
     let mut out = String::with_capacity(s.len() + need);
-    let pad_chars: Vec<char> = pad.chars().collect();
+    let pad_units: Vec<u16> = kodra_ast::wtf16::utf16_units(pad).collect();
     for i in 0..need {
-        out.push(pad_chars[i % pad_chars.len()]);
+        kodra_ast::wtf16::push_utf16_unit(&mut out, pad_units[i % pad_units.len()]);
     }
-    out.push_str(s);
+    kodra_ast::wtf16::push_str_fused(&mut out, s);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
 
@@ -15023,7 +15378,7 @@ fn str_pad_end(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         None => 0,
     };
     let s = s_owned.as_str();
-    let cur_len = if s.is_ascii() { s.len() } else { s.chars().count() };
+    let cur_len = if s.is_ascii() { s.len() } else { kodra_ast::wtf16::utf16_len(s) };
     if target_u64 <= cur_len as u64 {
         return if this.is_str() {
             Ok(this)
@@ -15088,9 +15443,9 @@ fn str_pad_end(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
     let need = target - cur_len;
     let mut out = String::with_capacity(s.len() + need);
     out.push_str(s);
-    let pad_chars: Vec<char> = pad.chars().collect();
+    let pad_units: Vec<u16> = kodra_ast::wtf16::utf16_units(pad).collect();
     for i in 0..need {
-        out.push(pad_chars[i % pad_chars.len()]);
+        kodra_ast::wtf16::push_utf16_unit(&mut out, pad_units[i % pad_units.len()]);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -15110,6 +15465,10 @@ fn slice_utf16_sid(
     if start == 0 && end == u16_len {
         return orig_val;
     }
+    if vm.utf16_cache.has_sentinel(&vm.heap, sid) {
+        let sliced = kodra_ast::wtf16::slice_utf16(vm.heap.str_ref(sid), start, end);
+        return Value::from_str_id(vm.heap.alloc_string(sliced));
+    }
     let (b_start, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, start);
     let (b_end, e_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, end);
     if !s_lo && !e_lo {
@@ -15117,16 +15476,19 @@ fn slice_utf16_sid(
     }
     let inner_start = if s_lo { b_start + 4 } else { b_start };
     let inner_end = b_end;
-    let extra = (if s_lo { 3 } else { 0 }) + (if e_lo { 3 } else { 0 });
+    let extra = (if s_lo { 7 } else { 0 }) + (if e_lo { 7 } else { 0 });
     let mut out = String::with_capacity(inner_end.saturating_sub(inner_start) + extra);
+    let bytes = vm.heap.strings[sid as usize].as_bytes();
     if s_lo {
-        out.push('\u{FFFD}');
+        let (_, lo) = kodra_ast::wtf16::split_astral_surrogates(bytes, b_start);
+        kodra_ast::wtf16::push_utf16_unit(&mut out, lo);
     }
     if inner_start < inner_end {
         out.push_str(&vm.heap.str_ref(sid)[inner_start..inner_end]);
     }
     if e_lo {
-        out.push('\u{FFFD}');
+        let (hi, _) = kodra_ast::wtf16::split_astral_surrogates(bytes, b_end);
+        kodra_ast::wtf16::push_utf16_unit(&mut out, hi);
     }
     Value::from_str_id(vm.heap.alloc_string(out))
 }
@@ -15611,6 +15973,10 @@ fn split_ascii_ranges_32(
 /// Exact ECMA-262 string indexing: `bytes.len() - utf8_continuation_bytes + four_byte_utf8_leads`.
 #[inline]
 fn count_utf16_units_fast(bytes: &[u8]) -> usize {
+    if kodra_ast::wtf16::has_sentinel(bytes) {
+        // SAFETY: callers only pass valid UTF-8 slices of JS strings.
+        return kodra_ast::wtf16::utf16_len(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
     let len = bytes.len();
     let mut i = 0usize;
     let mut cont = 0usize;
@@ -15952,6 +16318,9 @@ fn str_split_inner(
                 if m.end == p {
                     q += 1;
                     continue;
+                }
+                if m.start == len {
+                    break;
                 }
                 let seg = input.slice(p, m.start);
                 parts.push(Value::from_str_id(vm.heap.alloc_str(seg)));
@@ -16981,27 +17350,7 @@ fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
             };
             return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
         }
-        let u16_len = vm.utf16_cache.utf16_len(&vm.heap, sid);
-        if idx >= u16_len {
-            return Ok(Value::from_str_id(0));
-        }
-        let (b_off, is_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, idx);
-        if is_lo {
-            return Ok(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
-        }
-        let bytes = vm.heap.strings[sid as usize].as_bytes();
-        let b0 = bytes[b_off];
-        if b0 < 0x80 {
-            return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b0 as usize]));
-        }
-        if b0 >= 0xF0 {
-            return Ok(Value::from_str_id(vm.heap.alloc_str("\u{FFFD}")));
-        }
-        let clen = if b0 < 0xE0 { 2 } else { 3 };
-        let mut buf = [0u8; 3];
-        buf[..clen].copy_from_slice(&bytes[b_off..b_off + clen]);
-        let cs = unsafe { std::str::from_utf8_unchecked(&buf[..clen]) };
-        return Ok(Value::from_str_id(vm.heap.alloc_str(cs)));
+        return Ok(utf16_char_at_sid(vm, sid, idx).unwrap_or_else(|| Value::from_str_id(0)));
     }
     let s = require_str_this(vm, this)?;
     let pos_f = match args.first().copied() {
@@ -17018,8 +17367,8 @@ fn str_char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value>
         };
         return Ok(Value::from_str_id(vm.heap.ascii_char_sids[b as usize]));
     }
-    if let Some(u) = s.encode_utf16().nth(idx) {
-        let cs = String::from_utf16_lossy(&[u]);
+    if let Some(u) = kodra_ast::wtf16::char_code_at(&s, idx) {
+        let cs = kodra_ast::wtf16::encode_single_u16(u);
         Ok(Value::from_str_id(vm.heap.alloc_string(cs)))
     } else {
         Ok(Value::from_str_id(0))
@@ -17071,7 +17420,7 @@ fn str_char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
             None => Ok(Value::NAN),
         };
     }
-    if let Some(unit) = s.encode_utf16().nth(idx) {
+    if let Some(unit) = kodra_ast::wtf16::char_code_at(&s, idx) {
         Ok(Value::from_int(unit as i32))
     } else {
         Ok(Value::NAN)
@@ -17123,20 +17472,10 @@ fn str_code_point_at(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
             None => Ok(Value::UNDEFINED),
         };
     }
-    let mut utf16_pos = 0usize;
-    for ch in s.chars() {
-        let len_u16 = ch.len_utf16();
-        if utf16_pos == target {
-            return Ok(Value::from_int(ch as u32 as i32));
-        }
-        if len_u16 == 2 && utf16_pos + 1 == target {
-            let mut buf = [0u16; 2];
-            ch.encode_utf16(&mut buf);
-            return Ok(Value::from_int(buf[1] as i32));
-        }
-        utf16_pos += len_u16;
+    match kodra_ast::wtf16::code_point_at(&s, target) {
+        Some(cp) => Ok(Value::from_int(cp as i32)),
+        None => Ok(Value::UNDEFINED),
     }
-    Ok(Value::UNDEFINED)
 }
 
 fn str_match(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -18217,7 +18556,7 @@ fn str_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
         {
             check_js_str_len_limit(vm, next_len)?;
         }
-        out.push_str(&part);
+        kodra_ast::wtf16::push_str_fused(&mut out, &part);
     }
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -18322,7 +18661,7 @@ fn global_escape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Val
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
     let mut out = String::with_capacity(s.len());
-    for u in s.encode_utf16() {
+    for u in kodra_ast::wtf16::utf16_units(&s) {
         if u < 128 {
             let b = u as u8;
             if b.is_ascii_alphanumeric()
@@ -18359,7 +18698,7 @@ fn hex_u16_digit(u: u16) -> Option<u16> {
 
 fn global_unescape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units: Vec<u16> = kodra_ast::wtf16::utf16_units(&s).collect();
     let len = units.len();
     let mut out_units: Vec<u16> = Vec::with_capacity(len);
     let mut k = 0usize;
@@ -18392,7 +18731,7 @@ fn global_unescape(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, V
         out_units.push(c);
         k += 1;
     }
-    let decoded = String::from_utf16_lossy(&out_units);
+    let decoded = kodra_ast::wtf16::from_utf16_units(&out_units);
     Ok(Value::from_str_id(vm.heap.alloc_string(decoded)))
 }
 
@@ -20220,8 +20559,18 @@ fn stringify_with_hooks(
     ancestors: &mut Vec<u32>,
     out: &mut String,
 ) -> Result<bool, Value> {
-    if depth > 256 {
-        return Err(throw_error_kind(vm, "TypeError", "Converting circular structure to JSON"));
+    if depth > 4096 || crate::vm::native_stack_exhausted() {
+        return Err(throw_error_kind(
+            vm,
+            "RangeError",
+            "Maximum call stack size exceeded",
+        ));
+    }
+    if vm.heap.max_string_bytes != 0 && out.len() > vm.heap.max_string_bytes {
+        return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
+    }
+    if vm.heap.max_heap_bytes != 0 && (out.len() & 4095) == 0 {
+        vm.ensure_heap_budget_or_oom(out.len())?;
     }
     // Step 2: Invoke `.toJSON(key)` if callable on objects OR BigInts (ECMA-262 §25.5.2.1!)
     if val.is_obj() || val.is_bigint() {
@@ -20487,6 +20836,21 @@ fn stringify_with_hooks(
                         }
                         ks
                     }
+                    _ if obj.kind == ObjKind::TypedArray => {
+                        let mut ks = Vec::new();
+                        for s in crate::typed_array::typed_array_own_index_keys(vm, oid) {
+                            let atom = vm.interner.intern(&s);
+                            ks.push((s, atom));
+                        }
+                        let ordered = own_property_keys_ordered(vm, oid, false);
+                        for atom in ordered {
+                            if !is_own_slot_enumerable(vm, oid, atom) {
+                                continue;
+                            }
+                            ks.push((vm.interner.resolve(atom).to_owned(), atom));
+                        }
+                        ks
+                    }
                     _ => {
                         let ordered = own_property_keys_ordered(vm, oid, false);
                         let mut ks = Vec::with_capacity(ordered.len());
@@ -20572,6 +20936,10 @@ fn stringify_with_hooks(
 }
 
 fn push_json_escaped_str(s: &str, out: &mut String) {
+    if kodra_ast::wtf16::has_sentinel(s.as_bytes()) {
+        kodra_ast::wtf16::push_json_escaped_str(s, out);
+        return;
+    }
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -23318,7 +23686,7 @@ fn promise_resolve_thenable_job(vm: &mut Vm, this: Value, _args: &[Value]) -> Re
 }
 
 /// ECMA-262 §27.2.1.3.2 Promise Resolve Function body (self-resolution check + thenable unwrapping).
-fn resolve_promise_inner(vm: &mut Vm, p_oid: u32, val: Value) {
+pub(crate) fn resolve_promise_inner(vm: &mut Vm, p_oid: u32, val: Value) {
     let pid = vm.heap.objects[p_oid as usize].extra;
     if val == Value::from_obj_id(p_oid) {
         let err = throw_error_kind(vm, "TypeError", "Chaining cycle detected for promise");
@@ -27218,18 +27586,25 @@ fn push_slice_utf16_str_into(s: &str, start_u16: usize, end_u16: usize, out: &mu
         }
         return;
     }
+    if kodra_ast::wtf16::has_sentinel(s.as_bytes()) {
+        let sliced = kodra_ast::wtf16::slice_utf16(s, start_u16, end_u16);
+        kodra_ast::wtf16::push_str_fused(out, &sliced);
+        return;
+    }
     let mut u16_pos = 0usize;
     let mut b_start: Option<usize> = None;
     let mut b_end: usize = s.len();
-    let mut prefix_fffd = false;
-    let mut suffix_fffd = false;
+    let mut prefix_lo: Option<u16> = None;
+    let mut suffix_hi: Option<u16> = None;
     for (bi, ch) in s.char_indices() {
         let cl = ch.len_utf16();
         if b_start.is_none() {
             if u16_pos == start_u16 {
                 b_start = Some(bi);
             } else if cl == 2 && u16_pos + 1 == start_u16 {
-                prefix_fffd = true;
+                let mut tmp = [0u16; 2];
+                ch.encode_utf16(&mut tmp);
+                prefix_lo = Some(tmp[1]);
                 b_start = Some(bi + ch.len_utf8());
             }
         }
@@ -27240,7 +27615,9 @@ fn push_slice_utf16_str_into(s: &str, start_u16: usize, end_u16: usize, out: &mu
         if cl == 2 && u16_pos + 1 == end_u16 {
             b_end = bi;
             if start_u16 < end_u16 {
-                suffix_fffd = true;
+                let mut tmp = [0u16; 2];
+                ch.encode_utf16(&mut tmp);
+                suffix_hi = Some(tmp[0]);
             }
             break;
         }
@@ -27249,18 +27626,14 @@ fn push_slice_utf16_str_into(s: &str, start_u16: usize, end_u16: usize, out: &mu
     let Some(bs) = b_start else {
         return;
     };
-    if prefix_fffd && suffix_fffd && bs > b_end {
-        // `start_u16 == u16_pos + 1` and `end_u16 == u16_pos + 1` already returned above,
-        // so `start_u16 < end_u16` always holds.
-    }
-    if prefix_fffd {
-        out.push('\u{FFFD}');
+    if let Some(lo) = prefix_lo {
+        kodra_ast::wtf16::push_utf16_unit(out, lo);
     }
     if bs < b_end {
-        out.push_str(&s[bs..b_end]);
+        kodra_ast::wtf16::push_str_fused(out, &s[bs..b_end]);
     }
-    if suffix_fffd {
-        out.push('\u{FFFD}');
+    if let Some(hi) = suffix_hi {
+        kodra_ast::wtf16::push_utf16_unit(out, hi);
     }
 }
 
@@ -27302,17 +27675,24 @@ fn push_slice_utf16_cached(
         return;
     }
     if let Some(sid) = sid_opt {
+        if vm.utf16_cache.has_sentinel(&vm.heap, sid) {
+            let sliced = kodra_ast::wtf16::slice_utf16(s_str, start_u16, end_u16);
+            kodra_ast::wtf16::push_str_fused(out, &sliced);
+            return;
+        }
         let (b_start, s_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, start_u16);
         let (b_end, e_lo) = vm.utf16_cache.utf16_to_byte_offset(&vm.heap, sid, end_u16);
         let inner_start = if s_lo { b_start + 4 } else { b_start };
         if s_lo {
-            out.push('\u{FFFD}');
+            let (_, lo) = kodra_ast::wtf16::split_astral_surrogates(s_str.as_bytes(), b_start);
+            kodra_ast::wtf16::push_utf16_unit(out, lo);
         }
         if inner_start < b_end {
-            out.push_str(&s_str[inner_start..b_end]);
+            kodra_ast::wtf16::push_str_fused(out, &s_str[inner_start..b_end]);
         }
         if e_lo {
-            out.push('\u{FFFD}');
+            let (hi, _) = kodra_ast::wtf16::split_astral_surrogates(s_str.as_bytes(), b_end);
+            kodra_ast::wtf16::push_utf16_unit(out, hi);
         }
         return;
     }
@@ -32022,6 +32402,9 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
                             q += 1;
                             continue;
                         }
+                        if ms == s_len {
+                            break;
+                        }
                         if let Some(ref mut v) = segs_heap {
                             v.push((p, ms));
                         } else if segs_len < STACK_SEGS {
@@ -32123,6 +32506,9 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
                             q += 1;
                             continue;
                         }
+                        if ms == s_len {
+                            break;
+                        }
                         segs.push(Some((p, ms)));
                         if segs.len() >= lim {
                             hit_lim = true;
@@ -32162,6 +32548,9 @@ fn regexp_sym_split(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
                         if m.end == p {
                             q += 1;
                             continue;
+                        }
+                        if m.start == s_len {
+                            break;
                         }
                         segs.push(Some((p, m.start)));
                         if segs.len() >= lim {
@@ -32567,8 +32956,13 @@ fn is_uri_reserved_or_hash(b: u8) -> bool {
 fn global_encode_uri(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    if kodra_ast::wtf16::contains_lone_surrogate(&s) {
+        drop(s);
+        return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+    }
+    let utf8 = kodra_ast::wtf16::to_utf8_lossy(&s);
+    let mut out = String::with_capacity(utf8.len());
+    for b in utf8.bytes() {
         let unescaped = b.is_ascii_alphanumeric()
             || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
             || is_uri_reserved_or_hash(b);
@@ -32580,6 +32974,7 @@ fn global_encode_uri(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
             out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
+    drop(utf8);
     drop(s);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -32669,8 +33064,13 @@ fn global_decode_uri(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value,
 fn global_encode_uri_component(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let s = val_as_cow_str(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    if kodra_ast::wtf16::contains_lone_surrogate(&s) {
+        drop(s);
+        return Err(throw_error_kind(vm, "URIError", "URI malformed"));
+    }
+    let utf8 = kodra_ast::wtf16::to_utf8_lossy(&s);
+    let mut out = String::with_capacity(utf8.len());
+    for b in utf8.bytes() {
         let unescaped = b.is_ascii_alphanumeric()
             || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
         if unescaped {
@@ -32681,6 +33081,7 @@ fn global_encode_uri_component(vm: &mut Vm, _this: Value, args: &[Value]) -> Res
             out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
+    drop(utf8);
     drop(s);
     Ok(Value::from_str_id(vm.heap.alloc_string(out)))
 }
@@ -33452,7 +33853,7 @@ mod tests {
                 const u = "😀a".padStart(4, "★") + "|" + "😀a".slice(0, 2) + "|" + "😀a".slice(0, 1).length;
                 [a, b, c, d.length, d.startsWith("xxxx"), e, f.length, g, h, i, j, u].join(",")
             "#),
-            "ff,0,-10000000000000000000000000000000,29,true,ab12121,40,ello worl,hello,c|99|f,4|1,★★😀a|😀|1"
+            "ff,0,-10000000000000000000000000000000,29,true,ab12121,40,ello worl,hello,c|99|f,4|1,★😀a|😀|1"
         );
     }
 

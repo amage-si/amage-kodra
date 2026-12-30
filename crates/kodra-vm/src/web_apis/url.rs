@@ -2371,7 +2371,7 @@ fn usp_sort(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
     pairs.sort_by(|(ka, _), (kb, _)| {
         let sa = ka.as_str_id().map_or("", |sid| vm.heap.str_ref(sid));
         let sb = kb.as_str_id().map_or("", |sid| vm.heap.str_ref(sid));
-        sa.encode_utf16().cmp(sb.encode_utf16())
+        kodra_ast::wtf16::cmp_utf16(sa, sb)
     });
     let mut out = Vec::with_capacity(pairs.len() * 2);
     for (k, v) in pairs {

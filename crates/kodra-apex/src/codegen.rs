@@ -19,7 +19,7 @@ use kodra_baseline::exec_mem::ExecMem;
 use kodra_baseline::x64::{Assembler, Cc, Label, Reg};
 use kodra_vm::heap::{
     ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, UpvalueState, FLAG_ARGUMENTS,
-    FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, INLINE_SLOTS,
+    FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO, INLINE_SLOTS,
 };
 use kodra_vm::value::{TAG_INT, TAG_OBJ, TAG_PRIM};
 use kodra_vm::{
@@ -1077,9 +1077,10 @@ impl<'a> TraceCompiler<'a> {
                     self.a.shl_ri(Reg::Rcx, 6);
                     self.a.add_rr(Reg::Rcx, Reg::R12); // Rcx = &objects[oid]
 
-                    // Soundness: `Object.freeze` sets `FLAG_FROZEN` without transitioning shape;
-                    // deopt BEFORE writing so frozen objects never get mutated!
-                    self.a.test_m8_i(Reg::Rcx, 5, FLAG_FROZEN);
+                    // Soundness: `Object.freeze` sets `FLAG_FROZEN` without transitioning shape, and
+                    // prototype mutations (`FLAG_IS_PROTO`) MUST bump `vm.proto_epoch` so child ICs
+                    // invalidate; deopt BEFORE writing on either flag!
+                    self.a.test_m8_i(Reg::Rcx, 5, FLAG_FROZEN | FLAG_IS_PROTO);
                     self.a.jcc(Cc::Ne, self.deopt_lbl);
 
                     if !*is_overflow && (*slot_idx as usize) < INLINE_SLOTS {

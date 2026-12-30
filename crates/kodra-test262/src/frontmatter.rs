@@ -40,8 +40,8 @@ impl Frontmatter {
         let mut neg = NegativeSpec::default();
         let mut has_neg = false;
 
-        for raw_line in yaml.lines() {
-            let line = raw_line.trim_end_matches('\r');
+        for raw_line in yaml.split(['\n', '\r']) {
+            let line = raw_line;
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;

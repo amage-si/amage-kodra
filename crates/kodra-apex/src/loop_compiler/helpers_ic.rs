@@ -2199,9 +2199,16 @@
         if vm.is_truthy(Value::from_bits(done_bits)) {
             return 0;
         }
-        let iter_val = Value::from_bits(iter_bits);
-        if !iter_val.is_obj() {
+        let mut iter_val = Value::from_bits(iter_bits);
+        let Some(iter_oid) = iter_val.as_obj_id() else {
             return 0;
+        };
+        if vm.heap.objects[iter_oid as usize].kind == ObjKind::Iterator {
+            if let kodra_vm::heap::IterKind::Custom { target, .. } =
+                vm.heap.iters[vm.heap.objects[iter_oid as usize].extra as usize].kind
+            {
+                iter_val = Value::from_obj_id(target);
+            }
         }
         let is_abrupt = (flags & 1) != 0;
         let ret_key = Value::from_str_id(vm.heap.alloc_str("return"));
@@ -2237,6 +2244,21 @@
                 fail(vm, e)
             }
         }
+    }
+
+    /// Abrupt iterator close invoked while unwinding an exception out of a `for..of` region:
+    /// preserves any pending JS exception across the `.return()` call (ECMA-262 §7.4.6).
+    extern "C" fn loop_iter_close_abrupt_preserving_exc(
+        vm: *mut Vm,
+        iter_bits: u64,
+        done_bits: u64,
+    ) {
+        let vm_ref = unsafe { &mut *vm };
+        let saved_exc = vm_ref.pending_exception_bits;
+        vm_ref.pending_exception_bits = 0;
+        let _ = loop_iter_close(vm, iter_bits, done_bits, 1);
+        vm_ref.pending_exception_bits = saved_exc;
+        vm_ref.sync_jit_ptrs();
     }
 
     extern "C" fn loop_load_str_const_cached(
@@ -2863,9 +2885,9 @@
                 return fail(vm_ref, err);
             }
         }
-        jit_helpers::jit_set_global(vm, atom_raw, val_bits);
+        let res = jit_helpers::jit_set_global_checked(vm, atom_raw, val_bits, is_strict);
         vm_ref.sync_jit_ptrs();
-        0
+        res
     }
 
     extern "C" fn loop_define_global_hoist(vm: *mut Vm, atom_raw: u32) {

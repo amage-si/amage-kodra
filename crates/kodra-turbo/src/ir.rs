@@ -361,6 +361,8 @@ pub enum Op {
     ToBool { val: ValueId },
     /// Sign-convert raw `Int32` -> raw `Float64` (`cvtsi2sd`).
     I32ToF64 { val: ValueId },
+    /// Zero-extend raw `Int32` (as unsigned `u32`) -> raw `Float64` (`mov r32 + cvtsi2sd r64`).
+    U32ToF64 { val: ValueId },
     /// Truncate raw `Float64` -> raw `Int32` (JS `ToInt32`).
     F64ToI32 { val: ValueId },
     /// Exact JS `ToInt32(val)` for primitives (2 instructions for `Int32`, 4 SSE2 instructions for
@@ -468,8 +470,12 @@ pub enum Op {
     LoadProtoOverflow { proto_oid: u32, ov_idx: u32 },
     /// Load dense array `.length` (`array_headers[obj.extra].len`) -> `Int32`.
     LoadArrayLen { obj_ptr: ValueId },
-    /// Load `.length` of a lazy empty array (`Value::EMPTY => 0`, else dense array length) -> `Int32`.
-    LoadLazyArrayLen { val: ValueId },
+    /// Load `.length` of a lazy empty array (`Value::EMPTY => 0`, else dense array length) -> `Int32`;
+    /// deopts if `vm.has_sparse_arrays != 0` or `len > i32::MAX`.
+    LoadLazyArrayLen { val: ValueId, deopt: DeoptId },
+    /// Load `.length` of a lazy empty array as a tagged `Value` (`Value::EMPTY => TAG_INT|0`,
+    /// dense => `TAG_INT|len`, cold sparse/`> i32::MAX` => `jit_get_length`).
+    LoadLazyArrayLenVal { val: ValueId },
     /// Ensure a lazy empty array is materialized (`Value::EMPTY` allocates `[]`, else returns `val`).
     EnsureArrayMaterialized { val: ValueId },
     /// Bounds-checked dense array read `elems[idx]`; deopts on OOB or hole (`EMPTY`).
@@ -629,6 +635,7 @@ impl Op {
             | Op::GetPropGeneric { .. }
             | Op::GetElemGeneric { .. }
             | Op::GetLengthGeneric { .. }
+            | Op::LoadLazyArrayLenVal { .. }
             | Op::StrCharCodeAt { .. }
             | Op::NewObjectLiteral { .. }
             | Op::NewObject
@@ -671,6 +678,7 @@ impl Op {
             Op::ConstF64(_)
             | Op::GuardNumberAsF64 { .. }
             | Op::I32ToF64 { .. }
+            | Op::U32ToF64 { .. }
             | Op::AddF64 { .. }
             | Op::SubF64 { .. }
             | Op::MulF64 { .. }
@@ -753,6 +761,7 @@ impl Op {
             | Op::LoadConstStr { .. }
             | Op::ToBool { .. }
             | Op::I32ToF64 { .. }
+            | Op::U32ToF64 { .. }
             | Op::F64ToI32 { .. }
             | Op::BoxI32 { .. }
             | Op::BoxF64 { .. }
@@ -828,6 +837,7 @@ impl Op {
             | Op::LoadProtoOverflow { .. }
             | Op::LoadArrayLen { .. }
             | Op::LoadLazyArrayLen { .. }
+            | Op::LoadLazyArrayLenVal { .. }
             | Op::LoadArrayElem { .. }
             | Op::LoadUpvalue { .. }
             | Op::LoadClosedUpvalue { .. }
@@ -907,6 +917,7 @@ impl Op {
             | Op::GuardCoerciblePrim { deopt, .. }
             | Op::TruncToI32 { deopt, .. }
             | Op::LoadLength { deopt, .. }
+            | Op::LoadLazyArrayLen { deopt, .. }
             | Op::AddI32Checked { deopt, .. }
             | Op::SubI32Checked { deopt, .. }
             | Op::MulI32Checked { deopt, .. }
@@ -949,6 +960,7 @@ impl Op {
             | Op::GuardCoerciblePrim { deopt, .. }
             | Op::TruncToI32 { deopt, .. }
             | Op::LoadLength { deopt, .. }
+            | Op::LoadLazyArrayLen { deopt, .. }
             | Op::AddI32Checked { deopt, .. }
             | Op::SubI32Checked { deopt, .. }
             | Op::MulI32Checked { deopt, .. }
@@ -1018,6 +1030,8 @@ pub struct TurboFunc {
     pub deopt_u32_vregs: Vec<Vec<u16>>,
     /// Builtin `Array.prototype.push` object id (for PEA lazy empty-array materialization; `u32::MAX` in synthetic tests).
     pub orig_array_push_oid: u32,
+    /// Snapshot of `vm.array_or_obj_proto_has_accessor` at compile time (guards `is_proven_dense_array_push`).
+    pub array_or_obj_proto_has_accessor: bool,
 }
 
 impl TurboFunc {
@@ -1035,6 +1049,7 @@ impl TurboFunc {
             deopt_mat_plans: Vec::new(),
             deopt_u32_vregs: Vec::new(),
             orig_array_push_oid: u32::MAX,
+            array_or_obj_proto_has_accessor: false,
         }
     }
 
@@ -1285,6 +1300,7 @@ impl TurboFunc {
             | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
             | Op::I32ToF64 { val }
+            | Op::U32ToF64 { val }
             | Op::F64ToI32 { val }
             | Op::TruncToI32 { val, .. }
             | Op::BoxI32 { val }
@@ -1307,7 +1323,8 @@ impl TurboFunc {
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
-            | Op::LoadLazyArrayLen { val }
+            | Op::LoadLazyArrayLen { val, .. }
+            | Op::LoadLazyArrayLenVal { val }
             | Op::EnsureArrayMaterialized { val }
             | Op::Return { val }
             | Op::ThrowJs { val } => emit(val),
@@ -1599,6 +1616,7 @@ impl TurboFunc {
             | Op::GuardCoerciblePrim { val, .. }
             | Op::ToBool { val }
             | Op::I32ToF64 { val }
+            | Op::U32ToF64 { val }
             | Op::F64ToI32 { val }
             | Op::TruncToI32 { val, .. }
             | Op::BoxI32 { val }
@@ -1621,7 +1639,8 @@ impl TurboFunc {
             | Op::GenericIncDec { val, .. }
             | Op::StrictEqConstI32 { val, .. }
             | Op::RequireObjectCoercible { val }
-            | Op::LoadLazyArrayLen { val }
+            | Op::LoadLazyArrayLen { val, .. }
+            | Op::LoadLazyArrayLenVal { val }
             | Op::EnsureArrayMaterialized { val }
             | Op::Return { val }
             | Op::ThrowJs { val } => r(val),

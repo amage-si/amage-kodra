@@ -506,9 +506,9 @@ pub fn instr_written_regs(ins: Instr) -> (Option<u16>, Option<u16>) {
         | Op::DynamicImport
         | Op::LoadImportMeta => (Some(ins.dst), None),
 
-        // `LoadSuperCtor` writes `dst` on every sub-op except flags 4 (CheckSuperNotCalled), 6 (ThrowConstAssign), and 32 (SetHomeProto).
+        // `LoadSuperCtor` writes `dst` on every sub-op except flags 4, 6, 32, 37 (DefinePrivate), 39 (SetPrivate).
         Op::LoadSuperCtor => {
-            if matches!(ins.flags, 4 | 6 | 32) {
+            if matches!(ins.flags, 4 | 6 | 32 | 37 | 39) {
                 (None, None)
             } else {
                 (Some(ins.dst), None)
@@ -586,11 +586,18 @@ pub fn instr_reads_reg(ins: Instr, reg: u16) -> bool {
         | Op::LoadImportMeta => false,
 
         Op::LoadSuperCtor => match ins.flags {
-            0 | 1 | 2 | 5 | 6 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 24 => false,
-            3 | 4 | 8 | 9 | 10 | 13 | 20 | 21 | 27 => ins.a == reg,
+            0 | 1 | 2 | 5 | 6 | 11 | 12 | 14 | 16 | 17 | 18 | 19 | 24 | 34 | 36 => false,
+            3 | 4 | 8 | 9 | 10 | 13 | 20 | 21 | 27 | 35 => ins.a == reg,
             7 | 32 => ins.a == reg || ins.b == reg,
             15 | 22 | 25 => ins.dst == reg || ins.a == reg,
             23 | 26 => ins.dst == reg || ins.a == reg || ins.b == reg,
+            37 => ins.dst == reg || ins.a == reg || ins.a.wrapping_add(1) == reg,
+            38 | 40 => ins.a == reg || ins.a.wrapping_add(1) == reg,
+            39 => {
+                ins.dst == reg
+                    || ins.dst.wrapping_add(1) == reg
+                    || ins.dst.wrapping_add(2) == reg
+            }
             _ => ins.dst == reg || ins.a == reg || ins.b == reg,
         },
 

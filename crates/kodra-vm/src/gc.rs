@@ -1098,6 +1098,24 @@ impl GcScratch {
                 }
             }
         }
+        if !heap.private_elements.is_empty() {
+            for (&(oid, _, _), entry) in &heap.private_elements {
+                if self.old_marked_objects.get(oid as usize) {
+                    match *entry {
+                        crate::heap::PrivateEntry::Field(v)
+                        | crate::heap::PrivateEntry::Method(v) => self.mark_value(v),
+                        crate::heap::PrivateEntry::Accessor { getter, setter } => {
+                            if let Some(g) = getter {
+                                self.mark_value(g);
+                            }
+                            if let Some(s) = setter {
+                                self.mark_value(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn reset_card_table(&mut self, obj_n: usize, map_n: usize, set_n: usize) {
@@ -1356,6 +1374,12 @@ impl GcScratch {
                     if !done {
                         self.mark_value(target);
                     }
+                }
+                IterKind::Custom { target, next_fn } => {
+                    if target != INVALID_OBJ {
+                        self.mark_obj(target);
+                    }
+                    self.mark_value(next_fn);
                 }
                 IterKind::Empty => {}
             }
@@ -1863,6 +1887,9 @@ impl Vm {
                 .saturating_add(std::mem::size_of::<RegExpData>())
                 .saturating_add(rx.pattern.len())
                 .saturating_add(rx.flags.len());
+            if let Some(Some(compiled)) = heap.regexp_compiled.get(i) {
+                rx_bytes = rx_bytes.saturating_add(compiled.approx_bytes());
+            }
         });
         live_bytes = live_bytes.saturating_add(rx_bytes);
 
@@ -1901,7 +1928,7 @@ impl Vm {
                 .saturating_add(std::mem::size_of::<GeneratorData>())
                 .saturating_add(g.saved_regs.capacity().saturating_mul(8))
                 .saturating_add(g.saved_args.capacity().saturating_mul(8))
-                .saturating_add(g.saved_handlers.capacity().saturating_mul(6))
+                .saturating_add(g.saved_handlers.capacity().saturating_mul(12))
                 .saturating_add(g.saved_upvalues.capacity().saturating_mul(16));
         });
         live_bytes = live_bytes.saturating_add(gen_bytes);
@@ -2444,6 +2471,7 @@ impl Vm {
             || !self.heap.finalization_registry_by_oid.is_empty()
             || !self.heap.disposable_stack_by_oid.is_empty()
             || !self.heap.arguments_map.is_empty()
+            || !self.heap.private_elements.is_empty()
             || !self.heap.accessors.is_empty()
         {
             loop {
@@ -2495,6 +2523,30 @@ impl Vm {
                         }
                     }
                 }
+                // Live objects strongly root their out-of-band ES2022 private elements
+                if !self.heap.private_elements.is_empty() {
+                    let before_o = ms.obj_worklist.len();
+                    let before_p = ms.promise_worklist.len();
+                    for (&(oid, _, _), entry) in &self.heap.private_elements {
+                        if ms.marked_objects.get(oid as usize) {
+                            match *entry {
+                                crate::heap::PrivateEntry::Field(v)
+                                | crate::heap::PrivateEntry::Method(v) => ms.mark_value(v),
+                                crate::heap::PrivateEntry::Accessor { getter, setter } => {
+                                    if let Some(g) = getter {
+                                        ms.mark_value(g);
+                                    }
+                                    if let Some(s) = setter {
+                                        ms.mark_value(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
+                        progressed = true;
+                    }
+                }
                 // Live FinalizationRegistry strongly roots its callback and heldValues (NOT targets or tokens!)
                 for (&reg_oid, &fr_idx) in &self.heap.finalization_registry_by_oid {
                     if ms.marked_objects.get(reg_oid as usize) {
@@ -2541,6 +2593,30 @@ impl Vm {
                                 progressed = true;
                             }
                         }
+                    }
+                }
+                // Live objects strongly root their out-of-band ES2022 private elements
+                if !self.heap.private_elements.is_empty() {
+                    let before_o = ms.obj_worklist.len();
+                    let before_p = ms.promise_worklist.len();
+                    for (&(oid, _, _), entry) in &self.heap.private_elements {
+                        if ms.marked_objects.get(oid as usize) {
+                            match *entry {
+                                crate::heap::PrivateEntry::Field(v)
+                                | crate::heap::PrivateEntry::Method(v) => ms.mark_value(v),
+                                crate::heap::PrivateEntry::Accessor { getter, setter } => {
+                                    if let Some(g) = getter {
+                                        ms.mark_value(g);
+                                    }
+                                    if let Some(s) = setter {
+                                        ms.mark_value(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
+                        progressed = true;
                     }
                 }
                 // Live objects strongly root their own getter/setter accessor closures (dead owners
@@ -2964,6 +3040,12 @@ impl Vm {
             self.heap
                 .arguments_map
                 .retain(|&arg_oid, _| ms.marked_objects.get(arg_oid as usize));
+        }
+        // Drop dead out-of-band private elements
+        if !self.heap.private_elements.is_empty() {
+            self.heap
+                .private_elements
+                .retain(|&(oid, _, _), _| ms.marked_objects.get(oid as usize));
         }
 
         // --- 3. Sweep phase ---

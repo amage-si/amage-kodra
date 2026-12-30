@@ -3338,8 +3338,9 @@ impl<'a> LoopEmitter<'a> {
                 // it on the cold guard-miss path BEFORE invoking the non-inlined callee!
                 if let Some((sroa_pidx, sroa_info)) = sroa_call_info {
                     let sroa_have_obj = self.a.create_label();
-                    self.load_reg_raw(Reg::Rax, sroa_info.obj_reg);
-                    self.a.mov_r_imm64(Reg::Rcx, Value::UNDEFINED.bits());
+                    self.a
+                        .mov_rm64(Reg::Rax, Reg::R13, (sroa_info.mat_slot as i32) * 8);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::Ne, sroa_have_obj);
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -3352,7 +3353,8 @@ impl<'a> LoopEmitter<'a> {
                         .call_abs(jit_helpers::jit_new_object_literal as *const () as usize);
                     self.reload_objs_ptr();
                     self.check_exc(Reg::Rax);
-                    self.store_reg_raw(sroa_info.obj_reg, Reg::Rax);
+                    self.a
+                        .mov_mr64(Reg::R13, (sroa_info.mat_slot as i32) * 8, Reg::Rax);
                     self.a.bind_label(sroa_have_obj);
                     self.store_reg_raw(shifted_first_arg.wrapping_add(sroa_pidx), Reg::Rax);
                 }

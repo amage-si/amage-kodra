@@ -490,6 +490,10 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                     Some(k) => FoldAction::RewriteOp(Op::ConstF64((k as f64).to_bits())),
                     None => FoldAction::None,
                 },
+                Op::U32ToF64 { val } => match const_i32(func, val) {
+                    Some(k) => FoldAction::RewriteOp(Op::ConstF64(((k as u32) as f64).to_bits())),
+                    None => FoldAction::None,
+                },
                 Op::F64ToI32 { val } => match def_op(func, val) {
                     Some(Op::ConstF64(bits)) => {
                         FoldAction::RewriteOp(Op::ConstI32(js_f64_to_i32(f64::from_bits(bits))))
@@ -1017,9 +1021,16 @@ fn fold_round(func: &mut TurboFunc) -> bool {
                         FoldAction::None
                     }
                 }
-                Op::LoadLazyArrayLen { val } => {
+                Op::LoadLazyArrayLen { val, .. } => {
                     if const_tagged(func, val) == Some(Value::EMPTY.bits()) {
                         FoldAction::RewriteOp(Op::ConstI32(0))
+                    } else {
+                        FoldAction::None
+                    }
+                }
+                Op::LoadLazyArrayLenVal { val } => {
+                    if const_tagged(func, val) == Some(Value::EMPTY.bits()) {
+                        FoldAction::RewriteOp(Op::ConstTagged(Value::from_int(0).bits()))
                     } else {
                         FoldAction::None
                     }

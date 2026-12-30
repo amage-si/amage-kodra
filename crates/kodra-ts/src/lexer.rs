@@ -672,6 +672,14 @@ impl<'a> Lexer<'a> {
             b'\\' => {
                 escaped = true;
                 self.scan_ident_chars();
+                if self.pos == start as usize {
+                    self.pos += 1;
+                    return Err(TsError::new(
+                        "KODRA_E2001",
+                        "Unexpected character '\\'",
+                        TsSpan::new(start, self.pos as u32),
+                    ));
+                }
                 TokKind::Ident
             }
             c if is_ident_start_byte(c) => {

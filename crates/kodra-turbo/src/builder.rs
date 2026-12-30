@@ -1323,6 +1323,9 @@ pub struct SsaBuilder<'a> {
     /// `CallJs` instructions dynamically guarded by `GuardExactBits` to a JS chunk statically
     /// proven by `chunk_cannot_mutate_array_elems` never to mutate any dense array's length/elements.
     array_safe_calls: rustc_hash::FxHashSet<crate::ir::InstId>,
+    /// `GetElemGeneric` instructions proven getter-free and guarded by
+    /// `GuardExactBits + GuardShape + GuardProtoEpoch` (`pure_const_plain_str_get`).
+    pure_elem_gets: rustc_hash::FxHashSet<crate::ir::InstId>,
     /// Current polymorphic shape split nesting depth (`0` = unsplit).
     split_depth: usize,
     /// `true` if this root chunk has already deopted once in Tier-3 (uses zero-deopt `TurboPropIc`
@@ -1391,6 +1394,7 @@ impl<'a> SsaBuilder<'a> {
         let root_cfg = analyze_bc_cfg(vm, ch);
         let mut func = TurboFunc::new(chunk_idx, ch.param_count, ch.max_regs);
         func.orig_array_push_oid = vm.orig_array_push_oid;
+        func.array_or_obj_proto_has_accessor = vm.array_or_obj_proto_has_accessor;
 
         // Dedicated `BlockId::ENTRY` prologue block (NEVER has predecessors, even if bytecode
         // jumps back to `pc == 0` like `while (...)` at function start!).
@@ -1464,6 +1468,7 @@ impl<'a> SsaBuilder<'a> {
             inline_ckpt_fresh_arrays: Vec::new(),
             inline_ckpt_arrays_only_fresh_elems: true,
             array_safe_calls: rustc_hash::FxHashSet::default(),
+            pure_elem_gets: rustc_hash::FxHashSet::default(),
             split_depth: 0,
             is_recompile,
             deopt_pcs,
@@ -2815,6 +2820,9 @@ impl<'a> SsaBuilder<'a> {
                         .push_inst(cur_bb, Op::StoreGlobal { atom, val, mode }, pc_u32);
                 }
                 BcOp::DefineGlobal => {
+                    if ins.flags >= 2 {
+                        return Err("lexical_define_global");
+                    }
                     self.note_side_effect();
                     let atom = Atom(ins.get_u32());
                     if ins.flags == 1 {
@@ -4669,9 +4677,15 @@ impl<'a> SsaBuilder<'a> {
                             self.note_side_effect();
                             Self::invalidate_env_after_arbitrary_js(env);
                         }
-                        self.func
-                            .push_inst(cur_bb, Op::GetElemGeneric { obj, key, deopt }, pc_u32)
-                            .1
+                        let (elem_iid, elem_res) = self.func.push_inst(
+                            cur_bb,
+                            Op::GetElemGeneric { obj, key, deopt },
+                            pc_u32,
+                        );
+                        if pure_const_plain_str_get.is_some() {
+                            self.pure_elem_gets.insert(elem_iid);
+                        }
+                        elem_res
                     };
                     env.vregs[ins.dst as usize] = res;
                     env.linked_get_prop.remove(&ins.dst);
@@ -5508,6 +5522,8 @@ impl<'a> SsaBuilder<'a> {
                                     );
                                 }
                             }
+                            self.ensure_proto_epoch(cur_bb, deopt, pc_u32, env);
+                        } else if is_array_push_native && !self.vm.array_or_obj_proto_has_accessor {
                             self.ensure_proto_epoch(cur_bb, deopt, pc_u32, env);
                         }
                         is_strictly_pure_native || rollback_safe_push
@@ -7529,6 +7545,139 @@ impl<'a> SsaBuilder<'a> {
                         }
                         for &iid in &self.func.blocks[b.idx()].insts {
                             match self.func.insts[iid.idx()].op {
+                                // Strict whitelist of JS-reentrancy-free ops that CANNOT invoke
+                                // user getters, `valueOf()`, `toString()`, Proxy traps, or
+                                // `Array.prototype` setters that mutate the unrolled array!
+                                Op::ConstI32(_)
+                                | Op::ConstF64(_)
+                                | Op::ConstBool(_)
+                                | Op::ConstTagged(_)
+                                | Op::LoadThis
+                                | Op::LoadArg { .. }
+                                | Op::LoadConstStr { .. }
+                                | Op::LoadUpvalue { .. }
+                                | Op::LoadClosedUpvalue { .. }
+                                | Op::LoadCalleeUpvalue { .. }
+                                | Op::GuardI32 { .. }
+                                | Op::GuardNumberAsF64 { .. }
+                                | Op::GuardObjPtr { .. }
+                                | Op::GuardStr { .. }
+                                | Op::GuardShape { .. }
+                                | Op::GuardKind { .. }
+                                | Op::GuardDenseArray { .. }
+                                | Op::GuardArrayLen { .. }
+                                | Op::GuardProtoEpoch { .. }
+                                | Op::GuardExactBits { .. }
+                                | Op::GuardClosureChunk { .. }
+                                | Op::GuardCoerciblePrim { .. }
+                                | Op::GuardRegExpLastIndexZero { .. }
+                                | Op::BoxI32 { .. }
+                                | Op::BoxF64 { .. }
+                                | Op::BoxBool { .. }
+                                | Op::BoxObjPtr { .. }
+                                | Op::I32ToF64 { .. }
+                                | Op::U32ToF64 { .. }
+                                | Op::F64ToI32 { .. }
+                                | Op::TruncToI32 { .. }
+                                | Op::ToBool { .. }
+                                | Op::AddI32Checked { .. }
+                                | Op::SubI32Checked { .. }
+                                | Op::MulI32Checked { .. }
+                                | Op::ModI32Checked { .. }
+                                | Op::NegI32Checked { .. }
+                                | Op::AddI32Wrap { .. }
+                                | Op::SubI32Wrap { .. }
+                                | Op::MulI32Wrap { .. }
+                                | Op::BitAndI32 { .. }
+                                | Op::BitOrI32 { .. }
+                                | Op::BitXorI32 { .. }
+                                | Op::ShlI32 { .. }
+                                | Op::ShrI32 { .. }
+                                | Op::UshrI32Checked { .. }
+                                | Op::UshrI32ToVal { .. }
+                                | Op::BitNotI32 { .. }
+                                | Op::CmpI32 { .. }
+                                | Op::AddF64 { .. }
+                                | Op::SubF64 { .. }
+                                | Op::MulF64 { .. }
+                                | Op::DivF64 { .. }
+                                | Op::NegF64 { .. }
+                                | Op::SqrtF64 { .. }
+                                | Op::FloorF64 { .. }
+                                | Op::CeilF64 { .. }
+                                | Op::TruncF64 { .. }
+                                | Op::AbsF64 { .. }
+                                | Op::CmpF64 { .. }
+                                | Op::GenericNot { .. }
+                                | Op::GenericTypeof { .. }
+                                | Op::IsTypeof { .. }
+                                | Op::IsNumberPred { .. }
+                                | Op::StrictEqConstI32 { .. }
+                                | Op::GenericStrictEq { .. }
+                                | Op::GenericStrictNeq { .. }
+                                | Op::RequireObjectCoercible { .. }
+                                | Op::LoadOwnInline { .. }
+                                | Op::LoadOwnOverflow { .. }
+                                | Op::LoadProtoInline { .. }
+                                | Op::LoadProtoOverflow { .. }
+                                | Op::LoadArrayLen { .. }
+                                | Op::LoadLazyArrayLen { .. }
+                                | Op::LoadLazyArrayLenVal { .. }
+                                | Op::LoadArrayElem { .. }
+                                | Op::LoadLength { .. }
+                                | Op::StrCharCodeAt { .. }
+                                | Op::NewObject
+                                | Op::NewObjectLiteral { .. }
+                                | Op::NewEmptyArray
+                                | Op::NewArray { .. }
+                                | Op::EnsureArrayMaterialized { .. }
+                                | Op::CreateClosure { .. }
+                                | Op::NewRegExp { .. }
+                                | Op::GcSafepoint { .. }
+                                | Op::Deopt { .. }
+                                | Op::Return { .. }
+                                | Op::ReturnUndefined
+                                | Op::ThrowJs { .. } => {}
+                                Op::GetElemGeneric { .. }
+                                    if self.pure_elem_gets.contains(&iid) => {}
+                                Op::LoadGlobal { deopt, .. } if deopt.is_some() => {}
+                                Op::GenericAdd {
+                                    a,
+                                    b,
+                                    prims_only,
+                                    ..
+                                }
+                                | Op::GenericLt {
+                                    a,
+                                    b,
+                                    prims_only,
+                                    ..
+                                }
+                                | Op::GenericLte {
+                                    a,
+                                    b,
+                                    prims_only,
+                                    ..
+                                }
+                                | Op::GenericGt {
+                                    a,
+                                    b,
+                                    prims_only,
+                                    ..
+                                }
+                                | Op::GenericGte {
+                                    a,
+                                    b,
+                                    prims_only,
+                                    ..
+                                } if prims_only
+                                    || (self.is_coercible_prim(a)
+                                        && self.is_coercible_prim(b)) => {}
+                                Op::GenericEq { a, b } | Op::GenericNeq { a, b }
+                                    if crate::effects::is_null_or_undefined(&self.func, a)
+                                        || crate::effects::is_null_or_undefined(&self.func, b)
+                                        || (self.is_coercible_prim(a)
+                                            && self.is_coercible_prim(b)) => {}
                                 Op::CallJs { .. } if self.array_safe_calls.contains(&iid) => {}
                                 Op::DefinePropGeneric { obj, .. }
                                     if obj.is_valid()
@@ -7553,21 +7702,6 @@ impl<'a> SsaBuilder<'a> {
                                             Op::NewObject
                                         )
                                         && self.is_fresh_plain_spread_src(src) => {}
-                                Op::CallJs { .. }
-                                | Op::CallSelf { .. }
-                                | Op::CallDirectChunk { .. }
-                                | Op::ConstructJs { .. }
-                                | Op::SetElemGeneric { .. }
-                                | Op::ArraySpread { .. }
-                                | Op::ObjectSpread { .. }
-                                | Op::DefinePropGeneric { .. }
-                                | Op::StoreGlobal { .. }
-                                | Op::StoreUpvalue { .. }
-                                | Op::StoreCalleeUpvalue { .. }
-                                | Op::SetPropGeneric { .. } => {
-                                    unroll_audit_failed = true;
-                                    break 'audit;
-                                }
                                 Op::StoreArrayElem { obj_ptr, .. } => {
                                     let ok = obj_ptr.is_valid()
                                         && self.func.values[obj_ptr.idx()].def_inst
@@ -7602,34 +7736,16 @@ impl<'a> SsaBuilder<'a> {
                                     this_val: tv,
                                     ..
                                 } => {
-                                    let safe_readonly = expected_oid == vm.orig_regexp_test_oid
-                                        || expected_oid == vm.orig_regexp_exec_oid
-                                        || expected_oid == vm.orig_set_has_oid
+                                    let safe_readonly = expected_oid == vm.orig_set_has_oid
                                         || expected_oid == vm.orig_map_get_oid
                                         || expected_oid == vm.orig_map_has_oid
                                         || expected_oid == vm.orig_array_is_array_oid
-                                        || expected_oid == vm.orig_arr_at_oid
                                         || expected_oid == vm.orig_num_is_integer_oid
                                         || expected_oid == vm.orig_num_is_safe_integer_oid
                                         || expected_oid == vm.orig_num_is_nan_oid
-                                        || expected_oid == vm.orig_num_is_finite_oid
-                                        || expected_oid == vm.orig_math_floor_oid
-                                        || expected_oid == vm.orig_math_ceil_oid
-                                        || expected_oid == vm.orig_math_trunc_oid
-                                        || expected_oid == vm.orig_math_round_oid
-                                        || expected_oid == vm.orig_math_abs_oid
-                                        || expected_oid == vm.orig_math_sqrt_oid
-                                        || expected_oid == vm.orig_math_imul_oid
-                                        || expected_oid == vm.orig_str_char_code_at_oid
-                                        || expected_oid == vm.orig_str_slice_oid
-                                        || expected_oid == vm.orig_str_substring_oid
-                                        || expected_oid == vm.orig_str_substr_oid
-                                        || expected_oid == vm.orig_str_index_of_oid
-                                        || expected_oid == vm.orig_str_starts_with_oid
-                                        || expected_oid == vm.orig_str_ends_with_oid
-                                        || expected_oid == vm.orig_str_to_lower_oid
-                                        || expected_oid == vm.orig_str_trim_oid;
+                                        || expected_oid == vm.orig_num_is_finite_oid;
                                     let safe_fresh_push = expected_oid == vm.orig_array_push_oid
+                                        && !vm.array_or_obj_proto_has_accessor
                                         && is_fresh_local_arr(tv);
                                     if !safe_readonly && !safe_fresh_push {
                                         unroll_audit_failed = true;
@@ -7663,7 +7779,10 @@ impl<'a> SsaBuilder<'a> {
                                         q.push(default_bb);
                                     }
                                 }
-                                _ => {}
+                                _ => {
+                                    unroll_audit_failed = true;
+                                    break 'audit;
+                                }
                             }
                         }
                     }

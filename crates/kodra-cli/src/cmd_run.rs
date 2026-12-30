@@ -124,6 +124,9 @@ pub fn cmd_run(opts: RunOpts) -> i32 {
 
     let mut vm = make_vm(opts.use_jit, opts.json);
     apply_sandbox_cli_opts(&mut vm, &opts.sandbox, opts.json);
+    if !opts.sandbox.sandbox {
+        vm.install_cli_timers();
+    }
     vm.trace_jit = opts.trace_jit;
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, Some(&opts.file), opts.force_ts);
@@ -350,6 +353,9 @@ pub fn cmd_eval(opts: EvalOpts) -> i32 {
 
     let mut vm = make_vm(opts.use_jit, opts.json);
     apply_sandbox_cli_opts(&mut vm, &opts.sandbox, opts.json);
+    if !opts.sandbox.sandbox {
+        vm.install_cli_timers();
+    }
     vm.trace_jit = opts.trace_jit;
     vm.trace_jit_stderr = opts.trace_jit && !opts.json;
     configure_cli_loader(&mut vm, opts.stdin_filename.as_deref(), is_ts);

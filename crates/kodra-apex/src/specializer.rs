@@ -3519,12 +3519,10 @@ impl<'a> Specializer<'a> {
                 return Ok(AVal::Const(Value::from_bool(eval_f64_cmp(fa, op, fb))));
             }
             if let (Some(sa), Some(sb)) = (a.as_str_id(), b.as_str_id()) {
-                let ord = self
-                    .vm
-                    .heap
-                    .str_ref(sa)
-                    .encode_utf16()
-                    .cmp(self.vm.heap.str_ref(sb).encode_utf16());
+                let ord = kodra_ast::wtf16::cmp_utf16(
+                    self.vm.heap.str_ref(sa),
+                    self.vm.heap.str_ref(sb),
+                );
                 let ok = match op {
                     NumCmpOp::Lt => ord.is_lt(),
                     NumCmpOp::Lte => ord.is_le(),
@@ -4784,8 +4782,8 @@ impl<'a> Specializer<'a> {
                             Value::from_str_id(self.vm.heap.ascii_char_sids[b as usize])
                         })
                     } else {
-                        s.encode_utf16().nth(idx).map(|u| {
-                            let tmp = String::from_utf16_lossy(&[u]);
+                        kodra_ast::wtf16::char_code_at(s, idx).map(|u| {
+                            let tmp = kodra_ast::wtf16::encode_single_u16(u);
                             Value::from_str_id(self.alloc_str_rooted(&tmp))
                         })
                     };
@@ -5702,11 +5700,10 @@ impl<'a> Specializer<'a> {
                 AVal::VirtualKeys(kid) => {
                     let vm_ref = &*self.vm;
                     self.vkeys[kid as usize].sort_by(|&a, &b| {
-                        vm_ref
-                            .heap
-                            .str_ref(a)
-                            .encode_utf16()
-                            .cmp(vm_ref.heap.str_ref(b).encode_utf16())
+                        kodra_ast::wtf16::cmp_utf16(
+                            vm_ref.heap.str_ref(a),
+                            vm_ref.heap.str_ref(b),
+                        )
                     });
                     return Ok(this_arg);
                 }
@@ -5721,11 +5718,10 @@ impl<'a> Specializer<'a> {
                     self.varrs[aid as usize].sort_by(|&a, &b| {
                         let AVal::Const(va) = a else { unreachable!() };
                         let AVal::Const(vb) = b else { unreachable!() };
-                        vm_ref
-                            .heap
-                            .str_ref(va.as_str_id().unwrap())
-                            .encode_utf16()
-                            .cmp(vm_ref.heap.str_ref(vb.as_str_id().unwrap()).encode_utf16())
+                        kodra_ast::wtf16::cmp_utf16(
+                            vm_ref.heap.str_ref(va.as_str_id().unwrap()),
+                            vm_ref.heap.str_ref(vb.as_str_id().unwrap()),
+                        )
                     });
                     self.mat_varrs.remove(&aid);
                     return Ok(this_arg);
@@ -5740,15 +5736,9 @@ impl<'a> Specializer<'a> {
                     }
                     let vm_ref = &*self.vm;
                     self.ventries[eid as usize].sort_by(|&(ka, _), &(kb, _)| {
-                        let ia = vm_ref
-                            .heap
-                            .str_ref(ka)
-                            .encode_utf16()
+                        let ia = kodra_ast::wtf16::utf16_units(vm_ref.heap.str_ref(ka))
                             .chain(std::iter::once(b',' as u16));
-                        let ib = vm_ref
-                            .heap
-                            .str_ref(kb)
-                            .encode_utf16()
+                        let ib = kodra_ast::wtf16::utf16_units(vm_ref.heap.str_ref(kb))
                             .chain(std::iter::once(b',' as u16));
                         ia.cmp(ib)
                     });
@@ -6897,7 +6887,7 @@ fn str_utf16_len(vm: &Vm, sid: u32) -> usize {
     if js.is_ascii_fast() {
         js.len()
     } else {
-        vm.heap.str_ref(sid).encode_utf16().count()
+        kodra_ast::wtf16::utf16_len(vm.heap.str_ref(sid))
     }
 }
 
@@ -6932,8 +6922,8 @@ fn const_str_starts_with(vm: &Vm, sid: u32, pid: u32, pos_opt: Option<f64>) -> b
         let pos = clamp_f64_to_usize(pos_f, s.len());
         return s.as_bytes()[pos..].starts_with(p.as_bytes());
     }
-    let s_u16: Vec<u16> = s.encode_utf16().collect();
-    let p_u16: Vec<u16> = p.encode_utf16().collect();
+    let s_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+    let p_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(p).collect();
     let pos = clamp_f64_to_usize(pos_f, s_u16.len());
     s_u16[pos..].starts_with(&p_u16)
 }
@@ -6949,8 +6939,8 @@ fn const_str_ends_with(vm: &Vm, sid: u32, suf_id: u32, end_opt: Option<f64>) -> 
         let end = clamp_f64_to_usize(end_f, s.len());
         return s.as_bytes()[..end].ends_with(suf.as_bytes());
     }
-    let s_u16: Vec<u16> = s.encode_utf16().collect();
-    let suf_u16: Vec<u16> = suf.encode_utf16().collect();
+    let s_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+    let suf_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(suf).collect();
     let end = clamp_f64_to_usize(end_f, s_u16.len());
     s_u16[..end].ends_with(&suf_u16)
 }
@@ -6967,7 +6957,7 @@ fn const_str_char_code_at(vm: &Vm, sid: u32, idx_f: f64) -> Value {
             None => Value::NAN,
         };
     }
-    match s.encode_utf16().nth(idx) {
+    match kodra_ast::wtf16::char_code_at(s, idx) {
         Some(u) => Value::from_int(u as i32),
         None => Value::NAN,
     }
@@ -6988,8 +6978,8 @@ fn const_str_index_of(vm: &Vm, sid: u32, nid: u32, from_f: f64) -> i32 {
             None => -1,
         };
     }
-    let s_u16: Vec<u16> = s.encode_utf16().collect();
-    let n_u16: Vec<u16> = needle.encode_utf16().collect();
+    let s_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(s).collect();
+    let n_u16: Vec<u16> = kodra_ast::wtf16::utf16_units(needle).collect();
     let start = clamp_f64_to_usize(from_f, s_u16.len());
     if n_u16.is_empty() {
         return start as i32;

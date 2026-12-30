@@ -1055,6 +1055,21 @@ impl<'a> LoopEmitter<'a> {
                 self.a.mov_mi64_sext(Reg::Rsp, off, 0);
                 self.a.mov_mi64_sext(Reg::Rsp, off + 8, 0);
             }
+            if !self.plan.sroa_slots.is_empty() {
+                self.a.mov_r_imm64(Reg::R8, Value::UNDEFINED.bits());
+                self.a.mov_r_imm64(Reg::R9, Value::EMPTY.bits());
+                for info in &self.plan.sroa_slots {
+                    for k in 0..(info.field_count as u16) {
+                        self.a.mov_mr64(
+                            Reg::R13,
+                            ((info.scalar_base + k) as i32) * 8,
+                            Reg::R8,
+                        );
+                    }
+                    self.a
+                        .mov_mr64(Reg::R13, (info.mat_slot as i32) * 8, Reg::R9);
+                }
+            }
         }
 
         // ---- SelfIntKernel: Raw x86-64 Register-to-Register Self-Recursion Kernel ----
@@ -2661,6 +2676,130 @@ impl<'a> LoopEmitter<'a> {
             self.a.jmp(self.pc_labels[0]);
         }
 
+        /// Abruptly close any live sync `for..of` iterator regions not enclosing `target_rip`
+        /// (`Some(stack_off)` when catching into `catch`/`finally`, or `None` when unwinding
+        /// out of the function). Preserves `vm.pending_exception_bits` and reloads `R12`.
+        fn emit_abrupt_close_iter_regions(&mut self, target_rip_slot: Option<i32>) {
+            if self.chunk.iter_close_regions.is_empty() {
+                return;
+            }
+            let regions: Vec<_> = self
+                .chunk
+                .iter_close_regions
+                .iter()
+                .rev()
+                .filter(|r| !r.is_async)
+                .copied()
+                .collect();
+            if regions.is_empty() {
+                return;
+            }
+            for reg in regions {
+                let skip = self.a.create_label();
+                // 1. Only close if `done_reg == Value::FALSE` (active inside loop body).
+                self.load_reg_canon(Reg::Rdx, reg.done_reg, Reg::Rcx);
+                self.a.mov_r_imm64(Reg::Rcx, Value::FALSE.bits());
+                self.a.cmp_rr(Reg::Rdx, Reg::Rcx);
+                self.a.jcc(Cc::Ne, skip);
+
+                // 2. If jumping to a local `catch`/`finally` inside `[start_pc, end_pc)`, keep open!
+                if let Some(tgt_off) = target_rip_slot {
+                    let start_pc = reg.start_pc as usize;
+                    let end_pc = reg.end_pc as usize;
+                    if start_pc < self.pc_labels.len() && end_pc < self.pc_labels.len() {
+                        let do_close = self.a.create_label();
+                        self.a.mov_rm64(Reg::Rcx, Reg::Rsp, tgt_off);
+                        self.a.lea_rip_label(Reg::R8, self.pc_labels[start_pc]);
+                        self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                        self.a.jcc(Cc::B, do_close);
+                        self.a.lea_rip_label(Reg::R8, self.pc_labels[end_pc]);
+                        self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                        self.a.jcc(Cc::B, skip);
+                        self.a.bind_label(do_close);
+                    }
+                }
+
+                // 3. Mark done = TRUE BEFORE calling `.return()` (prevents double-closing).
+                self.a.mov_r_imm64(Reg::Rcx, Value::TRUE.bits());
+                self.store_reg_raw(reg.done_reg, Reg::Rcx);
+
+                let slot = self.fast_iter_slot_for(reg.iter_reg);
+                if slot >= 0 {
+                    let it_off = self.iters_off + (slot as i32) * 16;
+                    let gen_close = self.a.create_label();
+                    let mat_arr = self.a.create_label();
+                    let mat_set = self.a.create_label();
+                    let slow_obj_close = self.a.create_label();
+                    let call_close = self.a.create_label();
+
+                    self.a.mov_rm64(Reg::R8, Reg::Rsp, it_off);
+                    self.a.test_rr(Reg::R8, Reg::R8);
+                    self.a.jcc(Cc::E, slow_obj_close);
+
+                    // Generator (`tag == 2`) ALWAYS invokes `.return()` when closed abruptly!
+                    self.a.mov_rm64(Reg::R9, Reg::Rsp, it_off + 8);
+                    self.a.shr_ri(Reg::R9, 62);
+                    self.a.cmp32_ri(Reg::R9, 2);
+                    self.a.jcc(Cc::E, gen_close);
+
+                    // Fast Array/Set iterator with clean epoch: no `.return()` hook possible!
+                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
+                    self.a
+                        .cmp_rm64(Reg::Rcx, Reg::Rbx, VM_ARRAY_ITER_CLEAN_EPOCH_OFF as i32);
+                    self.a.jcc(Cc::Ne, mat_arr);
+                    self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                    self.a.jmp(skip);
+
+                    self.a.bind_label(gen_close);
+                    self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                    self.a.jmp(slow_obj_close);
+
+                    self.a.bind_label(mat_arr);
+                    self.a.cmp32_ri(Reg::R9, 1);
+                    self.a.jcc(Cc::E, mat_set);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::Rsi, Reg::R8);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                    self.a
+                        .call_abs(jit_materialize_array_iter as *const () as usize);
+                    let after_mat = self.a.create_label();
+                    self.a.jmp(after_mat);
+
+                    self.a.bind_label(mat_set);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_rr(Reg::Rsi, Reg::R8);
+                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                    self.a
+                        .call_abs(loop_materialize_set_iter as *const () as usize);
+
+                    self.a.bind_label(after_mat);
+                    self.reload_objs_ptr();
+                    self.store_reg_raw(reg.iter_reg, Reg::Rax);
+                    self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                    self.a.mov_rr(Reg::Rsi, Reg::Rax);
+                    self.a.jmp(call_close);
+
+                    self.a.bind_label(slow_obj_close);
+                    self.load_reg_canon(Reg::Rsi, reg.iter_reg, Reg::Rcx);
+
+                    self.a.bind_label(call_close);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
+                    self.a
+                        .call_abs(loop_iter_close_abrupt_preserving_exc as *const () as usize);
+                    self.reload_objs_ptr();
+                } else {
+                    self.load_reg_canon(Reg::Rsi, reg.iter_reg, Reg::Rcx);
+                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.a.mov_r_imm64(Reg::Rdx, Value::FALSE.bits());
+                    self.a
+                        .call_abs(loop_iter_close_abrupt_preserving_exc as *const () as usize);
+                    self.reload_objs_ptr();
+                }
+                self.a.bind_label(skip);
+            }
+        }
+
         fn emit_tails(&mut self) {
             self.a.bind_label(self.stack_ovf_lbl);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -2782,6 +2921,8 @@ impl<'a> LoopEmitter<'a> {
                 }
 
                 self.a.bind_label(jump_catch);
+                self.emit_abrupt_close_iter_regions(Some(TMP_SLOT_OFF));
+                self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
                 self.a.jmp_r(Reg::Rdx);
 
                 if self.plan.has_finally {
@@ -2796,6 +2937,7 @@ impl<'a> LoopEmitter<'a> {
                     self.a.mov_mr64(Reg::R10, 8, Reg::Rcx);
                     self.a.add_ri(Reg::R11, 1);
                     self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
+                    self.emit_abrupt_close_iter_regions(Some(TMP_SLOT3_OFF));
                     self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT3_OFF);
                     self.a.jmp_r(Reg::Rdx);
                 }
@@ -2836,6 +2978,7 @@ impl<'a> LoopEmitter<'a> {
             }
 
             self.a.bind_label(self.exc_ret_lbl);
+            self.emit_abrupt_close_iter_regions(None);
             self.a.mov_r_imm64(Reg::Rax, JIT_EXCEPTION_BITS);
 
             self.a.bind_label(self.epilogue_lbl);
@@ -5808,6 +5951,9 @@ impl<'a> LoopEmitter<'a> {
                             Reg::Rax,
                         );
                     }
+                    self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
+                    self.a
+                        .mov_mr64(Reg::R13, (info.mat_slot as i32) * 8, Reg::Rax);
                     self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
                     self.store_reg_raw(obj_reg, Reg::Rax);
                 }
@@ -5841,10 +5987,11 @@ impl<'a> LoopEmitter<'a> {
                 SroaPcAction::ColdMaterializeAndExit { sroa_idx, is_throw } => {
                     let info = self.plan.sroa_slots[sroa_idx as usize];
                     let have_obj = self.a.create_label();
-                    // If a prior guard-missed inlined call already materialized this object into
-                    // `info.obj_reg`, reuse it directly (preserving exact `===` identity!).
-                    self.load_reg_raw(Reg::Rax, info.obj_reg);
-                    self.a.mov_r_imm64(Reg::Rcx, Value::UNDEFINED.bits());
+                    // Check dedicated hidden `info.mat_slot` (initialized to `Value::EMPTY` at
+                    // Alloc and NEVER aliased to user-writable `obj_reg`!).
+                    self.a
+                        .mov_rm64(Reg::Rax, Reg::R13, (info.mat_slot as i32) * 8);
+                    self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                     self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                     self.a.jcc(Cc::Ne, have_obj);
 
@@ -5858,6 +6005,8 @@ impl<'a> LoopEmitter<'a> {
                         .call_abs(jit_helpers::jit_new_object_literal as *const () as usize);
                     self.reload_objs_ptr();
                     self.check_exc(Reg::Rax);
+                    self.a
+                        .mov_mr64(Reg::R13, (info.mat_slot as i32) * 8, Reg::Rax);
                     self.a.bind_label(have_obj);
                     if is_throw {
                         self.a.mov_rr(Reg::Rsi, Reg::Rax);
@@ -7060,6 +7209,18 @@ impl<'a> LoopEmitter<'a> {
                         self.a.mov_r_imm32(Reg::Rsi, atom);
                         self.a
                             .call_abs(loop_define_global_hoist as *const () as usize);
+                        self.reload_objs_ptr();
+                    } else if ins.flags >= 2 {
+                        if ins.flags == 2 || ins.flags == 3 {
+                            self.load_reg_canon(Reg::Rdx, ins.dst, Reg::Rcx);
+                        } else {
+                            self.a.mov_r_imm64(Reg::Rdx, Value::EMPTY.bits());
+                        }
+                        self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                        self.a.mov_r_imm32(Reg::Rsi, atom);
+                        self.a.mov_r_imm32(Reg::Rcx, ins.flags as u32);
+                        self.a
+                            .call_abs(jit_helpers::jit_define_global_lex as *const () as usize);
                         self.reload_objs_ptr();
                     } else {
                         self.load_reg_canon(Reg::Rdx, ins.dst, Reg::Rcx);

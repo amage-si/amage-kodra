@@ -1,3 +1,5 @@
+pub mod wtf16;
+
 use rustc_hash::FxHashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -440,6 +442,13 @@ pub struct Function {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassElemRef {
+    Method(usize),
+    Field(usize),
+    StaticBlock(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct Class {
     pub name: Option<Atom>,
@@ -448,6 +457,7 @@ pub struct Class {
     pub methods: Vec<ClassMethod>,
     pub fields: Vec<ClassField>,
     pub static_blocks: Vec<Vec<Stmt>>,
+    pub elements_order: Vec<ClassElemRef>,
     pub span: Span,
 }
 
@@ -747,7 +757,7 @@ pub enum ExprKind {
         exprs: Vec<Expr>,
     },
     TemplateObject {
-        cooked: Vec<Box<str>>,
+        cooked: Vec<Option<Box<str>>>,
         raw: Vec<Box<str>>,
     },
     FnExpr(Box<Function>),

@@ -219,6 +219,7 @@ pub fn allocate_registers(func: &TurboFunc) -> RegAllocResult {
                     | Op::LoadCalleeUpvalue { .. }
                     | Op::StoreCalleeUpvalue { .. }
                     | Op::GetLengthGeneric { .. }
+                    | Op::LoadLazyArrayLenVal { .. }
                     | Op::LoadLength { .. }
                     | Op::LoadConstStr { .. }
                     | Op::GenericLt { .. }

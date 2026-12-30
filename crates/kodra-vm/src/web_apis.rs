@@ -7,8 +7,11 @@
 
 mod clone_base64;
 mod crypto_api;
+mod crypto_asym;
 mod crypto_primitives;
 mod dom_exception;
+pub(crate) mod events;
+pub(crate) mod form_data;
 mod url;
 
 #[allow(unused_imports)]
@@ -43,10 +46,40 @@ pub struct WebApisState {
     pub(crate) url_search_params_ctor: u32,
     pub(crate) url_search_params_iter_proto: u32,
     pub(crate) dom_exception_ctor: u32,
+    pub(crate) crypto_ctor: u32,
+    pub(crate) crypto_proto: u32,
+    pub(crate) subtle_crypto_ctor: u32,
+    pub(crate) subtle_crypto_proto: u32,
     pub(crate) crypto_key_ctor: u32,
+    pub(crate) event_ctor: u32,
+    pub(crate) event_proto: u32,
+    pub(crate) custom_event_ctor: u32,
+    pub(crate) custom_event_proto: u32,
+    pub(crate) event_target_ctor: u32,
+    pub(crate) event_target_proto: u32,
+    pub(crate) form_data_ctor: u32,
+    pub(crate) form_data_proto: u32,
+    pub(crate) form_data_iter_proto: u32,
 
     // Opaque cryptographic key material kept outside the JS heap (respects `extractable == false`)
     pub(crate) crypto_keys: Vec<crypto_api::CryptoKeyData>,
+    // DOM Event / EventTarget & FormData backing stores (empty at VM startup!)
+    pub(crate) events: Vec<events::EventData>,
+    pub(crate) event_targets: Vec<events::EventTargetData>,
+    pub(crate) form_datas: Vec<form_data::FormDataStore>,
+    pub(crate) form_data_iters: Vec<form_data::FormDataIter>,
+}
+
+impl WebApisState {
+    #[inline]
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    #[inline]
+    pub fn form_data_count(&self) -> usize {
+        self.form_datas.len()
+    }
 }
 
 pub(crate) fn install_web_apis(vm: &mut Vm) {
@@ -61,6 +94,10 @@ pub(crate) fn install_web_apis(vm: &mut Vm) {
 
     // 4. Install `crypto` & `CryptoKey` (`crypto.subtle` & `CryptoKey.prototype` materialized lazily)
     crypto_api::install_crypto_apis(vm);
+
+    // 5. Install `Event`, `CustomEvent`, `EventTarget` & `FormData` (prototypes materialized lazily)
+    events::install_event_apis(vm);
+    form_data::install_form_data(vm);
 }
 
 pub(crate) fn trace_web_apis_roots(state: &WebApisState, mark_obj: &mut dyn FnMut(u32)) {
@@ -75,7 +112,20 @@ pub(crate) fn trace_web_apis_roots(state: &WebApisState, mark_obj: &mut dyn FnMu
         state.url_search_params_ctor,
         state.url_search_params_iter_proto,
         state.dom_exception_ctor,
+        state.crypto_ctor,
+        state.crypto_proto,
+        state.subtle_crypto_ctor,
+        state.subtle_crypto_proto,
         state.crypto_key_ctor,
+        state.event_ctor,
+        state.event_proto,
+        state.custom_event_ctor,
+        state.custom_event_proto,
+        state.event_target_ctor,
+        state.event_target_proto,
+        state.form_data_ctor,
+        state.form_data_proto,
+        state.form_data_iter_proto,
     ] {
         if oid != 0 && oid != INVALID_OBJ {
             mark_obj(oid);
@@ -83,7 +133,27 @@ pub(crate) fn trace_web_apis_roots(state: &WebApisState, mark_obj: &mut dyn FnMu
     }
 }
 
-pub(crate) fn trace_web_apis_values(_state: &WebApisState, _mark_val: &mut dyn FnMut(Value)) {}
+pub(crate) fn trace_web_apis_values(state: &WebApisState, mark_val: &mut dyn FnMut(Value)) {
+    for ev in &state.events {
+        mark_val(ev.target);
+        mark_val(ev.current_target);
+        mark_val(ev.detail);
+    }
+    for et in &state.event_targets {
+        for l in &et.listeners {
+            if !l.removed {
+                mark_val(l.callback);
+            }
+        }
+    }
+    for fd in &state.form_datas {
+        for (_, v) in &fd.entries {
+            if let form_data::FormDataValue::File(fv) = v {
+                mark_val(*fv);
+            }
+        }
+    }
+}
 
 // ============================================================================
 // Shared internal VM helpers for `web_apis` submodules
@@ -189,7 +259,6 @@ pub(crate) fn alloc_array_buffer_from_vec(vm: &mut Vm, bytes: Vec<u8>) -> Result
     if vm.heap.would_exceed_memory_limit(len) {
         return Err(vm.throw_range_error("ArrayBuffer allocation exceeds sandbox memory limit"));
     }
-    vm.heap.charge_bytes(len);
     let oid = vm.heap.alloc_array_buffer(ArrayBufferData {
         data: bytes,
         max_byte_length: None,

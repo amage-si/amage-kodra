@@ -9,8 +9,9 @@
 //! zero global leaks and zero edits to `vm.rs` / `gc.rs`.
 
 use crate::builtins::{
-    alloc_builtin_fn, def_accessor, def_fn_meta, def_fn_named_len, set_prop_attrs, sym_key_atom,
-    to_number_checked, to_primitive, to_string_checked, SYM_TO_STRING_TAG,
+    alloc_builtin_fn, def_accessor, def_fn_meta, def_fn_named_len, make_iter_result,
+    set_prop_attrs, sym_key_atom, to_number_checked, to_primitive, to_string_checked, SYM_ITERATOR,
+    SYM_TO_STRING_TAG,
 };
 use crate::heap::{Accessor, BoundFnData, NativeFnPtr, ObjKind, NO_EXTRA};
 use crate::shape::INVALID_OBJ;
@@ -41,12 +42,18 @@ const G_RTF_CTOR: &str = "\x01intl:rtf_ctor";
 const G_RTF_PROTO: &str = "\x01intl:rtf_proto";
 const G_LF_CTOR: &str = "\x01intl:lf_ctor";
 const G_LF_PROTO: &str = "\x01intl:lf_proto";
+const G_SEG_CTOR: &str = "\x01intl:seg_ctor";
+const G_SEG_PROTO: &str = "\x01intl:seg_proto";
+const G_SEGMENTS_PROTO: &str = "\x01intl:segments_proto";
+const G_SEGMENTS_ITER_PROTO: &str = "\x01intl:segments_iter_proto";
 const G_LAZY_PROTO_GETTER: &str = "\x01intl:lazy_proto";
 
 // Hidden instance brand & payload properties (invisible to JS enumeration)
 const P_BRAND: &str = "\x01intl:brand";
 const P_DATA: &str = "\x01intl:data";
 const P_BOUND_FN: &str = "\x01intl:bound";
+const P_SEG_INPUT: &str = "\x01intl:seg_input";
+const P_SEG_IDX: &str = "\x01intl:seg_idx";
 
 const BRAND_LOCALE: i32 = 1;
 const BRAND_NF: i32 = 2;
@@ -55,6 +62,9 @@ const BRAND_COLL: i32 = 4;
 const BRAND_PR: i32 = 5;
 const BRAND_RTF: i32 = 6;
 const BRAND_LF: i32 = 7;
+const BRAND_SEG: i32 = 8;
+const BRAND_SEGMENTS: i32 = 9;
+const BRAND_SEGMENTS_ITER: i32 = 10;
 
 // ============================================================================
 // Module 1: BCP-47 / UTS 35 Locale Tag Parser, Validator & Canonicalizer
@@ -5646,6 +5656,7 @@ pub fn install_intl(vm: &mut Vm) {
     install_intl_ctor(vm, intl_obj, lazy_getter, "PluralRules", 0, intl_pr_ctor, G_PR_CTOR, true);
     install_intl_ctor(vm, intl_obj, lazy_getter, "RelativeTimeFormat", 0, intl_rtf_ctor, G_RTF_CTOR, true);
     install_intl_ctor(vm, intl_obj, lazy_getter, "ListFormat", 0, intl_lf_ctor, G_LF_CTOR, true);
+    install_intl_ctor(vm, intl_obj, lazy_getter, "Segmenter", 0, intl_seg_ctor, G_SEG_CTOR, true);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5696,6 +5707,8 @@ pub(crate) fn try_materialize_lazy_proto(vm: &mut Vm, oid: u32) -> Option<u32> {
         Some(ensure_rtf_proto(vm))
     } else if oid == get_global_oid(vm, G_LF_CTOR) {
         Some(ensure_lf_proto(vm))
+    } else if oid == get_global_oid(vm, G_SEG_CTOR) {
+        Some(ensure_seg_proto(vm))
     } else {
         None
     }
@@ -5709,6 +5722,7 @@ pub(crate) fn materialize_all_protos(vm: &mut Vm) {
     let _ = ensure_pr_proto(vm);
     let _ = ensure_rtf_proto(vm);
     let _ = ensure_lf_proto(vm);
+    let _ = ensure_seg_proto(vm);
 }
 
 fn intl_lazy_proto_getter(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -7728,4 +7742,619 @@ fn lf_resolved_options(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Valu
     let v = alloc_str_val(vm, &cfg.style);
     set_data_prop(vm, o, "style", v);
     Ok(Value::from_obj_id(o))
+}
+
+// ============================================================================
+// `Intl.Segmenter` (ECMA-402 §19 — Grapheme, Word & Sentence Segmentation)
+// ============================================================================
+
+struct SegmenterConfig {
+    locale: String,
+    granularity: String,
+}
+
+impl SegmenterConfig {
+    fn encode(&self) -> String {
+        format!("{}|{}", self.locale, self.granularity)
+    }
+
+    fn decode(s: &str) -> Self {
+        let mut it = s.splitn(2, '|');
+        Self {
+            locale: it.next().unwrap_or("en").to_owned(),
+            granularity: it.next().unwrap_or("grapheme").to_owned(),
+        }
+    }
+}
+
+#[inline]
+fn is_regional_indicator(cp: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&cp)
+}
+
+#[inline]
+fn is_grapheme_extend(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0300..=0x036F // Combining Diacritical Marks
+        | 0x0483..=0x0489
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0900..=0x0903
+        | 0x093A..=0x094F
+        | 0x0951..=0x0957
+        | 0x0962..=0x0963
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x200C // ZWNJ
+        | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols (incl. U+20E3 keycap)
+        | 0xFE00..=0xFE0F // Variation Selectors
+        | 0xFE20..=0xFE2F // Combining Half Marks
+        | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin tone modifiers
+        | 0xE0020..=0xE007F // Tag characters (subdivision flags)
+        | 0xE0100..=0xE01EF // Variation Selectors Supplement
+    )
+}
+
+#[inline]
+fn is_hangul_l(cp: u32) -> bool {
+    (0x1100..=0x115F).contains(&cp) || (0xA960..=0xA97C).contains(&cp)
+}
+
+#[inline]
+fn is_hangul_v(cp: u32) -> bool {
+    (0x1160..=0x11A7).contains(&cp) || (0xD7B0..=0xD7C6).contains(&cp)
+}
+
+#[inline]
+fn is_hangul_t(cp: u32) -> bool {
+    (0x11A8..=0x11FF).contains(&cp) || (0xD7CB..=0xD7FB).contains(&cp)
+}
+
+#[inline]
+fn is_hangul_lv(cp: u32) -> bool {
+    (0xAC00..=0xD7A3).contains(&cp) && ((cp - 0xAC00) % 28 == 0)
+}
+
+#[inline]
+fn is_hangul_lvt(cp: u32) -> bool {
+    (0xAC00..=0xD7A3).contains(&cp) && ((cp - 0xAC00) % 28 != 0)
+}
+
+struct SegSlice {
+    byte_start: usize,
+    byte_end: usize,
+    u16_start: usize,
+    u16_end: usize,
+    is_word_like: Option<bool>,
+}
+
+/// Extract `(byte_start, byte_end, u16_start, u16_len, code_point)` tokens from a canonical `wtf16` string.
+fn collect_cp_tokens(s: &str) -> Vec<(usize, usize, usize, usize, u32)> {
+    let mut toks = Vec::new();
+    let mut byte_pos = 0usize;
+    let mut u16_pos = 0usize;
+    while let Some((piece, next_byte)) = kodra_ast::wtf16::next_code_point_slice(s, byte_pos) {
+        let mut units = kodra_ast::wtf16::utf16_units(piece);
+        let u0 = units.next().unwrap_or(0);
+        let (cp, u16_len) = if let Some(u1) = units.next() {
+            let cp = 0x10000 + ((((u0 as u32) - 0xD800) << 10) | ((u1 as u32) - 0xDC00));
+            (cp, 2usize)
+        } else {
+            (u0 as u32, 1usize)
+        };
+        toks.push((byte_pos, next_byte, u16_pos, u16_len, cp));
+        byte_pos = next_byte;
+        u16_pos += u16_len;
+    }
+    toks
+}
+
+fn segment_graphemes(s: &str) -> Vec<SegSlice> {
+    let toks = collect_cp_tokens(s);
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let start = i;
+        let mut ri_count = if is_regional_indicator(toks[i].4) { 1usize } else { 0 };
+        i += 1;
+        while i < toks.len() {
+            let prev = toks[i - 1].4;
+            let cur = toks[i].4;
+            // GB3: CR × LF
+            if prev == 0x0D && cur == 0x0A {
+                i += 1;
+                break;
+            }
+            // GB4/GB5: Break before/after CR, LF, Control
+            if prev == 0x0D || prev == 0x0A || cur == 0x0D || cur == 0x0A {
+                break;
+            }
+            // GB6-GB8: Hangul syllable sequences
+            if (is_hangul_l(prev) && (is_hangul_l(cur) || is_hangul_v(cur) || is_hangul_lv(cur) || is_hangul_lvt(cur)))
+                || ((is_hangul_lv(prev) || is_hangul_v(prev)) && (is_hangul_v(cur) || is_hangul_t(cur)))
+                || ((is_hangul_lvt(prev) || is_hangul_t(prev)) && is_hangul_t(cur))
+            {
+                i += 1;
+                continue;
+            }
+            // GB9/GB9a: × (Extend | ZWJ)
+            if is_grapheme_extend(cur) || cur == 0x200D {
+                i += 1;
+                continue;
+            }
+            // GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic
+            if prev == 0x200D && cur >= 0x2000 {
+                i += 1;
+                continue;
+            }
+            // GB12/GB13: Regional Indicator pairs
+            if is_regional_indicator(cur) && ri_count % 2 == 1 {
+                ri_count += 1;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        let last = i - 1;
+        out.push(SegSlice {
+            byte_start: toks[start].0,
+            byte_end: toks[last].1,
+            u16_start: toks[start].2,
+            u16_end: toks[last].2 + toks[last].3,
+            is_word_like: None,
+        });
+    }
+    out
+}
+
+#[inline]
+fn is_word_letter(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(|c| c.is_alphabetic() || c == '_')
+}
+
+#[inline]
+fn is_word_digit(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(|c| c.is_numeric())
+}
+
+#[inline]
+fn is_cjk_ideograph(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3400..=0x4DBF // CJK Ext A
+        | 0x4E00..=0x9FFF // CJK Unified
+        | 0xF900..=0xFAFF // CJK Compatibility
+    )
+}
+
+fn segment_words(s: &str) -> Vec<SegSlice> {
+    let toks = collect_cp_tokens(s);
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let start = i;
+        let cp0 = toks[i].4;
+        if cp0 == 0x0D && i + 1 < toks.len() && toks[i + 1].4 == 0x0A {
+            i += 2;
+            out.push(SegSlice {
+                byte_start: toks[start].0,
+                byte_end: toks[i - 1].1,
+                u16_start: toks[start].2,
+                u16_end: toks[i - 1].2 + toks[i - 1].3,
+                is_word_like: Some(false),
+            });
+            continue;
+        }
+        if is_cjk_ideograph(cp0) {
+            i += 1;
+            while i < toks.len() && is_grapheme_extend(toks[i].4) {
+                i += 1;
+            }
+            out.push(SegSlice {
+                byte_start: toks[start].0,
+                byte_end: toks[i - 1].1,
+                u16_start: toks[start].2,
+                u16_end: toks[i - 1].2 + toks[i - 1].3,
+                is_word_like: Some(true),
+            });
+            continue;
+        }
+        if is_word_letter(cp0) || is_word_digit(cp0) {
+            i += 1;
+            while i < toks.len() {
+                let c = toks[i].4;
+                if is_cjk_ideograph(c) {
+                    break;
+                }
+                if is_word_letter(c) || is_word_digit(c) || is_grapheme_extend(c) || c == 0x200D {
+                    i += 1;
+                    continue;
+                }
+                // MidLetter / MidNumLet (e.g. `don't`, `3.14`, `1,000`) when followed by letter/digit
+                let is_mid_letter = matches!(c, 0x0027 | 0x2019);
+                let is_mid_num = matches!(c, 0x002E | 0x002C);
+                if (is_mid_letter
+                    && is_word_letter(toks[i - 1].4)
+                    && i + 1 < toks.len()
+                    && is_word_letter(toks[i + 1].4))
+                    || (is_mid_num
+                        && is_word_digit(toks[i - 1].4)
+                        && i + 1 < toks.len()
+                        && is_word_digit(toks[i + 1].4))
+                {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            out.push(SegSlice {
+                byte_start: toks[start].0,
+                byte_end: toks[i - 1].1,
+                u16_start: toks[start].2,
+                u16_end: toks[i - 1].2 + toks[i - 1].3,
+                is_word_like: Some(true),
+            });
+            continue;
+        }
+        // Horizontal whitespace runs stay grouped per UAX #29 WB3d
+        if char::from_u32(cp0).is_some_and(|c| c.is_whitespace() && c != '\n' && c != '\r') {
+            i += 1;
+            while i < toks.len()
+                && char::from_u32(toks[i].4)
+                    .is_some_and(|c| c.is_whitespace() && c != '\n' && c != '\r')
+            {
+                i += 1;
+            }
+            out.push(SegSlice {
+                byte_start: toks[start].0,
+                byte_end: toks[i - 1].1,
+                u16_start: toks[start].2,
+                u16_end: toks[i - 1].2 + toks[i - 1].3,
+                is_word_like: Some(false),
+            });
+            continue;
+        }
+        // Punctuation / symbols / emoji: absorb grapheme cluster tail
+        i += 1;
+        while i < toks.len() && (is_grapheme_extend(toks[i].4) || toks[i].4 == 0x200D) {
+            i += 1;
+            if i < toks.len() && toks[i - 1].4 == 0x200D {
+                i += 1;
+            }
+        }
+        out.push(SegSlice {
+            byte_start: toks[start].0,
+            byte_end: toks[i - 1].1,
+            u16_start: toks[start].2,
+            u16_end: toks[i - 1].2 + toks[i - 1].3,
+            is_word_like: Some(false),
+        });
+    }
+    out
+}
+
+fn segment_sentences(s: &str) -> Vec<SegSlice> {
+    let toks = collect_cp_tokens(s);
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let start = i;
+        while i < toks.len() {
+            let cp = toks[i].4;
+            if cp == 0x0A {
+                i += 1;
+                break;
+            }
+            if cp == 0x0D {
+                i += 1;
+                if i < toks.len() && toks[i].4 == 0x0A {
+                    i += 1;
+                }
+                break;
+            }
+            let is_term = matches!(cp, 0x002E | 0x0021 | 0x003F | 0x3002 | 0xFF01 | 0xFF1F);
+            if is_term {
+                // Avoid splitting inside decimal numbers like `3.14`
+                if cp == 0x002E
+                    && i > start
+                    && is_word_digit(toks[i - 1].4)
+                    && i + 1 < toks.len()
+                    && is_word_digit(toks[i + 1].4)
+                {
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                // Absorb repeated terminators (`...`, `?!`)
+                while i < toks.len()
+                    && matches!(toks[i].4, 0x002E | 0x0021 | 0x003F | 0x3002 | 0xFF01 | 0xFF1F)
+                {
+                    i += 1;
+                }
+                // Absorb closing quotes / brackets
+                while i < toks.len()
+                    && matches!(
+                        toks[i].4,
+                        0x0022 | 0x0027 | 0x0029 | 0x005D | 0x007D | 0x201D | 0x2019 | 0x00BB
+                    )
+                {
+                    i += 1;
+                }
+                // Absorb trailing horizontal whitespace
+                while i < toks.len()
+                    && char::from_u32(toks[i].4)
+                        .is_some_and(|c| c.is_whitespace() && c != '\n' && c != '\r')
+                {
+                    i += 1;
+                }
+                // Absorb trailing newline if immediately following
+                if i < toks.len() && toks[i].4 == 0x0D {
+                    i += 1;
+                    if i < toks.len() && toks[i].4 == 0x0A {
+                        i += 1;
+                    }
+                } else if i < toks.len() && toks[i].4 == 0x0A {
+                    i += 1;
+                }
+                break;
+            }
+            i += 1;
+        }
+        let last = i - 1;
+        out.push(SegSlice {
+            byte_start: toks[start].0,
+            byte_end: toks[last].1,
+            u16_start: toks[start].2,
+            u16_end: toks[last].2 + toks[last].3,
+            is_word_like: None,
+        });
+    }
+    out
+}
+
+fn compute_segments(input: &str, granularity: &str) -> Vec<SegSlice> {
+    match granularity {
+        "word" => segment_words(input),
+        "sentence" => segment_sentences(input),
+        _ => segment_graphemes(input),
+    }
+}
+
+fn alloc_segment_data_obj(vm: &mut Vm, input_val: Value, seg: &str, u16_idx: usize, is_word_like: Option<bool>) -> Value {
+    let o = vm.heap.alloc_plain_obj();
+    let seg_v = alloc_str_val(vm, seg);
+    set_data_prop(vm, o, "segment", seg_v);
+    set_data_prop(vm, o, "index", Value::from_number(u16_idx as f64));
+    set_data_prop(vm, o, "input", input_val);
+    if let Some(wl) = is_word_like {
+        set_data_prop(vm, o, "isWordLike", Value::from_bool(wl));
+    }
+    Value::from_obj_id(o)
+}
+
+fn ensure_seg_proto(vm: &mut Vm) -> u32 {
+    let existing = get_global_oid(vm, G_SEG_PROTO);
+    if is_valid_oid(existing) {
+        return existing;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    set_global_oid(vm, G_SEG_PROTO, proto);
+    set_to_string_tag(vm, proto, "Intl.Segmenter");
+
+    def_fn_named_len(vm, proto, "segment", 1, seg_segment);
+    def_fn_named_len(vm, proto, "resolvedOptions", 0, seg_resolved_options);
+
+    let ctor = get_global_oid(vm, G_SEG_CTOR);
+    finalize_lazy_prototype(vm, ctor, proto);
+    proto
+}
+
+fn ensure_segments_proto(vm: &mut Vm) -> u32 {
+    let existing = get_global_oid(vm, G_SEGMENTS_PROTO);
+    if is_valid_oid(existing) {
+        return existing;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    vm.heap.mark_as_proto(proto);
+    set_global_oid(vm, G_SEGMENTS_PROTO, proto);
+
+    def_fn_named_len(vm, proto, "containing", 1, segments_containing);
+    let k_iter = sym_key_atom(vm, SYM_ITERATOR);
+    let iter_fn = alloc_builtin_fn(vm, k_iter, 0, segments_symbol_iterator);
+    vm.heap
+        .set_own_prop(proto, k_iter, Value::from_obj_id(iter_fn));
+    set_prop_attrs(vm, proto, k_iter, true, false, true);
+    proto
+}
+
+fn ensure_segments_iter_proto(vm: &mut Vm) -> u32 {
+    let existing = get_global_oid(vm, G_SEGMENTS_ITER_PROTO);
+    if is_valid_oid(existing) {
+        return existing;
+    }
+    let proto = vm.heap.alloc_plain_obj();
+    if vm.heap.iterator_proto != INVALID_OBJ {
+        vm.heap.set_proto(proto, vm.heap.iterator_proto);
+    }
+    vm.heap.mark_as_proto(proto);
+    set_global_oid(vm, G_SEGMENTS_ITER_PROTO, proto);
+    set_to_string_tag(vm, proto, "Segmenter String Iterator");
+
+    def_fn_named_len(vm, proto, "next", 0, segments_iter_next);
+    let k_iter = sym_key_atom(vm, SYM_ITERATOR);
+    let self_fn = alloc_builtin_fn(vm, k_iter, 0, segments_iter_self);
+    vm.heap
+        .set_own_prop(proto, k_iter, Value::from_obj_id(self_fn));
+    set_prop_attrs(vm, proto, k_iter, true, false, true);
+    proto
+}
+
+fn intl_seg_ctor(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    if vm.current_new_target.is_undefined() {
+        return Err(vm.throw_type_error("Constructor Intl.Segmenter requires 'new'"));
+    }
+    let locales_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let options_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let requested = canonicalize_locale_list(vm, locales_arg)?;
+    let opts = coerce_options_to_object(vm, options_arg, true)?;
+
+    let _locale_matcher = get_string_opt(vm, opts, "localeMatcher", &["lookup", "best fit"])?;
+    let granularity = get_string_opt(vm, opts, "granularity", &["grapheme", "word", "sentence"])?
+        .unwrap_or_else(|| "grapheme".to_owned());
+
+    let (base_locale, _) = resolve_locale(&requested);
+    let cfg = SegmenterConfig {
+        locale: base_locale,
+        granularity,
+    };
+
+    let default_proto = ensure_seg_proto(vm);
+    let proto = crate::builtins::proto_from_new_target(vm, default_proto)?;
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    set_instance_data(vm, oid, BRAND_SEG, cfg.encode());
+    Ok(Value::from_obj_id(oid))
+}
+
+fn seg_resolved_options(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let (_, data) = require_brand(vm, this, BRAND_SEG, "Intl.Segmenter")?;
+    let cfg = SegmenterConfig::decode(&data);
+    let o = vm.heap.alloc_plain_obj();
+    let v = alloc_str_val(vm, &cfg.locale);
+    set_data_prop(vm, o, "locale", v);
+    let v = alloc_str_val(vm, &cfg.granularity);
+    set_data_prop(vm, o, "granularity", v);
+    Ok(Value::from_obj_id(o))
+}
+
+fn seg_segment(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, data) = require_brand(vm, this, BRAND_SEG, "Intl.Segmenter")?;
+    let input_str = to_string_checked(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+    let input_val = alloc_string_val(vm, input_str);
+    let proto = ensure_segments_proto(vm);
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    set_instance_data(vm, oid, BRAND_SEGMENTS, data);
+    let k_in = vm.interner.intern(P_SEG_INPUT);
+    vm.heap.set_own_prop(oid, k_in, input_val);
+    Ok(Value::from_obj_id(oid))
+}
+
+fn segments_containing(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let (oid, data) = require_brand(vm, this, BRAND_SEGMENTS, "Segments")?;
+    let cfg = SegmenterConfig::decode(&data);
+    let k_in = vm.interner.intern(P_SEG_INPUT);
+    let input_val = vm
+        .heap
+        .get_own_prop(oid, k_in)
+        .unwrap_or(Value::from_str_id(0));
+    let input_str = input_val
+        .as_str_id()
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+
+    let n = match args.first().copied() {
+        None => 0.0,
+        Some(v) if v.is_undefined() => 0.0,
+        Some(v) => {
+            let num = to_number_checked(vm, v)?;
+            if num.is_nan() || num == 0.0 {
+                0.0
+            } else {
+                num.trunc()
+            }
+        }
+    };
+    let u16_len = kodra_ast::wtf16::utf16_len(&input_str);
+    if n < 0.0 || n >= u16_len as f64 || !n.is_finite() {
+        return Ok(Value::UNDEFINED);
+    }
+    let idx = n as usize;
+    let segs = compute_segments(&input_str, &cfg.granularity);
+    for seg in segs {
+        if idx >= seg.u16_start && idx < seg.u16_end {
+            let slice = &input_str[seg.byte_start..seg.byte_end];
+            return Ok(alloc_segment_data_obj(
+                vm,
+                input_val,
+                slice,
+                seg.u16_start,
+                seg.is_word_like,
+            ));
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn segments_symbol_iterator(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let (oid, data) = require_brand(vm, this, BRAND_SEGMENTS, "Segments")?;
+    let k_in = vm.interner.intern(P_SEG_INPUT);
+    let input_val = vm
+        .heap
+        .get_own_prop(oid, k_in)
+        .unwrap_or(Value::from_str_id(0));
+    let proto = ensure_segments_iter_proto(vm);
+    let shape = vm.heap.shapes.root_for_proto(proto);
+    let iter_oid = vm.heap.alloc_obj(shape, ObjKind::Plain, NO_EXTRA);
+    set_instance_data(vm, iter_oid, BRAND_SEGMENTS_ITER, data);
+    vm.heap.set_own_prop(iter_oid, k_in, input_val);
+    let k_idx = vm.interner.intern(P_SEG_IDX);
+    vm.heap.set_own_prop(iter_oid, k_idx, Value::from_int(0));
+    Ok(Value::from_obj_id(iter_oid))
+}
+
+fn segments_iter_self(_vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(this)
+}
+
+fn segments_iter_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let (oid, data) = require_brand(vm, this, BRAND_SEGMENTS_ITER, "Segment Iterator")?;
+    let cfg = SegmenterConfig::decode(&data);
+    let k_in = vm.interner.intern(P_SEG_INPUT);
+    let k_idx = vm.interner.intern(P_SEG_IDX);
+    let input_val = vm
+        .heap
+        .get_own_prop(oid, k_in)
+        .unwrap_or(Value::from_str_id(0));
+    let cur_idx = vm
+        .heap
+        .get_own_prop(oid, k_idx)
+        .and_then(Value::as_int)
+        .unwrap_or(0) as usize;
+    let input_str = input_val
+        .as_str_id()
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+    let segs = compute_segments(&input_str, &cfg.granularity);
+    if cur_idx >= segs.len() {
+        return Ok(make_iter_result(vm, Value::UNDEFINED, true));
+    }
+    let seg = &segs[cur_idx];
+    vm.heap
+        .set_own_prop(oid, k_idx, Value::from_int((cur_idx + 1) as i32));
+    let slice = &input_str[seg.byte_start..seg.byte_end];
+    let obj = alloc_segment_data_obj(vm, input_val, slice, seg.u16_start, seg.is_word_like);
+    Ok(make_iter_result(vm, obj, false))
 }

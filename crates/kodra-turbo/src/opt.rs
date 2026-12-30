@@ -203,6 +203,7 @@ fn thread_const_branch_headers(func: &mut TurboFunc) -> bool {
                     | Op::ConstBool(_)
                     | Op::ConstTagged(_)
                     | Op::LoadLazyArrayLen { .. }
+                    | Op::LoadLazyArrayLenVal { .. }
                     | Op::BoxI32 { .. }
                     | Op::CmpI32 { .. }
                     | Op::ToBool { .. } => true,
@@ -290,12 +291,23 @@ fn thread_const_branch_headers(func: &mut TurboFunc) -> bool {
                             Op::ConstTagged(bits) => {
                                 env.insert(res, AbsVal::Tagged(bits));
                             }
-                            Op::LoadLazyArrayLen { val } => {
+                            Op::LoadLazyArrayLen { val, .. } => {
                                 if matches!(
                                     lookup(&env, val),
                                     Some(AbsVal::Tagged(bits)) if bits == kodra_vm::Value::EMPTY.bits()
                                 ) {
                                     env.insert(res, AbsVal::I32(0));
+                                }
+                            }
+                            Op::LoadLazyArrayLenVal { val } => {
+                                if matches!(
+                                    lookup(&env, val),
+                                    Some(AbsVal::Tagged(bits)) if bits == kodra_vm::Value::EMPTY.bits()
+                                ) {
+                                    env.insert(
+                                        res,
+                                        AbsVal::Tagged(kodra_vm::Value::from_int(0).bits()),
+                                    );
                                 }
                             }
                             Op::BoxI32 { val } => {
@@ -2125,8 +2137,23 @@ pub fn unbox_block_params(func: &mut TurboFunc) -> bool {
                         }
                     }
                     Op::UshrI32ToVal { a, .. } => {
-                        debug_assert_eq!(eff_kind, ParamKind::Uint32);
-                        a
+                        if eff_kind == ParamKind::Uint32 {
+                            a
+                        } else {
+                            debug_assert_eq!(eff_kind, ParamKind::Float64);
+                            let iv = f.values[a.idx()];
+                            if iv.def_inst != InstId::INVALID {
+                                if let Op::ConstI32(c) = f.insts[iv.def_inst.idx()].op {
+                                    return insert_before_terminator(
+                                        f,
+                                        pred,
+                                        Op::ConstF64(((c as u32) as f64).to_bits()),
+                                        pc,
+                                    );
+                                }
+                            }
+                            insert_before_terminator(f, pred, Op::U32ToF64 { val: a }, pc)
+                        }
                     }
                     Op::BoxF64 { val: inner } => {
                         if eff_kind == ParamKind::Uint32 {
@@ -2702,6 +2729,7 @@ enum GvnKey {
     GuardStr(ValueId),
     TruncToI32(ValueId),
     I32ToF64(ValueId),
+    U32ToF64(ValueId),
     BoxI32(ValueId),
     BoxF64(ValueId),
     BoxBool(ValueId),
@@ -2777,9 +2805,13 @@ fn is_proven_readonly_fast_native(op: Op, facts: &DomFacts) -> bool {
 }
 
 /// Returns `true` iff `op` is a proven `Array.prototype.push` onto a fresh local dense array
-/// (only modifies that array's length/elements; NEVER mutates any plain object's shape!).
+/// with NO `Array.prototype`/`Object.prototype` accessors (protected by a dominating `GuardProtoEpoch`),
+/// so it only modifies that array's length/elements and NEVER invokes user setters!
 #[inline]
 fn is_proven_dense_array_push(func: &TurboFunc, op: Op, facts: &DomFacts) -> bool {
+    if func.array_or_obj_proto_has_accessor || facts.proto_epoch_checked.is_none() {
+        return false;
+    }
     if let Op::CallFastNative {
         callee,
         expected_oid,
@@ -3112,19 +3144,43 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
     }
 
     // Identify merge blocks whose predecessor region since `idom[bb]` may mutate specific heap
-    // regions (using the fine-grained `EffectMask` lattice so allocations, read-only natives,
-    // local array pushes, and fresh-plain `{}` builds NEVER wipe unrelated upvalues/shapes/fields!).
-    let mut guarded_exact_callees: FxHashSet<(ValueId, u64)> = FxHashSet::default();
+    // regions (using true dominance for `GuardExactBits` and `GuardProtoEpoch`!).
+    let mut exact_guard_locs: FxHashMap<(ValueId, u64), Vec<(BlockId, usize)>> =
+        FxHashMap::default();
+    let mut proto_guard_locs: Vec<(BlockId, usize)> = Vec::new();
     for &bb in rpo {
-        for &iid in &func.blocks[bb.idx()].insts {
-            if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
-                guarded_exact_callees.insert((val, expected));
+        for (pos, &iid) in func.blocks[bb.idx()].insts.iter().enumerate() {
+            match func.insts[iid.idx()].op {
+                Op::GuardExactBits { val, expected, .. } => {
+                    exact_guard_locs
+                        .entry((val, expected))
+                        .or_default()
+                        .push((bb, pos));
+                }
+                Op::GuardProtoEpoch { .. } => {
+                    proto_guard_locs.push((bb, pos));
+                }
+                _ => {}
             }
         }
     }
+    let has_dom_exact = |use_bb: BlockId, use_pos: usize, key: (ValueId, u64)| -> bool {
+        exact_guard_locs.get(&key).is_some_and(|locs| {
+            locs.iter().any(|&(gbb, gpos)| {
+                (gbb == use_bb && gpos < use_pos)
+                    || (gbb != use_bb && dom.dominates(gbb, use_bb))
+            })
+        })
+    };
+    let has_dom_proto = |use_bb: BlockId, use_pos: usize| -> bool {
+        proto_guard_locs.iter().any(|&(gbb, gpos)| {
+            (gbb == use_bb && gpos < use_pos)
+                || (gbb != use_bb && dom.dominates(gbb, use_bb))
+        })
+    };
     use crate::effects::EffectMask;
     let empty_prims: FxHashSet<ValueId> = FxHashSet::default();
-    let is_static_ro_native = |op: Op| -> bool {
+    let is_static_ro_native = |use_bb: BlockId, use_pos: usize, op: Op| -> bool {
         if let Op::CallFastNative {
             callee,
             expected_oid,
@@ -3144,12 +3200,15 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                 || fn_addr == (crate::codegen::turbo_num_is_finite_fast as *const () as usize);
             if readonly {
                 let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
-                return guarded_exact_callees.contains(&(callee, exp));
+                return has_dom_exact(use_bb, use_pos, (callee, exp));
             }
         }
         false
     };
-    let is_static_dense_push = |op: Op| -> bool {
+    let is_static_dense_push = |use_bb: BlockId, use_pos: usize, op: Op| -> bool {
+        if func.array_or_obj_proto_has_accessor || !has_dom_proto(use_bb, use_pos) {
+            return false;
+        }
         if let Op::CallFastNative {
             callee,
             expected_oid,
@@ -3161,7 +3220,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
             let push_addr = kodra_vm::jit_fastpaths::jit_array_push1_fast as *const () as usize;
             if fn_addr == push_addr {
                 let exp = kodra_vm::Value::from_obj_id(expected_oid).bits();
-                if guarded_exact_callees.contains(&(callee, exp))
+                if has_dom_exact(use_bb, use_pos, (callee, exp))
                     && matches!(
                         def_op(func, this_val),
                         Some(
@@ -3180,7 +3239,7 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
     let mut block_write_mask = vec![EffectMask::NONE; nb];
     for &bb in rpo {
         let mut mask = EffectMask::NONE;
-        for &iid in &func.blocks[bb.idx()].insts {
+        for (pos, &iid) in func.blocks[bb.idx()].insts.iter().enumerate() {
             let op = func.insts[iid.idx()].op;
             if op.is_terminator() || matches!(op, Op::GcSafepoint { .. }) {
                 continue;
@@ -3208,8 +3267,8 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                     }
                 }
                 _ => {
-                    let ro = is_static_ro_native(op);
-                    let dp = is_static_dense_push(op);
+                    let ro = is_static_ro_native(bb, pos, op);
+                    let dp = is_static_dense_push(bb, pos, op);
                     crate::effects::op_effects(func, op, &empty_prims, ro, dp).writes
                 }
             };
@@ -3487,6 +3546,24 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         continue;
                     }
                     facts.pure_gvn.insert(GvnKey::I32ToF64(val), res);
+                }
+                Op::U32ToF64 { val } => {
+                    if let Some(Op::ConstI32(c)) = def_op(func, val) {
+                        let bits = ((c as u32) as f64).to_bits();
+                        func.insts[iid.idx()].op = Op::ConstF64(bits);
+                        if let Some(&prev) = facts.pure_gvn.get(&GvnKey::ConstF64(bits)) {
+                            subst.insert(res, prev);
+                            continue;
+                        }
+                        facts.pure_gvn.insert(GvnKey::ConstF64(bits), res);
+                        new_insts.push(iid);
+                        continue;
+                    }
+                    if let Some(&prev) = facts.pure_gvn.get(&GvnKey::U32ToF64(val)) {
+                        subst.insert(res, prev);
+                        continue;
+                    }
+                    facts.pure_gvn.insert(GvnKey::U32ToF64(val), res);
                 }
                 Op::ToBool { val } => {
                     if let Some(Op::BoxBool { val: inner }) = def_op(func, val) {
@@ -3957,16 +4034,10 @@ pub fn gvn_and_guards(func: &mut TurboFunc) {
                         .heap_gvn
                         .retain(|k, _| !matches!(*k, HeapKey::ArrayLen(_) | HeapKey::ObjLength(_)));
                 }
-                Op::StoreGlobal { atom, val, mode } => {
-                    facts.heap_gvn.remove(&HeapKey::GlobalSlot(atom));
-                    if mode == 0 {
-                        facts.heap_gvn.insert(HeapKey::GlobalSlot(atom), val);
-                        facts.heap_gvn.retain(|k, _| matches!(*k, HeapKey::GlobalSlot(a) if a == atom));
-                    } else {
-                        facts.heap_gvn.clear();
-                    }
-                    // Note: global stores on `globalThis` could hit a setter or be ignored if non-writable;
-                    // conservatively clear mutable shapes/heap just like CallOrControl.
+                Op::StoreGlobal { .. } => {
+                    // Global stores on `globalThis` could hit a setter or be ignored if non-writable;
+                    // never forward `GlobalSlot` and conservatively clear mutable shapes/heap.
+                    facts.heap_gvn.clear();
                     facts.known_shapes.clear();
                     facts.known_dense_arrays.clear();
                     facts.proto_epoch_checked = None;
@@ -4110,17 +4181,10 @@ pub fn licm(func: &mut TurboFunc) {
         let mut loop_has_upvalue_write = false;
         let mut loop_has_global_write = false;
         let empty_prims = FxHashSet::default();
-        // Collect `GuardExactBits` dominating or inside the loop so read-only FastNatives
-        // (`Map.get`, `Map.has`, `Set.has`, `Array.isArray`) don't falsely mark `loop_has_call`!
+        // Collect `GuardExactBits` strictly dominating the loop (header + idom ancestors ONLY —
+        // never non-dominating conditional blocks inside the loop body!).
         let mut exact_checked: FxHashSet<(ValueId, u64)> = FxHashSet::default();
-        for &b in &lp.body {
-            for &iid in &func.blocks[b.idx()].insts {
-                if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
-                    exact_checked.insert((val, expected));
-                }
-            }
-        }
-        let mut dom_cur = idom[lp.header.idx()];
+        let mut dom_cur = lp.header;
         while dom_cur != BlockId::INVALID {
             for &iid in &func.blocks[dom_cur.idx()].insts {
                 if let Op::GuardExactBits { val, expected, .. } = func.insts[iid.idx()].op {
@@ -4284,7 +4348,8 @@ pub fn licm(func: &mut TurboFunc) {
                         Op::LoadThis
                         | Op::LoadArg { .. }
                         | Op::LoadConstStr { .. }
-                        | Op::I32ToF64 { .. } => true,
+                        | Op::I32ToF64 { .. }
+                        | Op::U32ToF64 { .. } => true,
                         Op::GuardObjPtr { .. }
                         | Op::GuardStr { .. }
                         | Op::GuardI32 { .. }
@@ -4295,7 +4360,9 @@ pub fn licm(func: &mut TurboFunc) {
                         | Op::GuardProtoEpoch { .. } => {
                             can_hoist_guard && !seen_side_effect && !loop_has_call
                         }
-                        Op::LoadArrayLen { .. } | Op::LoadLazyArrayLen { .. } => {
+                        Op::LoadArrayLen { .. }
+                        | Op::LoadLazyArrayLen { .. }
+                        | Op::LoadLazyArrayLenVal { .. } => {
                             can_hoist_guard && !seen_side_effect && !loop_has_array_write
                         }
                         Op::GuardArrayLen { .. } => {

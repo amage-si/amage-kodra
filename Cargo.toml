@@ -43,13 +43,21 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 cbc = { version = "0.2.1", default-features = false, features = ["zeroize"] }
 ctr = { version = "0.10.1", features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+flate2 = "1.1.5"
 ghash = { version = "0.6.0", features = ["zeroize"] }
 hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "ecdh", "pkcs8"] }
+p384 = { version = "0.14.0", features = ["ecdsa", "ecdh", "pkcs8"] }
+p521 = { version = "0.14.1", features = ["ecdsa", "ecdh", "pkcs8"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
-sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
+pkcs8 = "0.11.0"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+sha1 = { version = "0.11.0", default-features = false, features = ["oid", "zeroize"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["oid", "zeroize"] }
+spki = "0.8.1"
 subtle = "2.6.1"
+unicode-normalization = "0.1.22"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [profile.release]

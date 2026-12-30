@@ -450,6 +450,14 @@ pub struct IterCloseRegion {
     pub is_async: bool,
 }
 
+/// Out-of-line 32-bit `Op::PushHandler` targets used only when `catch_pc` or `finally_pc`
+/// exceeds 16-bit bytecode offsets (`>= 0xFFFF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WideHandler {
+    pub catch_pc: u32,
+    pub finally_pc: u32,
+}
+
 /// A compiled function or top-level script chunk.
 #[derive(Debug, Clone)]
 pub struct Chunk {
@@ -483,8 +491,10 @@ pub struct Chunk {
     pub call_sites: Vec<CallSiteInfo>,
     /// Zero-overhead unwind regions for `for..of` / `for await..of` (inner-to-outer).
     pub iter_close_regions: Vec<IterCloseRegion>,
-    /// Tagged template callsite `(cooked, raw)` string lists.
-    pub template_sites: Vec<(Box<[Box<str>]>, Box<[Box<str>]>)>,
+    /// Out-of-line 32-bit handler targets for `Op::PushHandler` with `flags == 1`.
+    pub wide_handlers: Vec<WideHandler>,
+    /// Tagged template callsite `(cooked, raw)` string lists (`None` cooked = invalid escape -> `undefined`).
+    pub template_sites: Vec<(Box<[Option<Box<str>>]>, Box<[Box<str>]>)>,
     /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
     pub hot_count: u32,
     /// Optional TypeScript type hints preserved by `kodra-ts` for guarded Tier-2 specialization.
@@ -520,9 +530,25 @@ impl Chunk {
             local_names: Vec::new(),
             call_sites: Vec::new(),
             iter_close_regions: Vec::new(),
+            wide_handlers: Vec::new(),
             template_sites: Vec::new(),
             hot_count: 0,
             type_hints: None,
+        }
+    }
+
+    /// Decode `(catch_pc, finally_pc)` for an `Op::PushHandler` instruction (16-bit inline or 32-bit wide).
+    #[inline]
+    pub fn handler_targets(&self, ins: Instr) -> (Option<u32>, Option<u32>) {
+        if ins.flags == 0 {
+            let c = if ins.a != 0xFFFF { Some(ins.a as u32) } else { None };
+            let f = if ins.b != 0xFFFF { Some(ins.b as u32) } else { None };
+            (c, f)
+        } else {
+            let wh = self.wide_handlers[ins.a as usize];
+            let c = if wh.catch_pc != u32::MAX { Some(wh.catch_pc) } else { None };
+            let f = if wh.finally_pc != u32::MAX { Some(wh.finally_pc) } else { None };
+            (c, f)
         }
     }
 

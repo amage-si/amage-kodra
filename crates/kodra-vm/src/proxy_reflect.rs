@@ -225,7 +225,7 @@ fn to_length_checked(vm: &mut Vm, val: Value) -> Result<u64, Value> {
 }
 
 /// ECMA-262 §7.2.4 `IsConstructor(argument)`.
-fn is_constructor(vm: &Vm, v: Value) -> bool {
+pub(crate) fn is_constructor(vm: &Vm, v: Value) -> bool {
     is_constructor_depth(vm, v, 0)
 }
 
@@ -256,9 +256,6 @@ fn is_constructor_depth(vm: &Vm, v: Value, depth: usize) -> bool {
         ObjKind::Proxy => proxy_is_constructor(vm, oid),
         ObjKind::NativeFn => {
             if oid == vm.heap.function_proto {
-                return false;
-            }
-            if vm.get_global(atoms::SYMBOL) == Some(v) {
                 return false;
             }
             if let Some(a) = vm.interner.lookup(PROP_REALM_NON_CTOR) {
@@ -709,6 +706,9 @@ fn obj_define_own_prop_parsed(
         let Some(cur) = parse_desc_from_val(vm, cur_val)? else {
             return Ok(false);
         };
+        if key.is_sym() {
+            return Ok(is_compatible_property_descriptor(vm, false, desc, Some(cur)));
+        }
         if desc.configurable == Some(true)
             || desc.enumerable == Some(false)
             || desc.is_accessor()
@@ -2058,7 +2058,7 @@ fn construct_with_new_target_inner(
                 store_boxed_primitive_shared(vm, box_oid, res);
                 if ctor_name == "String" {
                     if let Some(sid) = res.as_str_id() {
-                        let u16_len = vm.heap.str_ref(sid).encode_utf16().count();
+                        let u16_len = kodra_ast::wtf16::utf16_len(vm.heap.str_ref(sid));
                         vm.heap
                             .set_own_prop(box_oid, atoms::LENGTH, Value::from_int(u16_len as i32));
                         set_prop_attrs(vm, box_oid, atoms::LENGTH, false, false, false);
@@ -4037,7 +4037,15 @@ fn weak_map_construct_with_proto(
 }
 
 fn weak_map_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    weak_map_construct_with_proto(vm, vm.heap.weak_map_proto, args)
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor WeakMap requires 'new'",
+        ));
+    }
+    let proto = crate::builtins::proto_from_new_target(vm, vm.heap.weak_map_proto)?;
+    weak_map_construct_with_proto(vm, proto, args)
 }
 
 fn weak_map_get(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -4254,7 +4262,15 @@ fn weak_set_construct_with_proto(
 }
 
 fn weak_set_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    weak_set_construct_with_proto(vm, vm.heap.weak_set_proto, args)
+    if vm.current_new_target.is_undefined() {
+        return Err(throw_error_kind(
+            vm,
+            "TypeError",
+            "Constructor WeakSet requires 'new'",
+        ));
+    }
+    let proto = crate::builtins::proto_from_new_target(vm, vm.heap.weak_set_proto)?;
+    weak_set_construct_with_proto(vm, proto, args)
 }
 
 fn weak_set_add(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {

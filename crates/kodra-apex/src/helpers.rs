@@ -878,6 +878,6 @@ pub unsafe extern "C" fn apex_str_len(vm: *mut Vm, str_bits: u64) -> i32 {
     if js.is_ascii_fast() {
         js.len() as i32
     } else {
-        vm_ref.heap.str_ref(sid).encode_utf16().count() as i32
+        kodra_ast::wtf16::utf16_len(vm_ref.heap.str_ref(sid)) as i32
     }
 }

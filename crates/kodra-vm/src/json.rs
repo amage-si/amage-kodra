@@ -1206,6 +1206,9 @@ impl<'a> JsonParser<'a> {
             let val = self.parse_value(depth + 1, obj_depth + 1)?;
 
             let (next_shape, slot) = self.heap.shapes.transition_add(cur_shape, atom);
+            if slot == u16::MAX {
+                return Err("JSON object exceeded maximum property count (65534)".into());
+            }
             if next_shape == cur_shape {
                 // Duplicate key: overwrite existing slot, keep shape and property order.
                 can_template = false;
@@ -1935,7 +1938,7 @@ fn decode_unicode_escape_slow(
         return Err(format!("Invalid \\u escape at {pos}"));
     };
     pos += 4;
-    let ch = if (0xD800..=0xDBFF).contains(&code)
+    if (0xD800..=0xDBFF).contains(&code)
         && pos + 6 <= len
         && bytes[pos] == b'\\'
         && bytes[pos + 1] == b'u'
@@ -1944,19 +1947,15 @@ fn decode_unicode_escape_slow(
             if (0xDC00..=0xDFFF).contains(&low) {
                 pos += 6;
                 let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                char::from_u32(cp).unwrap_or('\u{FFFD}')
-            } else {
-                char::from_u32(code).unwrap_or('\u{FFFD}')
+                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                let mut utf8_tmp = [0u8; 4];
+                let encoded = ch.encode_utf8(&mut utf8_tmp);
+                buf.extend_from_slice(encoded.as_bytes());
+                return Ok(pos);
             }
-        } else {
-            char::from_u32(code).unwrap_or('\u{FFFD}')
         }
-    } else {
-        char::from_u32(code).unwrap_or('\u{FFFD}')
-    };
-    let mut utf8_tmp = [0u8; 4];
-    let encoded = ch.encode_utf8(&mut utf8_tmp);
-    buf.extend_from_slice(encoded.as_bytes());
+    }
+    kodra_ast::wtf16::push_utf16_unit_bytes(buf, code as u16);
     Ok(pos)
 }
 
@@ -2383,9 +2382,9 @@ fn write_json_obj_checked(
     depth: usize,
 ) -> Result<(), JsonStringifyFastErr> {
     if depth > MAX_STRINGIFY_DEPTH {
-        return Err(JsonStringifyFastErr::Circular(
-            "Converting circular structure to JSON".into(),
-        ));
+        // Delegate deep graphs (>256) to the general `stringify_with_hooks` path which
+        // tracks exact ancestor cycles (`TypeError`) vs legitimate deep trees (`RangeError` only on stack limit).
+        return Err(JsonStringifyFastErr::Fallback);
     }
     if out.len() > ctx.out_limit {
         return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
@@ -2920,6 +2919,10 @@ fn write_clean_quoted(out: &mut Vec<u8>, bytes: &[u8], with_colon: bool) {
 #[inline]
 fn write_json_string(s: &str, out: &mut Vec<u8>) {
     let bytes = s.as_bytes();
+    if kodra_ast::wtf16::has_sentinel(bytes) {
+        kodra_ast::wtf16::write_json_escaped_bytes(s, out, false);
+        return;
+    }
     let first = find_first_special(bytes);
     if first == bytes.len() {
         write_clean_quoted(out, bytes, false);
@@ -2931,6 +2934,10 @@ fn write_json_string(s: &str, out: &mut Vec<u8>) {
 #[inline]
 fn write_json_key_colon(s: &str, out: &mut Vec<u8>) {
     let bytes = s.as_bytes();
+    if kodra_ast::wtf16::has_sentinel(bytes) {
+        kodra_ast::wtf16::write_json_escaped_bytes(s, out, true);
+        return;
+    }
     let first = find_first_special(bytes);
     if first == bytes.len() {
         write_clean_quoted(out, bytes, true);

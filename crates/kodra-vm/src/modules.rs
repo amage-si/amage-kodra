@@ -355,6 +355,8 @@ pub(crate) struct ModuleRecord {
     /// Pending waiter Promise created on demand if a dynamic `import()` arrives while this
     /// module is still in `ModuleEvalState::Evaluating` (e.g. suspended on top-level `await`).
     pub eval_waiter_oid: Option<u32>,
+    /// Async evaluation Promise returned by a top-level `await` module (or dependent of one).
+    pub eval_promise_oid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -822,6 +824,7 @@ fn load_synthetic_module(
             error_key: None,
             cycle_root: None,
             eval_waiter_oid: None,
+            eval_promise_oid: None,
         },
     );
     Ok(ns_oid)
@@ -902,6 +905,23 @@ fn native_dynamic_import_job(
         }
     }
     let ns_oid = load_link_eval_entry(vm, &resolved, None, false)?;
+    if let Some(rec) = vm.module_state.records.get(&resolved) {
+        if rec.state == ModuleEvalState::Evaluating {
+            if let Some(wait_oid) = rec.eval_waiter_oid {
+                return Ok(Value::from_obj_id(wait_oid));
+            }
+            let (wait_oid, _) = vm.heap.alloc_promise_data(PromiseData {
+                state: PromiseState::Pending,
+                result: Value::UNDEFINED,
+                reactions: Vec::new(),
+            });
+            vm.module_state.env_roots.push(wait_oid);
+            if let Some(rec_mut) = vm.module_state.records.get_mut(&resolved) {
+                rec_mut.eval_waiter_oid = Some(wait_oid);
+            }
+            return Ok(Value::from_obj_id(wait_oid));
+        }
+    }
     Ok(Value::from_obj_id(ns_oid))
 }
 
@@ -1520,6 +1540,39 @@ fn load_link_eval_entry(
     let ns_oid = vm.module_state.records[entry_id].ns_oid;
     if drain {
         vm.drain_microtasks();
+        if let Some(rec) = vm.module_state.records.get(entry_id) {
+            if rec.state == ModuleEvalState::Errored {
+                return Err(get_cached_eval_error(vm, entry_id));
+            }
+            if let Some(ep_oid) = rec.eval_promise_oid {
+                let pid = vm.heap.objects[ep_oid as usize].extra;
+                let (p_state, p_res) = {
+                    let pd = &vm.heap.promises[pid as usize];
+                    (pd.state, pd.result)
+                };
+                match p_state {
+                    PromiseState::Rejected => {
+                        vm.mark_promise_handled_pid(pid);
+                        return Err(p_res);
+                    }
+                    PromiseState::Pending if vm.fail_on_pending_await => {
+                        vm.unsettled_awaits += 1;
+                        return Err(vm.alloc_rich_error(
+                            "Error",
+                            "Top-level await Promise never settled".to_owned(),
+                            Some(codes::E3009_UNSETTLED_AWAIT),
+                            Some(
+                                "Ensure the awaited Promise resolves or rejects on every path."
+                                    .to_owned(),
+                            ),
+                            None,
+                            None,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     Ok(ns_oid)
 }
@@ -2201,10 +2254,7 @@ fn link_batch(
 
         // ECMA-262 §16.2.1.10: sort exported names in ascending UTF-16 code unit order
         live_entries.sort_by(|&(a, _), &(b, _)| {
-            vm.interner
-                .resolve(a)
-                .encode_utf16()
-                .cmp(vm.interner.resolve(b).encode_utf16())
+            kodra_ast::wtf16::cmp_utf16(vm.interner.resolve(a), vm.interner.resolve(b))
         });
 
         let mut ns_live_bindings: Vec<(Atom, u32, Atom)> = Vec::with_capacity(live_entries.len());
@@ -2246,6 +2296,7 @@ fn link_batch(
                 error_key: None,
                 cycle_root: None,
                 eval_waiter_oid: None,
+                eval_promise_oid: None,
             },
         );
     }
@@ -2516,6 +2567,206 @@ fn evaluate_module_entry(vm: &mut Vm, mod_id: &str) -> Result<(), Value> {
     Ok(())
 }
 
+fn attach_tla_scc_reactions(
+    vm: &mut Vm,
+    prom_oid: u32,
+    root_mod_id: &str,
+    scc_mods: Vec<String>,
+) {
+    let payload_oid = vm.heap.alloc_plain_obj();
+    let a_root = vm.interner.intern("\x01tla_root");
+    let a_mods = vm.interner.intern("\x01tla_mods");
+    let root_val = Value::from_str_id(vm.heap.alloc_str(root_mod_id));
+    let mod_vals: Vec<Value> = scc_mods
+        .iter()
+        .map(|m| Value::from_str_id(vm.heap.alloc_str(m)))
+        .collect();
+    let mods_arr = vm.heap.alloc_array(mod_vals);
+    vm.heap.set_own_prop(payload_oid, a_root, root_val);
+    vm.heap
+        .set_own_prop(payload_oid, a_mods, Value::from_obj_id(mods_arr));
+
+    let a_ok = vm.interner.intern("\x01tla_ok");
+    let a_err = vm.interner.intern("\x01tla_err");
+    let ok_nf = vm.heap.alloc_native_fn(a_ok, native_tla_scc_fulfilled);
+    let err_nf = vm.heap.alloc_native_fn(a_err, native_tla_scc_rejected);
+    let ok_bf = vm.heap.alloc_bound_fn(BoundFnData {
+        target: ok_nf,
+        bound_this: Value::from_obj_id(payload_oid),
+        bound_args: Vec::new(),
+    });
+    let err_bf = vm.heap.alloc_bound_fn(BoundFnData {
+        target: err_nf,
+        bound_this: Value::from_obj_id(payload_oid),
+        bound_args: Vec::new(),
+    });
+    let (dummy_oid, dummy_pid) = vm.alloc_pending_promise();
+    vm.module_state
+        .env_roots
+        .extend_from_slice(&[payload_oid, ok_bf, err_bf, dummy_oid]);
+    let pid = vm.heap.objects[prom_oid as usize].extra;
+    vm.mark_promise_handled_pid(pid);
+    let (state, result) = {
+        let pd = &vm.heap.promises[pid as usize];
+        (pd.state, pd.result)
+    };
+    match state {
+        PromiseState::Pending => {
+            vm.heap.promises[pid as usize]
+                .reactions
+                .push(crate::heap::PromiseReaction {
+                    on_fulfilled: Some(Value::from_obj_id(ok_bf)),
+                    on_rejected: Some(Value::from_obj_id(err_bf)),
+                    target_promise: dummy_pid,
+                });
+        }
+        PromiseState::Fulfilled => {
+            vm.microtasks.push_back(Microtask {
+                callback: Value::from_obj_id(ok_bf),
+                arg: result,
+                target_promise: dummy_pid,
+            });
+        }
+        PromiseState::Rejected => {
+            vm.microtasks.push_back(Microtask {
+                callback: Value::from_obj_id(err_bf),
+                arg: result,
+                target_promise: dummy_pid,
+            });
+        }
+    }
+}
+
+fn native_tla_scc_fulfilled(
+    vm: &mut Vm,
+    this_val: Value,
+    _args: &[Value],
+) -> Result<Value, Value> {
+    let Some(payload_oid) = this_val.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let a_root = vm.interner.intern("\x01tla_root");
+    let a_mods = vm.interner.intern("\x01tla_mods");
+    let root_id = vm
+        .heap
+        .get_own_prop(payload_oid, a_root)
+        .and_then(|v| v.as_str_id())
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+    let mods_arr_oid = vm
+        .heap
+        .get_own_prop(payload_oid, a_mods)
+        .and_then(|v| v.as_obj_id());
+    let mut mods: Vec<String> = Vec::new();
+    if let Some(aoid) = mods_arr_oid {
+        let aid = vm.heap.objects[aoid as usize].extra as usize;
+        for &v in &vm.heap.arrays[aid] {
+            if let Some(sid) = v.as_str_id() {
+                mods.push(vm.heap.str_ref(sid).to_owned());
+            }
+        }
+    }
+    let mut to_settle: Vec<(u32, u32)> = Vec::new();
+    for m in &mods {
+        if let Some(rec) = vm.module_state.records.get_mut(m) {
+            if rec.state == ModuleEvalState::Evaluating {
+                rec.state = ModuleEvalState::Evaluated;
+                rec.cycle_root = Some(root_id.clone());
+                if let Some(wait_oid) = rec.eval_waiter_oid.take() {
+                    to_settle.push((wait_oid, rec.ns_oid));
+                }
+            }
+        }
+    }
+    for m in &mods {
+        finalize_evaluated_module(vm, m);
+    }
+    for (wait_oid, ns_oid) in to_settle {
+        schedule_eval_waiter_settlement(vm, wait_oid, Ok(Value::from_obj_id(ns_oid)));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn native_tla_scc_rejected(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let err = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let Some(payload_oid) = this_val.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let a_root = vm.interner.intern("\x01tla_root");
+    let a_mods = vm.interner.intern("\x01tla_mods");
+    let root_id = vm
+        .heap
+        .get_own_prop(payload_oid, a_root)
+        .and_then(|v| v.as_str_id())
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+    let mods_arr_oid = vm
+        .heap
+        .get_own_prop(payload_oid, a_mods)
+        .and_then(|v| v.as_obj_id());
+    let mut mods: Vec<String> = Vec::new();
+    if let Some(aoid) = mods_arr_oid {
+        let aid = vm.heap.objects[aoid as usize].extra as usize;
+        for &v in &vm.heap.arrays[aid] {
+            if let Some(sid) = v.as_str_id() {
+                mods.push(vm.heap.str_ref(sid).to_owned());
+            }
+        }
+    }
+    let mut to_reject: Vec<u32> = Vec::new();
+    for m in &mods {
+        if let Some(rec) = vm.module_state.records.get_mut(m) {
+            rec.cycle_root = Some(root_id.clone());
+            if let Some(wait_oid) = rec.eval_waiter_oid.take() {
+                to_reject.push(wait_oid);
+            }
+        }
+    }
+    record_eval_error(vm, &root_id, err);
+    for m in &mods {
+        if m != &root_id {
+            record_eval_error(vm, m, err);
+        }
+    }
+    for wait_oid in to_reject {
+        schedule_eval_waiter_settlement(vm, wait_oid, Err(err));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn native_tla_dep_continue(
+    vm: &mut Vm,
+    this_val: Value,
+    _args: &[Value],
+) -> Result<Value, Value> {
+    let Some(payload_oid) = this_val.as_obj_id() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let a_mod = vm.interner.intern("\x01tla_mod");
+    let a_thunk = vm.interner.intern("\x01tla_thunk");
+    let mod_id = vm
+        .heap
+        .get_own_prop(payload_oid, a_mod)
+        .and_then(|v| v.as_str_id())
+        .map(|sid| vm.heap.str_ref(sid).to_owned())
+        .unwrap_or_default();
+    let Some(thunk_oid) = vm
+        .heap
+        .get_own_prop(payload_oid, a_thunk)
+        .and_then(|v| v.as_obj_id())
+    else {
+        return Ok(Value::UNDEFINED);
+    };
+    vm.module_state.active_stack.push(mod_id);
+    let res = vm.call_closure(thunk_oid, Value::UNDEFINED, &[]);
+    vm.module_state.active_stack.pop();
+    res
+}
+
 fn inner_evaluate_module(
     vm: &mut Vm,
     mod_id: &str,
@@ -2551,6 +2802,7 @@ fn inner_evaluate_module(
         .unwrap()
         .state = ModuleEvalState::Evaluating;
 
+    let mut pending_dep_prom: Option<u32> = None;
     for dep_id in &deps {
         let dep_state = vm.module_state.records[dep_id].state;
         if dep_state == ModuleEvalState::Linked {
@@ -2579,13 +2831,98 @@ fn inner_evaluate_module(
                 return Err(err);
             }
         }
+        if let Some(dep_ep) = vm.module_state.records[dep_id].eval_promise_oid {
+            let pid = vm.heap.objects[dep_ep as usize].extra;
+            if vm.heap.promises[pid as usize].state == PromiseState::Pending {
+                pending_dep_prom = Some(dep_ep);
+            }
+        }
     }
 
-    if let Some(thunk_oid) = body_thunk_oid {
+    let mut pending_async_prom_oid: Option<u32> = None;
+
+    if let Some(dep_prom_oid) = pending_dep_prom {
+        // Chain this module's execution onto the pending async dependency Promise!
+        let (out_prom_oid, out_pid) = vm.alloc_pending_promise();
+        vm.module_state.env_roots.push(out_prom_oid);
+        if let Some(thunk_oid) = body_thunk_oid {
+            let payload_oid = vm.heap.alloc_plain_obj();
+            let a_mod = vm.interner.intern("\x01tla_mod");
+            let a_thunk = vm.interner.intern("\x01tla_thunk");
+            let mod_val = Value::from_str_id(vm.heap.alloc_str(mod_id));
+            vm.heap.set_own_prop(payload_oid, a_mod, mod_val);
+            vm.heap
+                .set_own_prop(payload_oid, a_thunk, Value::from_obj_id(thunk_oid));
+            let a_cont = vm.interner.intern("\x01tla_cont");
+            let cont_nf = vm.heap.alloc_native_fn(a_cont, native_tla_dep_continue);
+            let cont_bf = vm.heap.alloc_bound_fn(BoundFnData {
+                target: cont_nf,
+                bound_this: Value::from_obj_id(payload_oid),
+                bound_args: Vec::new(),
+            });
+            vm.module_state
+                .env_roots
+                .extend_from_slice(&[payload_oid, cont_bf]);
+            let dep_pid = vm.heap.objects[dep_prom_oid as usize].extra;
+            vm.heap.promises[dep_pid as usize]
+                .reactions
+                .push(crate::heap::PromiseReaction {
+                    on_fulfilled: Some(Value::from_obj_id(cont_bf)),
+                    on_rejected: None,
+                    target_promise: out_pid,
+                });
+        } else {
+            let dep_pid = vm.heap.objects[dep_prom_oid as usize].extra;
+            vm.heap.promises[dep_pid as usize]
+                .reactions
+                .push(crate::heap::PromiseReaction {
+                    on_fulfilled: None,
+                    on_rejected: None,
+                    target_promise: out_pid,
+                });
+        }
+        if let Some(rec) = vm.module_state.records.get_mut(mod_id) {
+            rec.eval_promise_oid = Some(out_prom_oid);
+        }
+        pending_async_prom_oid = Some(out_prom_oid);
+    } else if let Some(thunk_oid) = body_thunk_oid {
         vm.module_state.active_stack.push(mod_id.to_owned());
         let res = vm.call_closure(thunk_oid, Value::UNDEFINED, &[]);
         vm.module_state.active_stack.pop();
-        if let Err(err) = res {
+        let sync_err = match res {
+            Err(err) => Some(err),
+            Ok(ret_val) => {
+                if let Some(prom_oid) = ret_val.as_obj_id() {
+                    if vm.heap.objects[prom_oid as usize].kind == ObjKind::Promise {
+                        let pid = vm.heap.objects[prom_oid as usize].extra;
+                        let (p_state, p_res) = {
+                            let pd = &vm.heap.promises[pid as usize];
+                            (pd.state, pd.result)
+                        };
+                        match p_state {
+                            PromiseState::Fulfilled => None,
+                            PromiseState::Rejected => {
+                                vm.mark_promise_handled_pid(pid);
+                                Some(p_res)
+                            }
+                            PromiseState::Pending => {
+                                vm.module_state.env_roots.push(prom_oid);
+                                if let Some(rec) = vm.module_state.records.get_mut(mod_id) {
+                                    rec.eval_promise_oid = Some(prom_oid);
+                                }
+                                pending_async_prom_oid = Some(prom_oid);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(err) = sync_err {
             // Propagate cycle_root for every module in this SCC so importing any cycle member rejects!
             let mut to_reject: Vec<u32> = Vec::new();
             while let Some(m) = tstate.stack.pop() {
@@ -2608,28 +2945,43 @@ fn inner_evaluate_module(
     }
 
     if tstate.dfs_ancestor[mod_id] == tstate.dfs_index[mod_id] {
-        // Complete SCC rooted at `mod_id`
-        let mut completed_mods: Vec<String> = Vec::new();
-        let mut to_settle: Vec<(u32, u32)> = Vec::new();
-        while let Some(m) = tstate.stack.pop() {
-            if let Some(rec) = vm.module_state.records.get_mut(&m) {
-                rec.state = ModuleEvalState::Evaluated;
-                rec.cycle_root = Some(mod_id.to_owned());
-                if let Some(wait_oid) = rec.eval_waiter_oid.take() {
-                    to_settle.push((wait_oid, rec.ns_oid));
+        if let Some(prom_oid) = pending_async_prom_oid {
+            let mut scc_mods: Vec<String> = Vec::new();
+            while let Some(m) = tstate.stack.pop() {
+                if let Some(rec) = vm.module_state.records.get_mut(&m) {
+                    rec.cycle_root = Some(mod_id.to_owned());
+                }
+                let done = m == mod_id;
+                scc_mods.push(m);
+                if done {
+                    break;
                 }
             }
-            let done = m == mod_id;
-            completed_mods.push(m);
-            if done {
-                break;
+            attach_tla_scc_reactions(vm, prom_oid, mod_id, scc_mods);
+        } else {
+            // Complete SCC rooted at `mod_id` synchronously
+            let mut completed_mods: Vec<String> = Vec::new();
+            let mut to_settle: Vec<(u32, u32)> = Vec::new();
+            while let Some(m) = tstate.stack.pop() {
+                if let Some(rec) = vm.module_state.records.get_mut(&m) {
+                    rec.state = ModuleEvalState::Evaluated;
+                    rec.cycle_root = Some(mod_id.to_owned());
+                    if let Some(wait_oid) = rec.eval_waiter_oid.take() {
+                        to_settle.push((wait_oid, rec.ns_oid));
+                    }
+                }
+                let done = m == mod_id;
+                completed_mods.push(m);
+                if done {
+                    break;
+                }
             }
-        }
-        for m in &completed_mods {
-            finalize_evaluated_module(vm, m);
-        }
-        for (wait_oid, ns_oid) in to_settle {
-            schedule_eval_waiter_settlement(vm, wait_oid, Ok(Value::from_obj_id(ns_oid)));
+            for m in &completed_mods {
+                finalize_evaluated_module(vm, m);
+            }
+            for (wait_oid, ns_oid) in to_settle {
+                schedule_eval_waiter_settlement(vm, wait_oid, Ok(Value::from_obj_id(ns_oid)));
+            }
         }
     }
     Ok(())
@@ -3442,6 +3794,7 @@ fn lower_module_program(
     }
 
     factory_stmts.extend(hoisted_fn_inits);
+    let has_tla = stmts_have_top_level_await(&body_stmts);
     let body_span = match (body_stmts.first(), body_stmts.last()) {
         (Some(f), Some(l)) => f.span.merge(l.span),
         _ => Span::NONE,
@@ -3451,7 +3804,7 @@ fn lower_module_program(
             name: None,
             params: Vec::new(),
             body: body_stmts,
-            is_async: false,
+            is_async: has_tla,
             is_generator: false,
             is_arrow: false,
             is_strict: true,
@@ -3498,6 +3851,201 @@ fn lower_module_program(
         }],
         is_module: false,
         is_strict: true,
+    }
+}
+
+fn stmts_have_top_level_await(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_top_level_await)
+}
+
+fn stmt_has_top_level_await(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Expr(e) | StmtKind::Throw(e) => expr_has_top_level_await(e),
+        StmtKind::Return(opt) => opt.as_ref().is_some_and(expr_has_top_level_await),
+        StmtKind::VarDecl { kind, decls } => {
+            *kind == VarKind::AwaitUsing
+                || decls.iter().any(|d| {
+                    pat_has_top_level_await(&d.pattern)
+                        || d.init.as_ref().is_some_and(expr_has_top_level_await)
+                })
+        }
+        StmtKind::Block(ss) => stmts_have_top_level_await(ss),
+        StmtKind::If { test, consequent, alternate } => {
+            expr_has_top_level_await(test)
+                || stmt_has_top_level_await(consequent)
+                || alternate.as_deref().is_some_and(stmt_has_top_level_await)
+        }
+        StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
+            expr_has_top_level_await(test) || stmt_has_top_level_await(body)
+        }
+        StmtKind::For { init, test, update, body } => {
+            init.as_ref().is_some_and(|i| match i {
+                ForInit::VarDecl(kind, decls) => {
+                    *kind == VarKind::AwaitUsing
+                        || decls.iter().any(|d| {
+                            pat_has_top_level_await(&d.pattern)
+                                || d.init.as_ref().is_some_and(expr_has_top_level_await)
+                        })
+                }
+                ForInit::Expr(e) => expr_has_top_level_await(e),
+            }) || test.as_ref().is_some_and(expr_has_top_level_await)
+                || update.as_ref().is_some_and(expr_has_top_level_await)
+                || stmt_has_top_level_await(body)
+        }
+        StmtKind::ForIn { lhs, rhs, body } => {
+            for_lhs_has_top_level_await(lhs)
+                || expr_has_top_level_await(rhs)
+                || stmt_has_top_level_await(body)
+        }
+        StmtKind::ForOf { lhs, rhs, body, is_await } => {
+            *is_await
+                || for_lhs_has_top_level_await(lhs)
+                || expr_has_top_level_await(rhs)
+                || stmt_has_top_level_await(body)
+        }
+        StmtKind::Switch { discriminant, cases } => {
+            expr_has_top_level_await(discriminant)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_has_top_level_await)
+                        || stmts_have_top_level_await(&c.consequent)
+                })
+        }
+        StmtKind::Try { block, catch, finally } => {
+            stmts_have_top_level_await(block)
+                || catch.as_ref().is_some_and(|h| {
+                    h.param.as_ref().is_some_and(pat_has_top_level_await)
+                        || stmts_have_top_level_await(&h.body)
+                })
+                || finally.as_deref().is_some_and(stmts_have_top_level_await)
+        }
+        StmtKind::Labeled { body, .. } => stmt_has_top_level_await(body),
+        StmtKind::With { obj, body } => {
+            expr_has_top_level_await(obj) || stmt_has_top_level_await(body)
+        }
+        StmtKind::ClassDecl(cls) => class_has_top_level_await(cls),
+        StmtKind::ExportDefault(ed) => match ed {
+            ExportDefaultKind::Expr(e) => expr_has_top_level_await(e),
+            ExportDefaultKind::ClassDecl(c) => class_has_top_level_await(c),
+            ExportDefaultKind::FnDecl(_) => false,
+        },
+        StmtKind::ExportDecl(inner) => stmt_has_top_level_await(inner),
+        StmtKind::FnDecl(_)
+        | StmtKind::Import(_)
+        | StmtKind::ExportNamed(_)
+        | StmtKind::ExportAll(_)
+        | StmtKind::Break(_)
+        | StmtKind::Continue(_)
+        | StmtKind::Empty => false,
+    }
+}
+
+fn for_lhs_has_top_level_await(lhs: &ForLhs) -> bool {
+    match lhs {
+        ForLhs::VarDecl(kind, pattern) => {
+            *kind == VarKind::AwaitUsing || pat_has_top_level_await(pattern)
+        }
+        ForLhs::Target(e) => expr_has_top_level_await(e),
+    }
+}
+
+fn pat_has_top_level_await(pat: &BindingPattern) -> bool {
+    match pat {
+        BindingPattern::Ident(_, _) => false,
+        BindingPattern::Array { elems, rest, .. } => {
+            elems.iter().any(|e| {
+                e.as_ref().is_some_and(|be| {
+                    pat_has_top_level_await(&be.pattern)
+                        || be.default.as_ref().is_some_and(expr_has_top_level_await)
+                })
+            }) || rest.as_deref().is_some_and(pat_has_top_level_await)
+        }
+        BindingPattern::Object { props, .. } => props.iter().any(|p| {
+            prop_key_has_top_level_await(&p.key)
+                || pat_has_top_level_await(&p.pattern)
+                || p.default.as_ref().is_some_and(expr_has_top_level_await)
+        }),
+    }
+}
+
+fn prop_key_has_top_level_await(key: &PropKey) -> bool {
+    match key {
+        PropKey::Computed(e) => expr_has_top_level_await(e),
+        _ => false,
+    }
+}
+
+fn class_has_top_level_await(cls: &Class) -> bool {
+    cls.super_class.as_deref().is_some_and(expr_has_top_level_await)
+        || cls.methods.iter().any(|m| prop_key_has_top_level_await(&m.key))
+        || cls.fields.iter().any(|f| prop_key_has_top_level_await(&f.key))
+}
+
+fn call_arg_has_top_level_await(arg: &CallArg) -> bool {
+    match arg {
+        CallArg::Expr(e) | CallArg::Spread(e) => expr_has_top_level_await(e),
+    }
+}
+
+fn expr_has_top_level_await(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Await(_) => true,
+        ExprKind::FnExpr(_) | ExprKind::Arrow(_) => false,
+        ExprKind::ClassExpr(c) => class_has_top_level_await(c),
+        ExprKind::Paren(e) | ExprKind::Unary { arg: e, .. } | ExprKind::Update { arg: e, .. } => {
+            expr_has_top_level_await(e)
+        }
+        ExprKind::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_top_level_await),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. }
+        | ExprKind::Assign { lhs, rhs, .. } => {
+            expr_has_top_level_await(lhs) || expr_has_top_level_await(rhs)
+        }
+        ExprKind::Conditional { test, consequent, alternate } => {
+            expr_has_top_level_await(test)
+                || expr_has_top_level_await(consequent)
+                || expr_has_top_level_await(alternate)
+        }
+        ExprKind::Sequence(es) => es.iter().any(expr_has_top_level_await),
+        ExprKind::Array(elems) => elems.iter().any(|e| match e {
+            ArrayElem::Hole => false,
+            ArrayElem::Expr(e) | ArrayElem::Spread(e, _) => expr_has_top_level_await(e),
+        }),
+        ExprKind::Object(props) => props.iter().any(|p| match p {
+            ObjProp::KeyValue { key, value, .. } => {
+                prop_key_has_top_level_await(key) || expr_has_top_level_await(value)
+            }
+            ObjProp::Method { key, .. } => prop_key_has_top_level_await(key),
+            ObjProp::Spread(e, _) => expr_has_top_level_await(e),
+            ObjProp::CoverInit { default, .. } => expr_has_top_level_await(default),
+        }),
+        ExprKind::Member { object, .. } | ExprKind::PrivateMember { object, .. } => {
+            expr_has_top_level_await(object)
+        }
+        ExprKind::Index { object, index, .. } => {
+            expr_has_top_level_await(object) || expr_has_top_level_await(index)
+        }
+        ExprKind::PrivateIn { rhs, .. } => expr_has_top_level_await(rhs),
+        ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+            expr_has_top_level_await(callee) || args.iter().any(call_arg_has_top_level_await)
+        }
+        ExprKind::Template { exprs, .. } => exprs.iter().any(expr_has_top_level_await),
+        ExprKind::DynamicImport { specifier, options, .. } => {
+            expr_has_top_level_await(specifier)
+                || options.as_deref().is_some_and(expr_has_top_level_await)
+        }
+        ExprKind::TemplateObject { .. }
+        | ExprKind::Null
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::Str(_)
+        | ExprKind::RegExp { .. }
+        | ExprKind::Ident(_)
+        | ExprKind::This
+        | ExprKind::Super
+        | ExprKind::NewTarget
+        | ExprKind::ImportMeta => false,
     }
 }
 
@@ -4010,6 +4558,7 @@ impl<'a> AstLowerer<'a> {
             methods,
             fields,
             static_blocks,
+            elements_order: cls.elements_order,
             span: cls.span,
         }
     }

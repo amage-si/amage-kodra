@@ -43,6 +43,9 @@ const PROP_TE_BRAND: &str = "\x01te:brand";
 const PROP_TD_ENC: &str = "\x01td:encoding";
 const PROP_TD_FATAL: &str = "\x01td:fatal";
 const PROP_TD_IGNORE_BOM: &str = "\x01td:ignore_bom";
+const PROP_TD_BOM_SEEN: &str = "\x01td:bom_seen";
+const PROP_TD_PENDING: &str = "\x01td:pending";
+const PROP_TD_LEAD_SURR: &str = "\x01td:lead_surr";
 const PROP_AB_IMMUTABLE: &str = "\x01ab:immutable";
 
 /// Returns `true` iff `ab_oid` is an immutable `ArrayBuffer`.
@@ -4839,8 +4842,12 @@ fn te_encode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         Some(v) if !v.is_undefined() => to_string_checked(vm, v)?,
         _ => String::new(),
     };
-    vm.ensure_heap_budget_or_oom(input.len())?;
-    let bytes = input.into_bytes();
+    let utf8_bytes: Vec<u8> = match kodra_ast::wtf16::to_utf8_lossy(&input) {
+        std::borrow::Cow::Borrowed(_) => input.into_bytes(),
+        std::borrow::Cow::Owned(s) => s.into_bytes(),
+    };
+    vm.ensure_heap_budget_or_oom(utf8_bytes.len())?;
+    let bytes = utf8_bytes;
     let len = bytes.len();
     let buf_oid = vm.heap.alloc_array_buffer(ArrayBufferData {
         data: bytes,
@@ -4875,7 +4882,8 @@ fn te_encode_into(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     let mut read_u16 = 0usize;
     let mut written = 0usize;
     let mut char_buf = [0u8; 4];
-    for ch in source.chars() {
+    let utf8_src = kodra_ast::wtf16::to_utf8_lossy(&source);
+    for ch in utf8_src.chars() {
         let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
         if written + encoded.len() > dest.len() {
             break;
@@ -4981,6 +4989,12 @@ fn text_decoder_ctor(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, 
     vm.heap.set_own_prop(oid, k_fatal, Value::from_bool(fatal));
     vm.heap
         .set_own_prop(oid, k_bom, Value::from_bool(ignore_bom));
+    let k_bom_seen = vm.interner.intern(PROP_TD_BOM_SEEN);
+    let k_pending = vm.interner.intern(PROP_TD_PENDING);
+    let k_lead = vm.interner.intern(PROP_TD_LEAD_SURR);
+    vm.heap.set_own_prop(oid, k_bom_seen, Value::FALSE);
+    vm.heap.set_own_prop(oid, k_pending, Value::from_int(0));
+    vm.heap.set_own_prop(oid, k_lead, Value::from_int(0));
     Ok(Value::from_obj_id(oid))
 }
 
@@ -5012,21 +5026,14 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
         ObjKind::ArrayBuffer => {
             let buf = &vm.heap.array_buffers[obj.extra as usize];
             if buf.detached {
-                return Err(throw_error_kind(
-                    vm,
-                    "TypeError",
-                    "Cannot decode a detached ArrayBuffer",
-                ));
+                // WHATWG WebIDL AllowSharedBufferSource / Encoding Standard: detached buffer decodes as empty bytes.
+                return Ok(Vec::new());
             }
             Ok(buf.data.clone())
         }
         ObjKind::TypedArray => {
             if is_typed_array_out_of_bounds(vm, oid) {
-                return Err(throw_error_kind(
-                    vm,
-                    "TypeError",
-                    "Cannot decode a detached or out-of-bounds TypedArray",
-                ));
+                return Ok(Vec::new());
             }
             let ta = vm.heap.typed_arrays[obj.extra as usize];
             let bl = typed_array_byte_length(vm, oid);
@@ -5035,11 +5042,7 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
         }
         ObjKind::DataView => {
             let Some((buf_extra, bo, bl)) = data_view_bounds(vm, oid) else {
-                return Err(throw_error_kind(
-                    vm,
-                    "TypeError",
-                    "Cannot decode a detached or out-of-bounds DataView",
-                ));
+                return Ok(Vec::new());
             };
             Ok(vm.heap.array_buffers[buf_extra].data[bo..bo + bl].to_vec())
         }
@@ -5051,39 +5054,256 @@ fn extract_buffer_source_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value
     }
 }
 
+#[inline]
+fn td_pack_pending(bytes: &[u8]) -> i32 {
+    let len = bytes.len().min(3);
+    let mut packed = len as u32;
+    if len >= 1 {
+        packed |= (bytes[0] as u32) << 8;
+    }
+    if len >= 2 {
+        packed |= (bytes[1] as u32) << 16;
+    }
+    if len >= 3 {
+        packed |= (bytes[2] as u32) << 24;
+    }
+    packed as i32
+}
+
+#[inline]
+fn td_unpack_pending(packed: i32) -> ([u8; 3], usize) {
+    let u = packed as u32;
+    let len = (u & 0xFF).min(3) as usize;
+    (
+        [((u >> 8) & 0xFF) as u8, ((u >> 16) & 0xFF) as u8, ((u >> 24) & 0xFF) as u8],
+        len,
+    )
+}
+
+fn td_reset_state(vm: &mut Vm, oid: u32) {
+    let k_bom_seen = vm.interner.intern(PROP_TD_BOM_SEEN);
+    let k_pending = vm.interner.intern(PROP_TD_PENDING);
+    let k_lead = vm.interner.intern(PROP_TD_LEAD_SURR);
+    vm.heap.set_own_prop(oid, k_bom_seen, Value::FALSE);
+    vm.heap.set_own_prop(oid, k_pending, Value::from_int(0));
+    vm.heap.set_own_prop(oid, k_lead, Value::from_int(0));
+}
+
+fn td_save_state(vm: &mut Vm, oid: u32, bom_seen: bool, pending: &[u8], lead_surr: u16) {
+    let k_bom_seen = vm.interner.intern(PROP_TD_BOM_SEEN);
+    let k_pending = vm.interner.intern(PROP_TD_PENDING);
+    let k_lead = vm.interner.intern(PROP_TD_LEAD_SURR);
+    vm.heap.set_own_prop(oid, k_bom_seen, Value::from_bool(bom_seen));
+    vm.heap
+        .set_own_prop(oid, k_pending, Value::from_int(td_pack_pending(pending)));
+    vm.heap
+        .set_own_prop(oid, k_lead, Value::from_int(lead_surr as i32));
+}
+
+/// WHATWG Encoding Standard §8.1.1 streaming UTF-8 decoder with BOM handling.
+fn decode_utf8_streaming(
+    input: &[u8],
+    fatal: bool,
+    ignore_bom: bool,
+    bom_seen: &mut bool,
+    stream: bool,
+) -> Result<(String, [u8; 3], usize), ()> {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let n = input.len();
+
+    let push_ch = |ch: char, bom_seen: &mut bool, out: &mut String| {
+        if !*bom_seen {
+            *bom_seen = true;
+            if !ignore_bom && ch == '\u{FEFF}' {
+                return;
+            }
+        }
+        out.push(ch);
+    };
+
+    while i < n {
+        let b0 = input[i];
+        if b0 < 0x80 {
+            push_ch(b0 as char, bom_seen, &mut out);
+            i += 1;
+            continue;
+        }
+        let (needed, lower, upper, init_cp): (usize, u8, u8, u32) = match b0 {
+            0xC2..=0xDF => (2, 0x80, 0xBF, (b0 & 0x1F) as u32),
+            0xE0 => (3, 0xA0, 0xBF, (b0 & 0x0F) as u32),
+            0xE1..=0xEC | 0xEE..=0xEF => (3, 0x80, 0xBF, (b0 & 0x0F) as u32),
+            0xED => (3, 0x80, 0x9F, (b0 & 0x0F) as u32),
+            0xF0 => (4, 0x90, 0xBF, (b0 & 0x07) as u32),
+            0xF1..=0xF3 => (4, 0x80, 0xBF, (b0 & 0x07) as u32),
+            0xF4 => (4, 0x80, 0x8F, (b0 & 0x07) as u32),
+            _ => {
+                if fatal {
+                    return Err(());
+                }
+                push_ch('\u{FFFD}', bom_seen, &mut out);
+                i += 1;
+                continue;
+            }
+        };
+
+        // Validate available continuation bytes in sequence (maximal subpart rule)
+        let mut cp = init_cp;
+        let mut valid_len = 1usize;
+        let mut bad = false;
+        while valid_len < needed && i + valid_len < n {
+            let b = input[i + valid_len];
+            let (lo, hi) = if valid_len == 1 {
+                (lower, upper)
+            } else {
+                (0x80, 0xBF)
+            };
+            if b < lo || b > hi {
+                bad = true;
+                break;
+            }
+            cp = (cp << 6) | (b & 0x3F) as u32;
+            valid_len += 1;
+        }
+
+        if bad {
+            if fatal {
+                return Err(());
+            }
+            push_ch('\u{FFFD}', bom_seen, &mut out);
+            i += valid_len;
+            continue;
+        }
+
+        if valid_len < needed {
+            // Incomplete sequence at end of chunk
+            if stream {
+                let mut rem = [0u8; 3];
+                rem[..valid_len].copy_from_slice(&input[i..i + valid_len]);
+                return Ok((out, rem, valid_len));
+            }
+            if fatal {
+                return Err(());
+            }
+            push_ch('\u{FFFD}', bom_seen, &mut out);
+            break;
+        }
+
+        let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+        push_ch(ch, bom_seen, &mut out);
+        i += needed;
+    }
+
+    Ok((out, [0u8; 3], 0))
+}
+
 fn td_decode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let (_, enc, fatal, ignore_bom) = require_text_decoder(vm, this)?;
+    let (oid, enc, fatal, ignore_bom) = require_text_decoder(vm, this)?;
     let input = args.first().copied().unwrap_or(Value::UNDEFINED);
-    if input.is_undefined() {
+    let stream = match args.get(1).copied() {
+        None => false,
+        Some(v) if v.is_nullish() => false,
+        Some(v) if v.is_obj() => {
+            let sv = get_prop_str(vm, v, "stream")?;
+            vm.is_truthy(sv)
+        }
+        Some(_) => {
+            return Err(throw_error_kind(
+                vm,
+                "TypeError",
+                "TextDecodeOptions must be an object",
+            ));
+        }
+    };
+
+    let raw = if input.is_undefined() {
+        Vec::new()
+    } else {
+        extract_buffer_source_bytes(vm, input)?
+    };
+
+    let k_bom_seen = vm.interner.intern(PROP_TD_BOM_SEEN);
+    let k_pending = vm.interner.intern(PROP_TD_PENDING);
+    let k_lead = vm.interner.intern(PROP_TD_LEAD_SURR);
+    let mut bom_seen = vm.heap.get_own_prop(oid, k_bom_seen) == Some(Value::TRUE);
+    let (pend_arr, pend_len) = td_unpack_pending(
+        vm.heap
+            .get_own_prop(oid, k_pending)
+            .and_then(Value::as_int)
+            .unwrap_or(0),
+    );
+    let mut lead_surr = vm
+        .heap
+        .get_own_prop(oid, k_lead)
+        .and_then(Value::as_int)
+        .unwrap_or(0) as u16;
+
+    if raw.is_empty() && pend_len == 0 && lead_surr == 0 {
+        if !stream {
+            td_reset_state(vm, oid);
+        }
         return Ok(Value::from_str_id(0));
     }
-    let raw = extract_buffer_source_bytes(vm, input)?;
-    if vm.heap.max_string_bytes != 0 && raw.len() > vm.heap.max_string_bytes {
+
+    let total_bytes = pend_len + raw.len();
+    if vm.heap.max_string_bytes != 0 && total_bytes > vm.heap.max_string_bytes {
+        if !stream {
+            td_reset_state(vm, oid);
+        }
         return Err(throw_error_kind(vm, "RangeError", "Invalid string length"));
     }
-    vm.ensure_heap_budget_or_oom(raw.len())?;
+    vm.ensure_heap_budget_or_oom(total_bytes)?;
+
+    let combined_owned: Vec<u8>;
+    let data: &[u8] = if pend_len == 0 {
+        &raw
+    } else {
+        let mut v = Vec::with_capacity(total_bytes);
+        v.extend_from_slice(&pend_arr[..pend_len]);
+        v.extend_from_slice(&raw);
+        combined_owned = v;
+        &combined_owned
+    };
+
     let decoded = match enc.as_str() {
         "utf-8" => {
-            let slice = if !ignore_bom && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                &raw[3..]
-            } else {
-                &raw[..]
-            };
-            if fatal {
-                std::str::from_utf8(slice)
-                    .map(str::to_owned)
-                    .map_err(|_| {
-                        throw_error_kind(
-                            vm,
-                            "TypeError",
-                            "The encoded data was not valid for encoding utf-8",
-                        )
-                    })?
-            } else {
-                String::from_utf8_lossy(slice).into_owned()
+            // Fast path: non-streaming fresh decode with valid UTF-8
+            if !stream && !bom_seen && pend_len == 0 {
+                let slice = if !ignore_bom && data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    &data[3..]
+                } else {
+                    data
+                };
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    td_reset_state(vm, oid);
+                    return Ok(Value::from_str_id(vm.heap.alloc_str(s)));
+                }
+            }
+            match decode_utf8_streaming(data, fatal, ignore_bom, &mut bom_seen, stream) {
+                Ok((s, new_pend, new_pend_len)) => {
+                    if stream {
+                        td_save_state(vm, oid, bom_seen, &new_pend[..new_pend_len], 0);
+                    } else {
+                        td_reset_state(vm, oid);
+                    }
+                    s
+                }
+                Err(()) => {
+                    if !stream {
+                        td_reset_state(vm, oid);
+                    }
+                    return Err(throw_error_kind(
+                        vm,
+                        "TypeError",
+                        "The encoded data was not valid for encoding utf-8",
+                    ));
+                }
             }
         }
         "windows-1252" => {
+            if !stream {
+                td_reset_state(vm, oid);
+            }
             // WHATWG windows-1252 C1 control mapping (0x80..=0x9F)
             const C1: [char; 32] = [
                 '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -5092,8 +5312,8 @@ fn td_decode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
                 '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
                 '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
             ];
-            let mut s = String::with_capacity(raw.len());
-            for &b in &raw {
+            let mut s = String::with_capacity(data.len());
+            for &b in data {
                 if (0x80..=0x9f).contains(&b) {
                     s.push(C1[(b - 0x80) as usize]);
                 } else {
@@ -5104,49 +5324,104 @@ fn td_decode(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
         }
         "utf-16le" | "utf-16be" => {
             let le = enc == "utf-16le";
-            let bom = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
-            let slice = if !ignore_bom && raw.starts_with(&bom) {
-                &raw[2..]
+            let even_len = data.len() & !1;
+            let rem_byte = if data.len() > even_len {
+                Some(data[even_len])
             } else {
-                &raw[..]
+                None
             };
-            if fatal && slice.len() % 2 != 0 {
-                return Err(throw_error_kind(
-                    vm,
-                    "TypeError",
-                    "The encoded data was not valid for encoding utf-16",
-                ));
-            }
-            let units: Vec<u16> = slice
-                .chunks_exact(2)
-                .map(|c| {
-                    if le {
-                        u16::from_le_bytes([c[0], c[1]])
-                    } else {
-                        u16::from_be_bytes([c[0], c[1]])
+            let mut s = String::with_capacity(even_len);
+            let push_ch = |ch: char, bom_seen: &mut bool, out: &mut String| {
+                if !*bom_seen {
+                    *bom_seen = true;
+                    if !ignore_bom && ch == '\u{FEFF}' {
+                        return;
                     }
-                })
-                .collect();
-            let mut s = String::new();
-            for r in char::decode_utf16(units) {
-                match r {
-                    Ok(ch) => s.push(ch),
-                    Err(_) if fatal => {
+                }
+                out.push(ch);
+            };
+            for c in data[..even_len].chunks_exact(2) {
+                let u = if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                };
+                if lead_surr != 0 {
+                    let lead = lead_surr;
+                    lead_surr = 0;
+                    if (0xDC00..=0xDFFF).contains(&u) {
+                        let cp =
+                            0x10000 + (((lead as u32 - 0xD800) << 10) | (u as u32 - 0xDC00));
+                        push_ch(char::from_u32(cp).unwrap_or('\u{FFFD}'), &mut bom_seen, &mut s);
+                        continue;
+                    }
+                    if fatal {
+                        if !stream {
+                            td_reset_state(vm, oid);
+                        }
                         return Err(throw_error_kind(
                             vm,
                             "TypeError",
                             "The encoded data was not valid for encoding utf-16",
                         ));
                     }
-                    Err(_) => s.push('\u{FFFD}'),
+                    push_ch('\u{FFFD}', &mut bom_seen, &mut s);
+                }
+                if (0xD800..=0xDBFF).contains(&u) {
+                    lead_surr = u;
+                } else if (0xDC00..=0xDFFF).contains(&u) {
+                    if fatal {
+                        if !stream {
+                            td_reset_state(vm, oid);
+                        }
+                        return Err(throw_error_kind(
+                            vm,
+                            "TypeError",
+                            "The encoded data was not valid for encoding utf-16",
+                        ));
+                    }
+                    push_ch('\u{FFFD}', &mut bom_seen, &mut s);
+                } else {
+                    push_ch(char::from_u32(u as u32).unwrap_or('\u{FFFD}'), &mut bom_seen, &mut s);
                 }
             }
-            if !fatal && slice.len() % 2 != 0 {
-                s.push('\u{FFFD}');
+            if stream {
+                if let Some(rb) = rem_byte {
+                    td_save_state(vm, oid, bom_seen, &[rb], lead_surr);
+                } else {
+                    td_save_state(vm, oid, bom_seen, &[], lead_surr);
+                }
+            } else {
+                td_reset_state(vm, oid);
+                if lead_surr != 0 {
+                    if fatal {
+                        return Err(throw_error_kind(
+                            vm,
+                            "TypeError",
+                            "The encoded data was not valid for encoding utf-16",
+                        ));
+                    }
+                    push_ch('\u{FFFD}', &mut bom_seen, &mut s);
+                }
+                if rem_byte.is_some() {
+                    if fatal {
+                        return Err(throw_error_kind(
+                            vm,
+                            "TypeError",
+                            "The encoded data was not valid for encoding utf-16",
+                        ));
+                    }
+                    push_ch('\u{FFFD}', &mut bom_seen, &mut s);
+                }
             }
             s
         }
-        _ => String::from_utf8_lossy(&raw).into_owned(),
+        _ => {
+            if !stream {
+                td_reset_state(vm, oid);
+            }
+            String::from_utf8_lossy(data).into_owned()
+        }
     };
     Ok(Value::from_str_id(vm.heap.alloc_string(decoded)))
 }

@@ -89,11 +89,14 @@ struct ClassPrivScope {
     referenced: Vec<(Atom, Span)>,
 }
 
+const MAX_PARSE_DEPTH: u32 = 512;
+
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
     interner: &'a mut Interner,
     cur: Token,
     prev_end: u32,
+    depth: u32,
     is_module: bool,
     strict: bool,
     in_async: bool,
@@ -140,6 +143,7 @@ impl<'a> Parser<'a> {
             interner,
             cur,
             prev_end: 0,
+            depth: 0,
             is_module: false,
             strict: false,
             in_async: false,
@@ -166,6 +170,7 @@ impl<'a> Parser<'a> {
             interner,
             cur,
             prev_end: 0,
+            depth: 0,
             is_module: true,
             strict: true,
             in_async: true, // Enables top-level `await` & disallows `await` as module-level identifier
@@ -182,6 +187,23 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             priv_scopes: Vec::new(),
         })
+    }
+
+    #[inline]
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(ParseError::new(
+                "Maximum parser recursion depth exceeded",
+                self.cur.span,
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     #[inline]
@@ -471,8 +493,44 @@ impl<'a> Parser<'a> {
             let tok_octal = self.cur.legacy_octal;
             let cp = self.checkpoint();
             self.bump()?;
+            let continues_expr = matches!(
+                self.cur.kind,
+                TokenKind::In
+                    | TokenKind::Instanceof
+                    | TokenKind::Dot
+                    | TokenKind::QuestionDot
+                    | TokenKind::LBracket
+                    | TokenKind::LParen
+                    | TokenKind::Question
+                    | TokenKind::Comma
+                    | TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+                    | TokenKind::StarStar
+                    | TokenKind::EqEq
+                    | TokenKind::NotEq
+                    | TokenKind::StrictEq
+                    | TokenKind::StrictNotEq
+                    | TokenKind::Lt
+                    | TokenKind::Lte
+                    | TokenKind::Gt
+                    | TokenKind::Gte
+                    | TokenKind::Shl
+                    | TokenKind::Shr
+                    | TokenKind::Ushr
+                    | TokenKind::Amp
+                    | TokenKind::Pipe
+                    | TokenKind::Caret
+                    | TokenKind::And
+                    | TokenKind::Or
+                    | TokenKind::Nullish
+                    | TokenKind::TemplateNoSub(_)
+                    | TokenKind::TemplateHead(_)
+            );
             let is_directive = self.cur.kind == TokenKind::Semi
-                || self.cur.line_before
+                || (self.cur.line_before && !continues_expr)
                 || matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof);
             if !is_directive {
                 self.restore(cp);
@@ -747,6 +805,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        self.with_depth(|p| p.parse_stmt_inner())
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, ParseError> {
         let start = self.cur.span.start;
         match &self.cur.kind {
             TokenKind::Semi => {
@@ -995,6 +1057,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binding_pattern(&mut self) -> Result<BindingPattern, ParseError> {
+        self.with_depth(|p| p.parse_binding_pattern_inner())
+    }
+
+    fn parse_binding_pattern_inner(&mut self) -> Result<BindingPattern, ParseError> {
         let start = self.cur.span.start;
         match self.cur.kind {
             TokenKind::LBracket => {
@@ -2092,6 +2158,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_async: bool, is_expr: bool) -> Result<Function, ParseError> {
         let start = self.expect(&TokenKind::Function)?.span.start;
         let is_generator = self.eat(&TokenKind::Star)?;
+        let prev_in_fn = self.in_function;
         let prev_async = self.in_async;
         let prev_gen = self.in_generator;
         let prev_dis_await = self.disallow_await_expr;
@@ -2112,6 +2179,7 @@ impl<'a> Parser<'a> {
                 None
             };
             let name = name_with_span.map(|(a, _)| a);
+            self.in_function = true;
             self.in_async = is_async;
             self.in_generator = is_generator;
             self.disallow_await_ident = false;
@@ -2135,6 +2203,7 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.prev_end),
             })
         })();
+        self.in_function = prev_in_fn;
         self.in_async = prev_async;
         self.in_generator = prev_gen;
         self.disallow_await_expr = prev_dis_await;
@@ -2333,6 +2402,7 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         let mut fields = Vec::new();
         let mut static_blocks = Vec::new();
+        let mut elements_order = Vec::new();
         while self.cur.kind != TokenKind::RBrace && self.cur.kind != TokenKind::Eof {
             if self.eat(&TokenKind::Semi)? {
                 continue;
@@ -2374,7 +2444,9 @@ impl<'a> Parser<'a> {
                     self.allow_super_prop = prev_super_prop;
                     self.in_class_field_init = prev_field_init;
                     self.labels = prev_labels;
+                    let sb_idx = static_blocks.len();
                     static_blocks.push(blk_res?);
+                    elements_order.push(ClassElemRef::StaticBlock(sb_idx));
                     continue;
                 }
                 if !matches!(
@@ -2407,10 +2479,12 @@ impl<'a> Parser<'a> {
                 let is_get = self.is_contextual("get");
                 let cp = self.checkpoint();
                 self.bump()?;
-                if !matches!(
-                    self.cur.kind,
-                    TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
-                ) {
+                if !(self.cur.line_before && self.cur.kind == TokenKind::Star)
+                    && !matches!(
+                        self.cur.kind,
+                        TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
+                    )
+                {
                     kind = if is_get { MethodKind::Getter } else { MethodKind::Setter };
                 } else {
                     self.restore(cp);
@@ -2535,7 +2609,9 @@ impl<'a> Parser<'a> {
                 if is_ctor_key {
                     constructor = Some(func);
                 } else {
+                    let m_idx = methods.len();
                     methods.push(ClassMethod { key, func, is_static, kind });
+                    elements_order.push(ClassElemRef::Method(m_idx));
                 }
             } else {
                 if is_async || is_generator || kind != MethodKind::Method {
@@ -2568,7 +2644,7 @@ impl<'a> Parser<'a> {
                     let prev_field_init = self.in_class_field_init;
                     self.in_async = false;
                     self.in_generator = false;
-                    self.disallow_await_ident = false;
+                    self.disallow_await_ident = is_static;
                     self.allow_super_call = false;
                     self.allow_super_prop = true;
                     self.in_class_field_init = true;
@@ -2584,7 +2660,9 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.eat_semi()?;
+                let f_idx = fields.len();
                 fields.push(ClassField { key, init, is_static });
+                elements_order.push(ClassElemRef::Field(f_idx));
             }
         }
         let end = self.expect(&TokenKind::RBrace)?.span.end;
@@ -2595,6 +2673,7 @@ impl<'a> Parser<'a> {
             methods,
             fields,
             static_blocks,
+            elements_order,
             span: Span::new(start, end),
         })
     }
@@ -2737,6 +2816,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign_expr(&mut self, allow_in: bool) -> Result<Expr, ParseError> {
+        self.with_depth(|p| p.parse_assign_expr_inner(allow_in))
+    }
+
+    fn parse_assign_expr_inner(&mut self, allow_in: bool) -> Result<Expr, ParseError> {
         if self.cur.kind == TokenKind::LParen || self.is_ident_like() {
             if let Some(arrow) = self.try_parse_arrow(allow_in)? {
                 return Ok(arrow);
@@ -2752,7 +2835,9 @@ impl<'a> Parser<'a> {
             }
             let start = self.bump()?.span.start;
             let delegate = !self.cur.line_before && self.eat(&TokenKind::Star)?;
-            let arg = if self.cur.line_before
+            let arg = if delegate {
+                Some(Box::new(self.parse_assign_expr(allow_in)?))
+            } else if self.cur.line_before
                 || matches!(
                     self.cur.kind,
                     TokenKind::Semi
@@ -2889,7 +2974,11 @@ impl<'a> Parser<'a> {
                 });
             }
             let next_min = if right_assoc { prec } else { prec + 1 };
-            let rhs = self.parse_binary_expr(allow_in, next_min)?;
+            let rhs = if right_assoc {
+                self.with_depth(|p| p.parse_binary_expr(allow_in, next_min))?
+            } else {
+                self.parse_binary_expr(allow_in, next_min)?
+            };
             let span = lhs.span.merge(rhs.span);
             lhs = match op_tok.kind {
                 TokenKind::Nullish => {
@@ -2978,6 +3067,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary_expr(&mut self) -> Result<Expr, ParseError> {
+        self.with_depth(|p| p.parse_unary_expr_inner())
+    }
+
+    fn parse_unary_expr_inner(&mut self) -> Result<Expr, ParseError> {
         let start = self.cur.span.start;
         match self.cur.kind {
             TokenKind::Minus => {
@@ -3261,21 +3354,23 @@ impl<'a> Parser<'a> {
 
     fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, ParseError> {
         let start = tag.span.start;
-        let mut cooked: Vec<Box<str>> = Vec::new();
+        let mut cooked: Vec<Option<Box<str>>> = Vec::new();
         let mut raw: Vec<Box<str>> = Vec::new();
         let mut exprs: Vec<Expr> = Vec::new();
 
         match self.cur.kind.clone() {
             TokenKind::TemplateNoSub(s) => {
                 let raw_s: Box<str> = self.lexer.last_template_raw().into();
+                let inv = self.lexer.last_template_invalid_escape() || self.cur.legacy_octal;
                 self.bump()?;
-                cooked.push(s);
+                cooked.push(if inv { None } else { Some(s) });
                 raw.push(raw_s);
             }
             TokenKind::TemplateHead(head) => {
                 let head_raw: Box<str> = self.lexer.last_template_raw().into();
+                let head_inv = self.lexer.last_template_invalid_escape() || self.cur.legacy_octal;
                 self.bump()?;
-                cooked.push(head);
+                cooked.push(if head_inv { None } else { Some(head) });
                 raw.push(head_raw);
                 loop {
                     let expr = self.parse_expr(true)?;
@@ -3291,16 +3386,18 @@ impl<'a> Parser<'a> {
                     }
                     let tail_tok = self.lexer.next_template_tail()?;
                     let seg_raw: Box<str> = self.lexer.last_template_raw().into();
+                    let seg_inv =
+                        self.lexer.last_template_invalid_escape() || tail_tok.legacy_octal;
                     self.prev_end = tail_tok.span.end;
                     match tail_tok.kind {
                         TokenKind::TemplateTail(s) => {
-                            cooked.push(s);
+                            cooked.push(if seg_inv { None } else { Some(s) });
                             raw.push(seg_raw);
                             self.cur = self.lexer.next_token(self.interner)?;
                             break;
                         }
                         TokenKind::TemplateMid(s) => {
-                            cooked.push(s);
+                            cooked.push(if seg_inv { None } else { Some(s) });
                             raw.push(seg_raw);
                             self.cur = self.lexer.next_token(self.interner)?;
                         }
@@ -3332,12 +3429,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_new_expr(&mut self) -> Result<Expr, ParseError> {
+        self.with_depth(|p| p.parse_new_expr_inner())
+    }
+
+    fn parse_new_expr_inner(&mut self) -> Result<Expr, ParseError> {
         let start = self.expect(&TokenKind::New)?.span.start;
         if self.eat(&TokenKind::Dot)? {
             let escaped = self.cur.escaped;
             let (prop, prop_span) = self.expect_ident()?;
             if !escaped && self.interner.resolve(prop) == "target" {
-                if self.is_module && !self.in_function && !self.in_class_field_init {
+                if !self.in_function && !self.in_class_field_init {
                     return Err(ParseError {
                         message: "new.target expression is not allowed here".into(),
                         span: Span::new(start, prop_span.end),
@@ -3441,6 +3542,9 @@ impl<'a> Parser<'a> {
                         },
                         span,
                     };
+                }
+                TokenKind::TemplateNoSub(_) | TokenKind::TemplateHead(_) => {
+                    callee = self.parse_tagged_template(callee)?;
                 }
                 _ => break,
             }
@@ -3547,10 +3651,11 @@ impl<'a> Parser<'a> {
                 Ok(Expr { kind: ExprKind::Str(s), span: tok.span })
             }
             TokenKind::TemplateNoSub(s) => {
+                let inv = self.lexer.last_template_invalid_escape();
                 let tok = self.bump()?;
-                if tok.legacy_octal {
+                if tok.legacy_octal || inv {
                     return Err(ParseError {
-                        message: "Octal escape sequences are not allowed in template strings".into(),
+                        message: "Invalid escape sequence in template literal".into(),
                         span: tok.span,
                         ..ParseError::default()
                     });
@@ -3610,7 +3715,8 @@ impl<'a> Parser<'a> {
                 let span = Span::new(start, end);
                 if matches!(
                     expr.kind,
-                    ExprKind::Array(_)
+                    ExprKind::Ident(_)
+                        | ExprKind::Array(_)
                         | ExprKind::Object(_)
                         | ExprKind::Unary { .. }
                         | ExprKind::Await(_)
@@ -3756,10 +3862,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_template_expr(&mut self, start: u32, head: Box<str>) -> Result<Expr, ParseError> {
+        let head_inv = self.lexer.last_template_invalid_escape();
         let head_tok = self.bump()?; // consume TemplateHead
-        if head_tok.legacy_octal {
+        if head_tok.legacy_octal || head_inv {
             return Err(ParseError {
-                message: "Octal escape sequences are not allowed in template strings".into(),
+                message: "Invalid escape sequence in template literal".into(),
                 span: head_tok.span,
                 ..ParseError::default()
             });
@@ -3780,9 +3887,9 @@ impl<'a> Parser<'a> {
             }
             // Directly ask lexer for next template segment starting after `}`
             let tail_tok = self.lexer.next_template_tail()?;
-            if tail_tok.legacy_octal {
+            if tail_tok.legacy_octal || self.lexer.last_template_invalid_escape() {
                 return Err(ParseError {
-                    message: "Octal escape sequences are not allowed in template strings".into(),
+                    message: "Invalid escape sequence in template literal".into(),
                     span: tail_tok.span,
                     ..ParseError::default()
                 });
@@ -4020,6 +4127,18 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Ok(())
+            }
+            ExprKind::Paren(inner)
+                if matches!(
+                    inner.kind,
+                    ExprKind::Ident(_)
+                        | ExprKind::Member { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::PrivateMember { .. }
+                        | ExprKind::Paren(_)
+                ) =>
+            {
+                self.validate_assign_target(inner, is_compound)
             }
             ExprKind::Member { optional, .. }
             | ExprKind::Index { optional, .. }
