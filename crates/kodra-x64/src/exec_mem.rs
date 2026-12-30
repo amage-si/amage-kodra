@@ -21,6 +21,8 @@ const MAP_PRIVATE: i32 = 0x02;
 
 #[cfg(target_os = "linux")]
 const MAP_ANONYMOUS: i32 = 0x20;
+#[cfg(target_os = "linux")]
+const MADV_NOHUGEPAGE: i32 = 15;
 #[cfg(not(target_os = "linux"))]
 const MAP_ANONYMOUS: i32 = 0x1000;
 
@@ -34,6 +36,8 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
+    #[cfg(target_os = "linux")]
+    fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
 
 struct Slab {
@@ -133,6 +137,13 @@ impl ExecMem {
         };
         if mapped.is_null() || (mapped as usize) == usize::MAX {
             return Err(format!("mmap({slab_len}) failed for baseline JIT code"));
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Prevent Linux THP=always from backing a ~16 KiB JIT slab with a
+            // 2 MiB resident huge page (saves ~94 MiB RSS across 48 pooled VMs
+            // while keeping the 2 MiB contiguous VA intact for rel32 jumps).
+            let _ = madvise(mapped, slab_len, MADV_NOHUGEPAGE);
         }
         unsafe {
             if !hot.is_empty() {

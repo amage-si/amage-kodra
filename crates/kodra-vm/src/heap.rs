@@ -1191,6 +1191,8 @@ mod os_mmap {
     pub(super) const MADV_RECLAIM: i32 = 5; // MADV_FREE
     #[cfg(not(target_os = "macos"))]
     pub(super) const MADV_RECLAIM: i32 = 4; // MADV_DONTNEED
+    #[cfg(target_os = "linux")]
+    pub(super) const MADV_NOHUGEPAGE: i32 = 15;
 
     pub(super) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
@@ -1259,6 +1261,13 @@ impl ObjectsArena {
                     && !raw.is_null()
                     && (raw as usize).is_multiple_of(std::mem::align_of::<JsObject>())
                 {
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        // Prevent Linux THP=always from rounding small VM object arenas
+                        // up to 2 MiB huge-page multiples across pooled VMs, and allow
+                        // exact 4 KiB MADV_DONTNEED reclamation.
+                        let _ = os_mmap::madvise(raw, bytes, os_mmap::MADV_NOHUGEPAGE);
+                    }
                     return Self {
                         ptr: raw as *mut JsObject,
                         len: 0,
