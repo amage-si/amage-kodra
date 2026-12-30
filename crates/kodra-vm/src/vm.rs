@@ -213,13 +213,51 @@ pub const PROP_STUB_HASH_MULT: u32 = 0x9E37_79B9;
 /// Sentinel `PropStubEntry::proto_oid` marking a verified negative-lookup ("property absent -> `undefined`").
 pub const PROP_STUB_MISSING: u32 = u32::MAX - 1;
 
+const SET_ELEM_TRANS_CACHE_LEN: usize = 1024;
+const DIRTY_CARDS_BUF_LEN: usize = 8192;
+
 #[inline]
-fn alloc_prop_stub_cache() -> Box<[PropStubEntry; PROP_STUB_CACHE_LEN]> {
-    vec![PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN]
-        .into_boxed_slice()
-        .try_into()
-        .ok()
-        .expect("PROP_STUB_CACHE_LEN matches")
+fn alloc_prop_stub_cache() -> Box<[PropStubEntry]> {
+    vec![PropStubEntry::EMPTY; PROP_STUB_CACHE_LEN].into_boxed_slice()
+}
+
+#[inline]
+fn alloc_reflect_slot_cache() -> Box<[(u32, u32, u32, u16)]> {
+    vec![(u32::MAX, u32::MAX, u32::MAX, 0); REFLECT_SLOT_CACHE_LEN].into_boxed_slice()
+}
+
+#[inline]
+fn alloc_set_elem_trans_cache() -> Box<[(u32, u32, u64, u32, u16)]> {
+    vec![(u32::MAX, u32::MAX, 0, u32::MAX, 0); SET_ELEM_TRANS_CACHE_LEN].into_boxed_slice()
+}
+
+#[inline]
+fn alloc_dirty_cards_buf() -> Box<[u8]> {
+    vec![0u8; DIRTY_CARDS_BUF_LEN].into_boxed_slice()
+}
+
+/// Per-worker-thread reusable scratch caches borrowed by whichever `Vm` is currently executing
+/// on that worker thread (`192 KiB` total: `prop_stub_cache` 64 KiB + `reflect_slot_cache` 32 KiB
+/// + `set_elem_trans_cache` 24 KiB + `dirty_cards_buf` 8 KiB + `str_l1` 32 KiB + `regs` 32 KiB).
+///
+/// Parked VMs swap these buffers out via [`Vm::park_into_scratch`] so idle VMs hold 0 bytes of
+/// transient scratch caches. Switching to a different `Vm` (`last_vm_id != vm_instance_id`)
+/// zeroes/resets every cache so zero cross-VM or cross-tenant state can ever bleed.
+#[derive(Default)]
+pub struct WorkerVmScratch {
+    prop_stub_cache: Box<[PropStubEntry]>,
+    reflect_slot_cache: Box<[(u32, u32, u32, u16)]>,
+    set_elem_trans_cache: Box<[(u32, u32, u64, u32, u16)]>,
+    dirty_cards_buf: Box<[u8]>,
+    str_l1: Box<[[u64; 4]]>,
+    regs: Vec<Value>,
+    last_vm_id: u64,
+}
+
+impl WorkerVmScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// Indices into `Vm::internal_store_atoms` for O(1) zero-hash internal store lookup.
@@ -728,7 +766,7 @@ pub struct Vm {
     pub orig_weak_map_set_oid: u32,
     orig_reflect_get_oid: u32,
     orig_reflect_set_oid: u32,
-    pub(crate) reflect_slot_cache: Box<[(u32, u32, u32, u16); REFLECT_SLOT_CACHE_LEN]>,
+    pub(crate) reflect_slot_cache: Box<[(u32, u32, u32, u16)]>,
     pub(crate) proxy_handler_cache: [(u32, u16, u16, bool, u64); 4],
 
     // Wave 3 shared JIT ABI contracts (strictly after pinned offsets 0..=72)
@@ -821,7 +859,7 @@ pub struct Vm {
     pub prop_stub_cache_ptr: *mut PropStubEntry,
     /// `proto_epoch` snapshot at which prototype entries in `prop_stub_cache` were recorded.
     pub prop_stub_epoch: u64,
-    pub(crate) prop_stub_cache: Box<[PropStubEntry; PROP_STUB_CACHE_LEN]>,
+    pub(crate) prop_stub_cache: Box<[PropStubEntry]>,
     /// Original built-in `Array.isArray`, `RegExp.prototype.test`, and `Function.prototype[Symbol.hasInstance]` OIDs.
     pub orig_array_is_array_oid: u32,
     pub orig_regexp_test_oid: u32,
@@ -893,7 +931,7 @@ pub struct Vm {
     /// Direct-mapped 1024-entry polymorphic `Plain[str] = val` shape-transition cache
     /// `(old_shape, str_id, ic_valid_epoch, new_shape, slot)` accelerating object builders
     /// (`jsonToConvex`, `convexToJson`, `Object.fromEntries`, etc.) beyond the 3-way inline IC.
-    pub(crate) set_elem_trans_cache: Box<[(u32, u32, u64, u32, u16); 1024]>,
+    pub(crate) set_elem_trans_cache: Box<[(u32, u32, u64, u32, u16)]>,
     // Onda A1 generational GC & Delta/Undo RequestCheckpoint trackers (strictly at VERY END of Vm!)
     /// Set `true` whenever JIT code executes (`jit_depth` entered), cleared after GC so Minor GC
     /// knows whether `dirty_cards` alone is complete or if unbarriered JIT stores require old scan.
@@ -950,7 +988,7 @@ pub struct Vm {
     /// Move-stable raw pointer to the fixed 8 KiB L1 generational card table (`dirty_cards_buf`).
     /// JIT write barriers emit `mov byte ptr [dirty_cards_ptr + ((oid >> 9) & 8191)], 1` (zero branches!).
     pub dirty_cards_ptr: *mut u8,
-    pub(crate) dirty_cards_buf: Box<[u8; 8192]>,
+    pub(crate) dirty_cards_buf: Box<[u8]>,
     /// Flat 16-byte `DataViewHeader` table synced 1:1 with `heap.data_views` for inline x86-64 `DataView.{get,set}*`.
     pub data_view_headers_ptr: *const crate::heap::DataViewHeader,
     pub data_view_headers_len: usize,
@@ -1590,7 +1628,7 @@ impl Vm {
             orig_weak_map_set_oid: INVALID_OBJ,
             orig_reflect_get_oid: INVALID_OBJ,
             orig_reflect_set_oid: INVALID_OBJ,
-            reflect_slot_cache: Box::new([(u32::MAX, u32::MAX, u32::MAX, 0); REFLECT_SLOT_CACHE_LEN]),
+            reflect_slot_cache: alloc_reflect_slot_cache(),
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
             jit_fn1_entries: Vec::new(),
             jit_cmp2_entries: Vec::new(),
@@ -1680,7 +1718,7 @@ impl Vm {
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: INVALID_OBJ,
-            set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
+            set_elem_trans_cache: alloc_set_elem_trans_cache(),
             jit_ran_since_gc: false,
             checkpoint_obj_wm: std::sync::atomic::AtomicUsize::new(usize::MAX),
             post_ckpt_proto_ic_dirty: false,
@@ -1716,7 +1754,7 @@ impl Vm {
             nursery_end: 0,
             nursery_is_tail: 0,
             dirty_cards_ptr: std::ptr::null_mut(),
-            dirty_cards_buf: Box::new([0u8; 8192]),
+            dirty_cards_buf: alloc_dirty_cards_buf(),
             data_view_headers_ptr: std::ptr::null(),
             data_view_headers_len: 0,
             jit_gen_entries_ptr: std::ptr::null(),
@@ -23464,7 +23502,6 @@ struct HeapImage {
     free_bound_fns: Vec<u32>,
     free_native_fns: Vec<u32>,
 
-    str_l1: Box<[[u64; 4]; 1024]>,
     ascii_char_sids: [u32; 128],
     clean_spread_shapes: FxHashSet<ShapeId>,
     shape_keys_cache: FxHashMap<ShapeId, Vec<u32>>,
@@ -23617,6 +23654,13 @@ const _: fn() = || {
     assert_send_sync::<BaseRuntimeImage>();
 };
 
+impl BaseRuntimeImage {
+    #[inline]
+    pub(crate) fn interner(&self) -> &Interner {
+        &self.interner
+    }
+}
+
 /// Fast per-request arena checkpoint captured after module evaluation on a warm `Vm`.
 ///
 /// [`Vm::restore_request_checkpoint`] restores every pre-watermark mutable arena prefix and
@@ -23629,73 +23673,72 @@ const _: fn() = || {
 pub struct RequestCheckpoint {
     /// Process-unique; compared against `Vm::ckpt_id`.
     id: u64,
-    objects: Vec<JsObject>,
-    overflow_slots: Vec<Vec<Value>>,
-    strings: Vec<crate::heap::JsStr>,
-    str_intern: FxHashMap<crate::heap::JsStr, u32>,
-    str_l1: Box<[[u64; 4]; 1024]>,
-    arrays: Vec<Vec<Value>>,
+    objects: Box<[JsObject]>,
+    overflow_slots: Box<[Vec<Value>]>,
+    strings: Box<[crate::heap::JsStr]>,
+    str_intern_len: usize,
+    arrays: Box<[Vec<Value>]>,
     array_sparse_lengths: FxHashMap<u32, (u32, u32)>,
     template_cache: FxHashMap<(usize, u16), u32>,
     arguments_map: FxHashMap<u32, Vec<Option<u32>>>,
     private_elements: FxHashMap<(u32, u64, u16), crate::heap::PrivateEntry>,
-    closures: Vec<crate::heap::ClosureData>,
-    upvalues: Vec<UpvalueState>,
-    native_fns: Vec<crate::heap::NativeFnData>,
-    bound_fns: Vec<crate::heap::BoundFnData>,
-    maps: Vec<crate::heap::MapData>,
-    sets: Vec<crate::heap::SetData>,
-    dates: Vec<f64>,
-    regexps: Vec<crate::heap::RegExpData>,
-    errors: Vec<ErrorData>,
+    closures: Box<[crate::heap::ClosureData]>,
+    upvalues: Box<[UpvalueState]>,
+    native_fns: Box<[crate::heap::NativeFnData]>,
+    bound_fns: Box<[crate::heap::BoundFnData]>,
+    maps: Box<[crate::heap::MapData]>,
+    sets: Box<[crate::heap::SetData]>,
+    dates: Box<[f64]>,
+    regexps: Box<[crate::heap::RegExpData]>,
+    errors: Box<[ErrorData]>,
     prepared_error_stacks: FxHashMap<u32, Value>,
-    promises: Vec<PromiseData>,
-    iters: Vec<crate::heap::IterData>,
-    generators: Vec<GeneratorData>,
-    bigints: Vec<crate::bigint::BigIntVal>,
-    array_buffers: Vec<ArrayBufferData>,
-    typed_arrays: Vec<crate::heap::TypedArrayData>,
-    data_views: Vec<crate::heap::DataViewData>,
-    proxies: Vec<crate::heap::ProxyData>,
-    weak_maps: Vec<crate::heap::WeakMapData>,
-    weak_sets: Vec<crate::heap::WeakSetData>,
-    weak_refs: Vec<crate::heap::WeakRefData>,
-    module_namespaces: Vec<crate::heap::ModuleNamespaceData>,
-    symbols: Vec<Option<Box<str>>>,
+    promises: Box<[PromiseData]>,
+    iters: Box<[crate::heap::IterData]>,
+    generators: Box<[GeneratorData]>,
+    bigints: Box<[crate::bigint::BigIntVal]>,
+    array_buffers: Box<[ArrayBufferData]>,
+    typed_arrays: Box<[crate::heap::TypedArrayData]>,
+    data_views: Box<[crate::heap::DataViewData]>,
+    proxies: Box<[crate::heap::ProxyData]>,
+    weak_maps: Box<[crate::heap::WeakMapData]>,
+    weak_sets: Box<[crate::heap::WeakSetData]>,
+    weak_refs: Box<[crate::heap::WeakRefData]>,
+    module_namespaces: Box<[crate::heap::ModuleNamespaceData]>,
+    symbols: Box<[Option<Box<str>>]>,
     accessors: FxHashMap<(u32, Atom), crate::heap::Accessor>,
     accessor_atoms_bloom: u64,
     accessors_tracked_len: usize,
     accessors_gen: u64,
-    finalization_registries: Vec<crate::heap::FinalizationRegistryData>,
+    finalization_registries: Box<[crate::heap::FinalizationRegistryData]>,
     finalization_registry_by_oid: FxHashMap<u32, usize>,
-    pending_finalizers: Vec<(Value, Value)>,
-    disposable_stacks: Vec<crate::heap::DisposableStackData>,
+    pending_finalizers: Box<[(Value, Value)]>,
+    disposable_stacks: Box<[crate::heap::DisposableStackData]>,
     disposable_stack_by_oid: FxHashMap<u32, usize>,
 
     // Free object/string/bigint ids are never offered to a request (`hide_free_ids`), so only the
     // side arenas have free lists worth restoring.
-    free_arrays: Vec<u32>,
-    free_overflow: Vec<u32>,
-    free_closures: Vec<u32>,
-    free_upvalues: Vec<u32>,
-    free_maps: Vec<u32>,
-    free_sets: Vec<u32>,
-    free_dates: Vec<u32>,
-    free_regexps: Vec<u32>,
-    free_errors: Vec<u32>,
-    free_promises: Vec<u32>,
-    free_iters: Vec<u32>,
-    free_generators: Vec<u32>,
-    free_array_buffers: Vec<u32>,
-    free_typed_arrays: Vec<u32>,
-    free_data_views: Vec<u32>,
-    free_proxies: Vec<u32>,
-    free_weak_maps: Vec<u32>,
-    free_weak_sets: Vec<u32>,
-    free_weak_refs: Vec<u32>,
-    free_module_namespaces: Vec<u32>,
-    free_bound_fns: Vec<u32>,
-    free_native_fns: Vec<u32>,
+    free_arrays: Box<[u32]>,
+    free_overflow: Box<[u32]>,
+    free_closures: Box<[u32]>,
+    free_upvalues: Box<[u32]>,
+    free_maps: Box<[u32]>,
+    free_sets: Box<[u32]>,
+    free_dates: Box<[u32]>,
+    free_regexps: Box<[u32]>,
+    free_errors: Box<[u32]>,
+    free_promises: Box<[u32]>,
+    free_iters: Box<[u32]>,
+    free_generators: Box<[u32]>,
+    free_array_buffers: Box<[u32]>,
+    free_typed_arrays: Box<[u32]>,
+    free_data_views: Box<[u32]>,
+    free_proxies: Box<[u32]>,
+    free_weak_maps: Box<[u32]>,
+    free_weak_sets: Box<[u32]>,
+    free_weak_refs: Box<[u32]>,
+    free_module_namespaces: Box<[u32]>,
+    free_bound_fns: Box<[u32]>,
+    free_native_fns: Box<[u32]>,
 
     has_heap_bigints: bool,
     has_sparse_arrays: u8,
@@ -23707,7 +23750,7 @@ pub struct RequestCheckpoint {
     gc_byte_budget: usize,
     tracked_collection_bytes: usize,
 
-    global_slots: Vec<Value>,
+    global_slots: Box<[Value]>,
     global_lex_flags: FxHashMap<Atom, u8>,
     next_private_brand_id: u64,
     chunks_len: usize,
@@ -23719,6 +23762,43 @@ pub struct RequestCheckpoint {
     array_or_obj_proto_has_accessor: bool,
     module_state: crate::modules::ModuleStateSnapshot,
     rng_state: u64,
+}
+
+impl RequestCheckpoint {
+    /// Approximate heap bytes retained by this checkpoint (for process-wide pool byte capping).
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = self.objects.len() * std::mem::size_of::<JsObject>()
+            + self.overflow_slots.len() * std::mem::size_of::<Vec<Value>>()
+            + self.strings.len() * std::mem::size_of::<crate::heap::JsStr>()
+            + self.arrays.len() * std::mem::size_of::<Vec<Value>>()
+            + self.closures.len() * std::mem::size_of::<crate::heap::ClosureData>()
+            + self.upvalues.len() * std::mem::size_of::<UpvalueState>()
+            + self.native_fns.len() * std::mem::size_of::<crate::heap::NativeFnData>()
+            + self.bound_fns.len() * std::mem::size_of::<crate::heap::BoundFnData>()
+            + self.module_namespaces.len() * std::mem::size_of::<crate::heap::ModuleNamespaceData>()
+            + self.global_slots.len() * std::mem::size_of::<Value>()
+            + self.accessors.capacity() * 32
+            + self.module_state.approx_bytes();
+        for v in self.overflow_slots.iter() {
+            total = total.saturating_add(v.capacity() * std::mem::size_of::<Value>());
+        }
+        for v in self.arrays.iter() {
+            total = total.saturating_add(v.capacity() * std::mem::size_of::<Value>());
+        }
+        for s in self.strings.iter() {
+            total = total.saturating_add(s.heap_bytes());
+        }
+        for c in self.closures.iter() {
+            total = total.saturating_add(c.upvalues.capacity() * 4);
+        }
+        for m in self.maps.iter() {
+            total = total.saturating_add(m.backing_bytes());
+        }
+        for s in self.sets.iter() {
+            total = total.saturating_add(s.backing_bytes());
+        }
+        total
+    }
 }
 
 impl Vm {
@@ -24006,7 +24086,6 @@ impl Vm {
             free_module_namespaces: self.heap.free_module_namespaces.clone(),
             free_bound_fns: self.heap.free_bound_fns.clone(),
             free_native_fns: self.heap.free_native_fns.clone(),
-            str_l1: self.heap.str_l1.clone(),
             ascii_char_sids: self.heap.ascii_char_sids,
             clean_spread_shapes: self.heap.clean_spread_shapes.clone(),
             shape_keys_cache: self.heap.shape_keys_cache.clone(),
@@ -24334,7 +24413,7 @@ impl Vm {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
-            str_l1: hi.str_l1.clone(),
+            str_l1: crate::heap::alloc_str_l1(),
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
@@ -24355,7 +24434,7 @@ impl Vm {
         heap.sync_all_closure_headers();
         heap.sync_all_typed_array_headers();
 
-        let program = img.program.clone();
+        let program = img.program.clone_shared_preserving_meta();
         let n_chunks = program.chunks.len();
         let mut jit_entry_flags = Vec::with_capacity(n_chunks);
         for ch in &program.chunks {
@@ -24474,7 +24553,7 @@ impl Vm {
             orig_weak_map_set_oid: img.orig_weak_map_set_oid,
             orig_reflect_get_oid: img.orig_reflect_get_oid,
             orig_reflect_set_oid: img.orig_reflect_set_oid,
-            reflect_slot_cache: Box::new([(u32::MAX, u32::MAX, u32::MAX, 0); REFLECT_SLOT_CACHE_LEN]),
+            reflect_slot_cache: alloc_reflect_slot_cache(),
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
             jit_fn1_entries: vec![None; n_chunks],
             jit_cmp2_entries: vec![None; n_chunks],
@@ -24564,7 +24643,7 @@ impl Vm {
             jit_active_gen_gid: u32::MAX,
             jit_flushed_upvalues: Vec::new(),
             orig_object_entries_oid: img.orig_object_entries_oid,
-            set_elem_trans_cache: Box::new([(u32::MAX, u32::MAX, 0, u32::MAX, 0); 1024]),
+            set_elem_trans_cache: alloc_set_elem_trans_cache(),
             jit_ran_since_gc: false,
             checkpoint_obj_wm: std::sync::atomic::AtomicUsize::new(usize::MAX),
             post_ckpt_proto_ic_dirty: false,
@@ -24600,7 +24679,7 @@ impl Vm {
             nursery_end: 0,
             nursery_is_tail: 0,
             dirty_cards_ptr: std::ptr::null_mut(),
-            dirty_cards_buf: Box::new([0u8; 8192]),
+            dirty_cards_buf: alloc_dirty_cards_buf(),
             data_view_headers_ptr: std::ptr::null(),
             data_view_headers_len: 0,
             jit_gen_entries_ptr: std::ptr::null(),
@@ -24766,15 +24845,14 @@ impl Vm {
         // Release physical mmap tail pages & spike Vec/HashMap capacities from module bootstrap
         // immediately before entering a warm standby pool (major multi-VM RSS savings!).
         self.heap.shrink_after_checkpoint_restore();
+        if self.program.chunks.capacity() > self.program.chunks.len().saturating_add(64) {
+            self.program.chunks.shrink_to_fit();
+        }
         self.sync_jit_ptrs();
         self.ckpt_promoted_protos.clear();
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.rebase_checkpoint_tracking(id, self.heap.objects.len(), self.heap.strings.len());
         self.ckpt_chunks_len = self.ckpt_chunks_len.min(self.program.chunks.len());
-        let mut ckpt_str_intern = self.heap.str_intern.clone();
-        if ckpt_str_intern.capacity() > ckpt_str_intern.len().saturating_mul(2).max(256) {
-            ckpt_str_intern.shrink_to_fit();
-        }
         let mut ckpt_accessors = self.heap.accessors.clone();
         if ckpt_accessors.capacity() > ckpt_accessors.len().saturating_mul(2).max(64) {
             ckpt_accessors.shrink_to_fit();
@@ -24784,16 +24862,16 @@ impl Vm {
         if self.heap.accessors.capacity() != ckpt_accessors.capacity() {
             self.heap.accessors = ckpt_accessors.clone();
         }
-        let ckpt_maps = self.heap.maps.clone();
-        let ckpt_sets = self.heap.sets.clone();
+        let ckpt_maps: Box<[crate::heap::MapData]> = self.heap.maps.clone().into_boxed_slice();
+        let ckpt_sets: Box<[crate::heap::SetData]> = self.heap.sets.clone().into_boxed_slice();
         let mut collections_tightened = false;
-        for (cur, saved) in self.heap.maps.iter_mut().zip(&ckpt_maps) {
+        for (cur, saved) in self.heap.maps.iter_mut().zip(ckpt_maps.iter()) {
             if cur.backing_bytes() != saved.backing_bytes() {
                 *cur = saved.clone();
                 collections_tightened = true;
             }
         }
-        for (cur, saved) in self.heap.sets.iter_mut().zip(&ckpt_sets) {
+        for (cur, saved) in self.heap.sets.iter_mut().zip(ckpt_sets.iter()) {
             if cur.backing_bytes() != saved.backing_bytes() {
                 *cur = saved.clone();
                 collections_tightened = true;
@@ -24820,70 +24898,69 @@ impl Vm {
         }
         RequestCheckpoint {
             id,
-            objects: self.heap.objects.to_vec(),
-            overflow_slots: self.heap.overflow_slots.clone(),
-            strings: self.heap.strings.clone(),
-            str_intern: ckpt_str_intern,
-            str_l1: self.heap.str_l1.clone(),
-            arrays: self.heap.arrays.clone(),
+            objects: self.heap.objects.as_slice().to_vec().into_boxed_slice(),
+            overflow_slots: self.heap.overflow_slots.clone().into_boxed_slice(),
+            strings: self.heap.strings.clone().into_boxed_slice(),
+            str_intern_len: self.heap.str_intern.len(),
+            arrays: self.heap.arrays.clone().into_boxed_slice(),
             array_sparse_lengths: self.heap.array_sparse_lengths.clone(),
             template_cache: self.heap.template_cache.clone(),
             arguments_map: self.heap.arguments_map.clone(),
             private_elements: self.heap.private_elements.clone(),
-            closures: self.heap.closures.clone(),
-            upvalues: self.heap.upvalues.clone(),
-            native_fns: self.heap.native_fns.clone(),
-            bound_fns: self.heap.bound_fns.clone(),
+            closures: self.heap.closures.clone().into_boxed_slice(),
+            upvalues: self.heap.upvalues.clone().into_boxed_slice(),
+            native_fns: self.heap.native_fns.clone().into_boxed_slice(),
+            bound_fns: self.heap.bound_fns.clone().into_boxed_slice(),
             maps: ckpt_maps,
             sets: ckpt_sets,
-            dates: self.heap.dates.clone(),
-            regexps: self.heap.regexps.clone(),
-            errors: self.heap.errors.clone(),
+            dates: self.heap.dates.clone().into_boxed_slice(),
+            regexps: self.heap.regexps.clone().into_boxed_slice(),
+            errors: self.heap.errors.clone().into_boxed_slice(),
             prepared_error_stacks: self.heap.prepared_error_stacks.clone(),
-            promises: self.heap.promises.clone(),
-            iters: self.heap.iters.clone(),
-            generators: self.heap.generators.clone(),
-            bigints: self.heap.bigints.clone(),
-            array_buffers: self.heap.array_buffers.clone(),
-            typed_arrays: self.heap.typed_arrays.clone(),
-            data_views: self.heap.data_views.clone(),
-            proxies: self.heap.proxies.clone(),
-            weak_maps: self.heap.weak_maps.clone(),
-            weak_sets: self.heap.weak_sets.clone(),
-            weak_refs: self.heap.weak_refs.clone(),
-            module_namespaces: self.heap.module_namespaces.clone(),
-            symbols: self.heap.symbols.clone(),
+            promises: self.heap.promises.clone().into_boxed_slice(),
+            iters: self.heap.iters.clone().into_boxed_slice(),
+            generators: self.heap.generators.clone().into_boxed_slice(),
+            bigints: self.heap.bigints.clone().into_boxed_slice(),
+            array_buffers: self.heap.array_buffers.clone().into_boxed_slice(),
+            typed_arrays: self.heap.typed_arrays.clone().into_boxed_slice(),
+            data_views: self.heap.data_views.clone().into_boxed_slice(),
+            proxies: self.heap.proxies.clone().into_boxed_slice(),
+            weak_maps: self.heap.weak_maps.clone().into_boxed_slice(),
+            weak_sets: self.heap.weak_sets.clone().into_boxed_slice(),
+            weak_refs: self.heap.weak_refs.clone().into_boxed_slice(),
+            module_namespaces: self.heap.module_namespaces.clone().into_boxed_slice(),
+            symbols: self.heap.symbols.clone().into_boxed_slice(),
             accessors: ckpt_accessors,
             accessor_atoms_bloom: self.heap.accessor_atoms_bloom,
             accessors_tracked_len: self.heap.accessors_tracked_len,
             accessors_gen: self.heap.accessors_gen,
-            finalization_registries: self.heap.finalization_registries.clone(),
+            finalization_registries: self.heap.finalization_registries.clone().into_boxed_slice(),
             finalization_registry_by_oid: self.heap.finalization_registry_by_oid.clone(),
-            pending_finalizers: self.heap.pending_finalizers.clone(),
-            disposable_stacks: self.heap.disposable_stacks.clone(),
+            pending_finalizers: self.heap.pending_finalizers.clone().into_boxed_slice(),
+            disposable_stacks: self.heap.disposable_stacks.clone().into_boxed_slice(),
             disposable_stack_by_oid: self.heap.disposable_stack_by_oid.clone(),
-            free_arrays: self.heap.free_arrays.clone(),
-            free_overflow: self.heap.free_overflow.clone(),
-            free_closures: self.heap.free_closures.clone(),
-            free_upvalues: self.heap.free_upvalues.clone(),
-            free_maps: self.heap.free_maps.clone(),
-            free_sets: self.heap.free_sets.clone(),
-            free_dates: self.heap.free_dates.clone(),
-            free_regexps: self.heap.free_regexps.clone(),
-            free_errors: self.heap.free_errors.clone(),
-            free_promises: self.heap.free_promises.clone(),
-            free_iters: self.heap.free_iters.clone(),
-            free_generators: self.heap.free_generators.clone(),
-            free_array_buffers: self.heap.free_array_buffers.clone(),
-            free_typed_arrays: self.heap.free_typed_arrays.clone(),
-            free_data_views: self.heap.free_data_views.clone(),
-            free_proxies: self.heap.free_proxies.clone(),
-            free_weak_maps: self.heap.free_weak_maps.clone(),
-            free_weak_sets: self.heap.free_weak_sets.clone(),
-            free_weak_refs: self.heap.free_weak_refs.clone(),
-            free_module_namespaces: self.heap.free_module_namespaces.clone(),
-            free_bound_fns: self.heap.free_bound_fns.clone(),
-            free_native_fns: self.heap.free_native_fns.clone(),
+            free_arrays: self.heap.free_arrays.clone().into_boxed_slice(),
+            free_overflow: self.heap.free_overflow.clone().into_boxed_slice(),
+            free_closures: self.heap.free_closures.clone().into_boxed_slice(),
+            free_upvalues: self.heap.free_upvalues.clone().into_boxed_slice(),
+            free_maps: self.heap.free_maps.clone().into_boxed_slice(),
+            free_sets: self.heap.free_sets.clone().into_boxed_slice(),
+            free_dates: self.heap.free_dates.clone().into_boxed_slice(),
+            free_regexps: self.heap.free_regexps.clone().into_boxed_slice(),
+            free_errors: self.heap.free_errors.clone().into_boxed_slice(),
+            free_promises: self.heap.free_promises.clone().into_boxed_slice(),
+            free_iters: self.heap.free_iters.clone().into_boxed_slice(),
+            free_generators: self.heap.free_generators.clone().into_boxed_slice(),
+            free_array_buffers: self.heap.free_array_buffers.clone().into_boxed_slice(),
+            free_typed_arrays: self.heap.free_typed_arrays.clone().into_boxed_slice(),
+            free_data_views: self.heap.free_data_views.clone().into_boxed_slice(),
+            free_proxies: self.heap.free_proxies.clone().into_boxed_slice(),
+            free_weak_maps: self.heap.free_weak_maps.clone().into_boxed_slice(),
+            free_weak_sets: self.heap.free_weak_sets.clone().into_boxed_slice(),
+            free_weak_refs: self.heap.free_weak_refs.clone().into_boxed_slice(),
+            free_module_namespaces: self.heap.free_module_namespaces.clone().into_boxed_slice(),
+            free_bound_fns: self.heap.free_bound_fns.clone().into_boxed_slice(),
+            free_native_fns: self.heap.free_native_fns.clone().into_boxed_slice(),
             has_heap_bigints: self.heap.has_heap_bigints,
             has_sparse_arrays: self.has_sparse_arrays,
             alloc_since_gc: self.heap.alloc_since_gc,
@@ -24893,7 +24970,7 @@ impl Vm {
             bytes_since_gc: self.heap.bytes_since_gc,
             gc_byte_budget: self.heap.gc_byte_budget,
             tracked_collection_bytes: self.heap.tracked_collection_bytes,
-            global_slots: self.global_slots.clone(),
+            global_slots: self.global_slots.clone().into_boxed_slice(),
             global_lex_flags: self.global_lex_flags.clone(),
             next_private_brand_id: self.next_private_brand_id,
             chunks_len: self.program.chunks.len(),
@@ -25053,7 +25130,10 @@ impl Vm {
                 }
             }
         } else {
-            self.heap.overflow_slots.clone_from(&ckpt.overflow_slots);
+            self.heap.overflow_slots.clear();
+            self.heap
+                .overflow_slots
+                .extend(ckpt.overflow_slots.iter().cloned());
             self.heap.sync_all_overflow_headers();
         }
 
@@ -25088,7 +25168,8 @@ impl Vm {
                 }
             }
         } else {
-            self.heap.arrays.clone_from(&ckpt.arrays);
+            self.heap.arrays.clear();
+            self.heap.arrays.extend(ckpt.arrays.iter().cloned());
             self.heap.sync_all_array_headers();
         }
         if !self.heap.array_sparse_lengths.is_empty() || !ckpt.array_sparse_lengths.is_empty() {
@@ -25106,11 +25187,12 @@ impl Vm {
             self.heap.private_elements.clone_from(&ckpt.private_elements);
         }
 
-        // Strings: delta-prune `str_intern` (avoids scanning 3,000+ intern buckets!).
+        // Strings: delta-prune `str_intern` (avoids scanning 3,000+ intern buckets AND avoids
+        // storing a duplicate `str_intern` FxHashMap inside `RequestCheckpoint`!).
+        let cur_str_len = self.heap.strings.len();
         if prefix_intact {
-            let cur_str_len = self.heap.strings.len();
-            if self.heap.str_intern.len() != ckpt.str_intern.len() {
-                let added = cur_str_len - str_wm;
+            if self.heap.str_intern.len() != ckpt.str_intern_len {
+                let added = cur_str_len.saturating_sub(str_wm);
                 if added <= 256 {
                     for idx in str_wm..cur_str_len {
                         let js = &self.heap.strings[idx];
@@ -25122,23 +25204,36 @@ impl Vm {
                         }
                     }
                 }
-                if self.heap.str_intern.len() != ckpt.str_intern.len() {
+                if self.heap.str_intern.len() != ckpt.str_intern_len {
                     let strings = &self.heap.strings;
                     self.heap.str_intern.retain(|_, &mut id| {
                         (id as usize) < str_wm && (id == 0 || !strings[id as usize].is_empty())
                     });
-                    if self.heap.str_intern.len() != ckpt.str_intern.len() {
-                        self.heap.str_intern.clone_from(&ckpt.str_intern);
-                    }
                 }
             }
             self.heap.strings.truncate(str_wm);
+            if self.heap.str_intern.len() != ckpt.str_intern_len {
+                self.heap.rebuild_str_intern_from_strings();
+            }
+            if cur_str_len > str_wm && !self.heap.str_l1.is_empty() {
+                for bucket in self.heap.str_l1.iter_mut() {
+                    for entry in bucket.iter_mut() {
+                        let e = *entry;
+                        if e != 0 && ((e as u32) as usize) >= str_wm {
+                            *entry = 0;
+                        }
+                    }
+                }
+            }
         } else {
-            self.heap.strings.clone_from(&ckpt.strings);
+            self.heap.strings.clear();
+            self.heap.strings.extend(ckpt.strings.iter().cloned());
             self.heap.has_str_slices = false;
-            self.heap.str_intern.clone_from(&ckpt.str_intern);
+            self.heap.rebuild_str_intern_from_strings();
+            if !self.heap.str_l1.is_empty() {
+                self.heap.str_l1.fill([0; 4]);
+            }
         }
-        self.heap.str_l1.copy_from_slice(&*ckpt.str_l1);
         self.shape_no_to_string_tag.fill(0);
 
         // Immutable-after-creation arenas: truncate + restore any pre-ckpt free slots
@@ -25147,7 +25242,7 @@ impl Vm {
             let n = ckpt.closures.len();
             self.heap.closures.truncate(n);
             self.heap.closure_headers.truncate(n);
-            for &fid in &ckpt.free_closures {
+            for &fid in ckpt.free_closures.iter() {
                 let idx = fid as usize;
                 if idx < n {
                     self.heap.closures[idx] = ckpt.closures[idx].clone();
@@ -25165,34 +25260,38 @@ impl Vm {
                 }
             }
         } else {
-            self.heap.closures.clone_from(&ckpt.closures);
+            self.heap.closures.clear();
+            self.heap.closures.extend(ckpt.closures.iter().cloned());
             self.heap.sync_all_closure_headers();
         }
 
-        self.heap.upvalues.clone_from(&ckpt.upvalues);
+        self.heap.upvalues.clear();
+        self.heap.upvalues.extend_from_slice(&ckpt.upvalues);
 
         if prefix_intact && self.heap.native_fns.len() >= ckpt.native_fns.len() {
             let n = ckpt.native_fns.len();
             self.heap.native_fns.truncate(n);
-            for &fid in &ckpt.free_native_fns {
+            for &fid in ckpt.free_native_fns.iter() {
                 if (fid as usize) < n {
                     self.heap.native_fns[fid as usize] = ckpt.native_fns[fid as usize];
                 }
             }
         } else {
-            self.heap.native_fns.clone_from(&ckpt.native_fns);
+            self.heap.native_fns.clear();
+            self.heap.native_fns.extend_from_slice(&ckpt.native_fns);
         }
 
         if prefix_intact && self.heap.bound_fns.len() >= ckpt.bound_fns.len() {
             let n = ckpt.bound_fns.len();
             self.heap.bound_fns.truncate(n);
-            for &fid in &ckpt.free_bound_fns {
+            for &fid in ckpt.free_bound_fns.iter() {
                 if (fid as usize) < n {
                     self.heap.bound_fns[fid as usize] = ckpt.bound_fns[fid as usize].clone();
                 }
             }
         } else {
-            self.heap.bound_fns.clone_from(&ckpt.bound_fns);
+            self.heap.bound_fns.clear();
+            self.heap.bound_fns.extend(ckpt.bound_fns.iter().cloned());
         }
 
         // Maps & Sets: skip cloning untouched maps (e.g. 2,000-entry `STORE_PMETA` FxHashMap!)
@@ -25213,7 +25312,8 @@ impl Vm {
                 }
             }
         } else {
-            self.heap.maps.clone_from(&ckpt.maps);
+            self.heap.maps.clear();
+            self.heap.maps.extend(ckpt.maps.iter().cloned());
         }
 
         let set_wm = ckpt.sets.len();
@@ -25231,18 +25331,20 @@ impl Vm {
                 }
             }
         } else {
-            self.heap.sets.clone_from(&ckpt.sets);
+            self.heap.sets.clear();
+            self.heap.sets.extend(ckpt.sets.iter().cloned());
         }
 
         if !self.heap.dates.is_empty() || !ckpt.dates.is_empty() {
-            self.heap.dates.clone_from(&ckpt.dates);
+            self.heap.dates.clear();
+            self.heap.dates.extend_from_slice(&ckpt.dates);
         }
 
         // RegExps: `pattern` and `flags` never change in place; restore ONLY `last_index`!
         let rx_wm = ckpt.regexps.len();
         if prefix_intact && self.heap.regexps.len() >= rx_wm {
             self.heap.regexps.truncate(rx_wm);
-            for &fid in &ckpt.free_regexps {
+            for &fid in ckpt.free_regexps.iter() {
                 if (fid as usize) < rx_wm {
                     self.heap.regexps[fid as usize] = ckpt.regexps[fid as usize].clone();
                 }
@@ -25256,24 +25358,26 @@ impl Vm {
                 .heap
                 .regexps
                 .iter()
-                .zip(&ckpt.regexps)
+                .zip(ckpt.regexps.iter())
                 .zip(&mut self.heap.regexp_compiled)
             {
                 if cur.pattern != saved.pattern || cur.flags != saved.flags {
                     *compiled = None;
                 }
             }
-            self.heap.regexps.clone_from(&ckpt.regexps);
+            self.heap.regexps.clear();
+            self.heap.regexps.extend(ckpt.regexps.iter().cloned());
         }
         self.heap.regexp_compiled.truncate(rx_wm);
-        for &fid in &ckpt.free_regexps {
+        for &fid in ckpt.free_regexps.iter() {
             if (fid as usize) < self.heap.regexp_compiled.len() {
                 self.heap.regexp_compiled[fid as usize] = None;
             }
         }
 
         if !self.heap.errors.is_empty() || !ckpt.errors.is_empty() {
-            self.heap.errors.clone_from(&ckpt.errors);
+            self.heap.errors.clear();
+            self.heap.errors.extend(ckpt.errors.iter().cloned());
         }
         if !self.heap.prepared_error_stacks.is_empty() || !ckpt.prepared_error_stacks.is_empty() {
             self.heap
@@ -25281,33 +25385,42 @@ impl Vm {
                 .clone_from(&ckpt.prepared_error_stacks);
         }
         if !self.heap.promises.is_empty() || !ckpt.promises.is_empty() {
-            self.heap.promises.clone_from(&ckpt.promises);
+            self.heap.promises.clear();
+            self.heap.promises.extend(ckpt.promises.iter().cloned());
         }
         if !self.heap.iters.is_empty() || !ckpt.iters.is_empty() {
-            self.heap.iters.clone_from(&ckpt.iters);
+            self.heap.iters.clear();
+            self.heap.iters.extend(ckpt.iters.iter().cloned());
         }
         if !self.heap.generators.is_empty() || !ckpt.generators.is_empty() {
-            self.heap.generators.clone_from(&ckpt.generators);
+            self.heap.generators.clear();
+            self.heap.generators.extend(ckpt.generators.iter().cloned());
         }
         if prefix_intact {
             self.heap.bigints.truncate(ckpt.bigints.len());
         } else {
-            self.heap.bigints.clone_from(&ckpt.bigints);
+            self.heap.bigints.clear();
+            self.heap.bigints.extend(ckpt.bigints.iter().cloned());
         }
         self.bigint_div_cache.bid = u32::MAX;
         let mut ta_headers_dirty = false;
         let mut dv_headers_dirty = false;
         if !self.heap.array_buffers.is_empty() || !ckpt.array_buffers.is_empty() {
-            self.heap.array_buffers.clone_from(&ckpt.array_buffers);
+            self.heap.array_buffers.clear();
+            self.heap
+                .array_buffers
+                .extend(ckpt.array_buffers.iter().cloned());
             ta_headers_dirty = true;
             dv_headers_dirty = true;
         }
         if !self.heap.typed_arrays.is_empty() || !ckpt.typed_arrays.is_empty() {
-            self.heap.typed_arrays.clone_from(&ckpt.typed_arrays);
+            self.heap.typed_arrays.clear();
+            self.heap.typed_arrays.extend_from_slice(&ckpt.typed_arrays);
             ta_headers_dirty = true;
         }
         if !self.heap.data_views.is_empty() || !ckpt.data_views.is_empty() {
-            self.heap.data_views.clone_from(&ckpt.data_views);
+            self.heap.data_views.clear();
+            self.heap.data_views.extend_from_slice(&ckpt.data_views);
             dv_headers_dirty = true;
         }
         if ta_headers_dirty {
@@ -25317,36 +25430,42 @@ impl Vm {
             self.heap.sync_all_data_view_headers();
         }
         if !self.heap.proxies.is_empty() || !ckpt.proxies.is_empty() {
-            self.heap.proxies.clone_from(&ckpt.proxies);
+            self.heap.proxies.clear();
+            self.heap.proxies.extend_from_slice(&ckpt.proxies);
         }
         if !self.heap.weak_maps.is_empty() || !ckpt.weak_maps.is_empty() {
-            self.heap.weak_maps.clone_from(&ckpt.weak_maps);
+            self.heap.weak_maps.clear();
+            self.heap.weak_maps.extend(ckpt.weak_maps.iter().cloned());
         }
         if !self.heap.weak_sets.is_empty() || !ckpt.weak_sets.is_empty() {
-            self.heap.weak_sets.clone_from(&ckpt.weak_sets);
+            self.heap.weak_sets.clear();
+            self.heap.weak_sets.extend(ckpt.weak_sets.iter().cloned());
         }
         if !self.heap.weak_refs.is_empty() || !ckpt.weak_refs.is_empty() {
-            self.heap.weak_refs.clone_from(&ckpt.weak_refs);
+            self.heap.weak_refs.clear();
+            self.heap.weak_refs.extend_from_slice(&ckpt.weak_refs);
         }
         if prefix_intact && self.heap.module_namespaces.len() >= ckpt.module_namespaces.len() {
             let n = ckpt.module_namespaces.len();
             self.heap.module_namespaces.truncate(n);
-            for &fid in &ckpt.free_module_namespaces {
+            for &fid in ckpt.free_module_namespaces.iter() {
                 if (fid as usize) < n {
                     self.heap.module_namespaces[fid as usize] =
                         ckpt.module_namespaces[fid as usize].clone();
                 }
             }
         } else if !self.heap.module_namespaces.is_empty() || !ckpt.module_namespaces.is_empty() {
+            self.heap.module_namespaces.clear();
             self.heap
                 .module_namespaces
-                .clone_from(&ckpt.module_namespaces);
+                .extend(ckpt.module_namespaces.iter().cloned());
         }
         // Symbols are strictly append-only & immutable -> O(1) truncate, ZERO Box<str> clones!
         if same_lineage && self.heap.symbols.len() >= ckpt.symbols.len() {
             self.heap.symbols.truncate(ckpt.symbols.len());
         } else {
-            self.heap.symbols.clone_from(&ckpt.symbols);
+            self.heap.symbols.clear();
+            self.heap.symbols.extend(ckpt.symbols.iter().cloned());
         }
         self.sym_key_atoms.truncate(ckpt.symbols.len());
         // Accessors: skip FxHashMap clone completely when `accessors_gen`, len & capacity match!
@@ -25363,9 +25482,10 @@ impl Vm {
         }
         if !self.heap.finalization_registries.is_empty() || !ckpt.finalization_registries.is_empty()
         {
+            self.heap.finalization_registries.clear();
             self.heap
                 .finalization_registries
-                .clone_from(&ckpt.finalization_registries);
+                .extend(ckpt.finalization_registries.iter().cloned());
         }
         if !self.heap.finalization_registry_by_oid.is_empty()
             || !ckpt.finalization_registry_by_oid.is_empty()
@@ -25375,14 +25495,16 @@ impl Vm {
                 .clone_from(&ckpt.finalization_registry_by_oid);
         }
         if !self.heap.pending_finalizers.is_empty() || !ckpt.pending_finalizers.is_empty() {
+            self.heap.pending_finalizers.clear();
             self.heap
                 .pending_finalizers
-                .clone_from(&ckpt.pending_finalizers);
+                .extend_from_slice(&ckpt.pending_finalizers);
         }
         if !self.heap.disposable_stacks.is_empty() || !ckpt.disposable_stacks.is_empty() {
+            self.heap.disposable_stacks.clear();
             self.heap
                 .disposable_stacks
-                .clone_from(&ckpt.disposable_stacks);
+                .extend(ckpt.disposable_stacks.iter().cloned());
         }
         if !self.heap.disposable_stack_by_oid.is_empty() || !ckpt.disposable_stack_by_oid.is_empty()
         {
@@ -25396,8 +25518,9 @@ impl Vm {
                 if !$dst.is_empty() || !$src.is_empty() {
                     if $src.is_empty() {
                         $dst.clear();
-                    } else if $dst != $src {
-                        $dst.clone_from($src);
+                    } else if $dst.as_slice() != &**$src {
+                        $dst.clear();
+                        $dst.extend_from_slice($src);
                     }
                 }
             };
@@ -25464,13 +25587,14 @@ impl Vm {
         }
         // `prop_stub_cache` (64 KiB): keep own-property stubs AND pre-checkpoint prototype stubs
         // 100% HOT when no post-checkpoint prototype was cached and `proto_epoch` did not change!
-        if self.prop_stub_has_post_ckpt_proto || proto_changed {
+        if (self.prop_stub_has_post_ckpt_proto || proto_changed) && !self.prop_stub_cache.is_empty()
+        {
             self.clear_prop_stub_proto_entries();
         }
         self.prop_stub_epoch = self.proto_epoch;
         // `reflect_slot_cache` (32 KiB) validates `e.2 == heap.total_gc_runs as u32`, so bumping
         // `total_gc_runs` already invalidates every entry in O(1) without a 32 KiB memset!
-        if (self.heap.total_gc_runs as u32) == 0 {
+        if (self.heap.total_gc_runs as u32) == 0 && !self.reflect_slot_cache.is_empty() {
             self.reflect_slot_cache
                 .fill((u32::MAX, u32::MAX, u32::MAX, 0));
         }
@@ -25541,7 +25665,8 @@ impl Vm {
         self.cached_atoms.legacy_sym_checked_len = 0;
 
         // 4. Restore globals, module cells/state, web platform side tables, and reset transient stacks.
-        self.global_slots.clone_from(&ckpt.global_slots);
+        self.global_slots.clear();
+        self.global_slots.extend_from_slice(&ckpt.global_slots);
         if !self.global_lex_flags.is_empty() || !ckpt.global_lex_flags.is_empty() {
             self.global_lex_flags.clone_from(&ckpt.global_lex_flags);
         }
@@ -25659,6 +25784,110 @@ impl Vm {
         self.refresh_array_iter_clean_epoch();
         self.rebase_checkpoint_tracking(ckpt.id, obj_wm, str_wm);
         self.sync_jit_ptrs();
+    }
+
+    /// Move this VM's transient scratch caches (`192 KiB`) out into `scratch` before parking
+    /// it in a thread-local pool so parked VMs retain 0 bytes of scratch buffers.
+    pub fn park_into_scratch(&mut self, scratch: &mut WorkerVmScratch) {
+        if self.prop_stub_cache.is_empty() {
+            return;
+        }
+        let prop_stub = std::mem::replace(&mut self.prop_stub_cache, Box::new([]));
+        let reflect = std::mem::replace(&mut self.reflect_slot_cache, Box::new([]));
+        let set_elem = std::mem::replace(&mut self.set_elem_trans_cache, Box::new([]));
+        let dirty_cards = std::mem::replace(&mut self.dirty_cards_buf, Box::new([]));
+        let str_l1 = std::mem::replace(&mut self.heap.str_l1, Box::new([]));
+        let regs = std::mem::take(&mut self.regs);
+        if scratch.prop_stub_cache.is_empty() {
+            scratch.prop_stub_cache = prop_stub;
+            scratch.reflect_slot_cache = reflect;
+            scratch.set_elem_trans_cache = set_elem;
+            scratch.dirty_cards_buf = dirty_cards;
+            scratch.str_l1 = str_l1;
+            scratch.regs = regs;
+            scratch.last_vm_id = self.vm_instance_id;
+        }
+        self.dirty_cards_ptr = std::ptr::null_mut();
+        self.prop_stub_cache_ptr = std::ptr::null_mut();
+        self.regs_ptr = std::ptr::null_mut();
+    }
+
+    /// Restore transient scratch caches from `scratch` (or allocate fresh if empty) when
+    /// checking this VM out of a thread-local pool. Zeroes every cache whenever `scratch`
+    /// previously belonged to a different `Vm` (`last_vm_id != self.vm_instance_id`),
+    /// guaranteeing airtight cross-VM / cross-tenant isolation.
+    pub fn unpark_from_scratch(&mut self, scratch: &mut WorkerVmScratch) {
+        if !self.prop_stub_cache.is_empty() {
+            return;
+        }
+        if !scratch.prop_stub_cache.is_empty() {
+            let same_vm = scratch.last_vm_id == self.vm_instance_id;
+            self.prop_stub_cache = std::mem::take(&mut scratch.prop_stub_cache);
+            self.reflect_slot_cache = std::mem::take(&mut scratch.reflect_slot_cache);
+            self.set_elem_trans_cache = std::mem::take(&mut scratch.set_elem_trans_cache);
+            self.dirty_cards_buf = std::mem::take(&mut scratch.dirty_cards_buf);
+            self.heap.str_l1 = std::mem::take(&mut scratch.str_l1);
+            self.regs = std::mem::take(&mut scratch.regs);
+            scratch.last_vm_id = 0;
+            if self.regs.len() < 4096 {
+                self.regs.resize(4096, Value::UNDEFINED);
+            }
+            if !same_vm {
+                self.prop_stub_cache.fill(PropStubEntry::EMPTY);
+                self.prop_stub_proto_mask.fill(0);
+                self.prop_stub_has_proto = false;
+                self.prop_stub_has_post_ckpt_proto = false;
+                self.reflect_slot_cache
+                    .fill((u32::MAX, u32::MAX, u32::MAX, 0));
+                self.set_elem_trans_cache
+                    .fill((u32::MAX, u32::MAX, 0, u32::MAX, 0));
+                self.dirty_cards_buf.fill(0);
+                self.heap.str_l1.fill([0; 4]);
+                self.regs.fill(Value::UNDEFINED);
+            }
+        } else {
+            self.prop_stub_cache = alloc_prop_stub_cache();
+            self.prop_stub_proto_mask.fill(0);
+            self.prop_stub_has_proto = false;
+            self.prop_stub_has_post_ckpt_proto = false;
+            self.reflect_slot_cache = alloc_reflect_slot_cache();
+            self.set_elem_trans_cache = alloc_set_elem_trans_cache();
+            self.dirty_cards_buf = alloc_dirty_cards_buf();
+            self.heap.str_l1 = crate::heap::alloc_str_l1();
+            self.regs = vec![Value::UNDEFINED; 4096];
+        }
+        self.dirty_cards_ptr = self.dirty_cards_buf.as_mut_ptr();
+        self.prop_stub_cache_ptr = self.prop_stub_cache.as_mut_ptr();
+        self.sync_jit_ptrs();
+    }
+
+    /// Approximate private heap bytes owned by this `Vm` (excluding shared `Arc<ChunkCode>` and
+    /// `Arc<SourceFile>` payloads, for process-wide pool byte capping `AMAGE_KODRA_POOL_MAX_BYTES`).
+    pub fn approx_memory_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + self.heap.approx_memory_bytes()
+            + self.interner.approx_bytes()
+            + self.program.chunks.capacity() * std::mem::size_of::<kodra_bytecode::Chunk>()
+            + self.global_slots.capacity() * std::mem::size_of::<Value>()
+            + self.regs.capacity() * std::mem::size_of::<Value>()
+            + self.prop_stub_cache.len() * std::mem::size_of::<PropStubEntry>()
+            + self.reflect_slot_cache.len() * std::mem::size_of::<(u32, u32, u32, u16)>()
+            + self.set_elem_trans_cache.len()
+                * std::mem::size_of::<(u32, u32, u64, u32, u16)>()
+            + self.dirty_cards_buf.len()
+            + self.jit_entries.capacity() * std::mem::size_of::<Option<JitFn>>()
+            + self.jit_fn1_entries.capacity() * std::mem::size_of::<Option<JitFn1>>()
+            + self.jit_cmp2_entries.capacity() * std::mem::size_of::<Option<JitCmp2Fn>>()
+            + self.jit_osr_entries.capacity() * std::mem::size_of::<Option<(usize, JitOsrFn)>>()
+            + self.const_cache.capacity() * std::mem::size_of::<Vec<Value>>()
+            + self.mul_mod_fuse.capacity() * std::mem::size_of::<Option<Vec<u8>>>();
+        for ch in &self.program.chunks {
+            total = total.saturating_add(ch.approx_private_bytes());
+        }
+        for cc in &self.const_cache {
+            total = total.saturating_add(cc.capacity() * std::mem::size_of::<Value>());
+        }
+        total
     }
 
     /// Clear compiled JIT entries & reset tier state for chunks evicted by the backend on
@@ -25916,7 +26145,19 @@ impl Vm {
             free_bound_fns,
             free_native_fns,
         );
-        check_maps!(str_intern, array_sparse_lengths, template_cache, arguments_map, accessors);
+        check_maps!(array_sparse_lengths, template_cache, arguments_map, accessors);
+        if self.heap.str_intern.len() != ckpt.str_intern_len {
+            return Some(format!(
+                "str_intern len: {} != {}",
+                self.heap.str_intern.len(),
+                ckpt.str_intern_len
+            ));
+        }
+        for (k, &sid) in &self.heap.str_intern {
+            if ckpt.strings.get(sid as usize) != Some(k) {
+                return Some(format!("str_intern[{k:?}] -> {sid}"));
+            }
+        }
         check!(first_diff(
             "global_slots",
             &self.global_slots,

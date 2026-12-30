@@ -837,7 +837,7 @@ impl GcScratch {
         heap: &Heap,
         cards_complete: bool,
         jit_ran_since_gc: bool,
-        jit_dirty_cards: &[u8; 8192],
+        jit_dirty_cards: &[u8],
         weak_leaf_mids: &[u32],
         weak_flag_mid: Option<u32>,
     ) {
@@ -847,9 +847,9 @@ impl GcScratch {
             let total_words = old_obj_len.div_ceil(64);
             if cards_complete {
                 let scan_jit_cards = jit_ran_since_gc || self.jit_write_barriers_active;
-                if scan_jit_cards {
+                if scan_jit_cards && !jit_dirty_cards.is_empty() {
                     let total_cards = old_obj_len.div_ceil(1usize << CARD_SHIFT);
-                    let check_slots = total_cards.min(8192);
+                    let check_slots = total_cards.min(jit_dirty_cards.len());
                     let q_cnt = check_slots.div_ceil(8);
                     let jit_ptr = jit_dirty_cards.as_ptr();
                     for q in 0..q_cnt {
@@ -3941,8 +3941,25 @@ impl Vm {
             }
         }
 
-        // 3h. Bound functions
+        // 3h. Bound functions (on Major GC before any RequestCheckpoint, tail-truncate dead
+        // trailing slots so one-shot ESM bootstrap bound fns don't leave tombstone tails).
         let mut freed_bound_fns = 0usize;
+        if is_major
+            && self
+                .checkpoint_obj_wm
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == usize::MAX
+        {
+            let live_tail = ms.marked_bound_fns.highest_set_bit_plus_one();
+            if live_tail < self.heap.bound_fns.len() {
+                freed_bound_fns += self.heap.bound_fns.len() - live_tail;
+                self.heap.bound_fns.truncate(live_tail);
+                ms.marked_bound_fns.truncate_to(live_tail);
+                self.heap
+                    .free_bound_fns
+                    .retain(|&id| (id as usize) < live_tail);
+            }
+        }
         for_each_dead_slot!(self.heap.bound_fns.len(), ms.marked_bound_fns, self.heap.free_bound_fns, |i| {
             self.heap.bound_fns[i] = BoundFnData {
                 target: INVALID_OBJ,

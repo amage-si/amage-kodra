@@ -792,6 +792,16 @@ impl Chunk {
             .or_else(|| self.shared.prop_ic_atoms.get(idx).copied())
     }
 
+    /// Override the property `Atom` at IC site `idx` for this VM only (without mutating `Arc<ChunkCode>`).
+    /// Used by embedders (e.g. Convex return-converter redirection) while keeping `ChunkCode` shared.
+    #[inline]
+    pub fn set_prop_ic_atom(&mut self, idx: usize, atom: Atom) {
+        self.ensure_ics();
+        if let Some(ic) = self.prop_ics.get_mut(idx) {
+            *ic = PropIc::new(atom);
+        }
+    }
+
     /// Return materialized `PropIc` if warm, or an empty cold `PropIc::new(atom)` without allocating.
     #[inline(always)]
     pub fn prop_ic_or_empty(&self, idx: usize) -> PropIc {
@@ -877,6 +887,24 @@ impl CompiledProgram {
                 .iter()
                 .map(|ch| {
                     let mut c = Chunk::from_shared(Arc::clone(&ch.shared), source_id);
+                    c.kind = ch.kind;
+                    c.skip_jit = ch.skip_jit;
+                    c
+                })
+                .collect(),
+        }
+    }
+
+    /// Instantiate a cold copy preserving each chunk's `source_id`, `chunk_base`, `kind`, and
+    /// `skip_jit`, while sharing `Arc<ChunkCode>` with zero per-VM `prop_ics`/`obj_sites` allocation.
+    pub fn clone_shared_preserving_meta(&self) -> Self {
+        Self {
+            chunks: self
+                .chunks
+                .iter()
+                .map(|ch| {
+                    let mut c = Chunk::from_shared(Arc::clone(&ch.shared), ch.source_id);
+                    c.chunk_base = ch.chunk_base;
                     c.kind = ch.kind;
                     c.skip_jit = ch.skip_jit;
                     c

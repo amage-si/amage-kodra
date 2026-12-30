@@ -350,6 +350,8 @@ pub(crate) struct ModuleRecord {
     pub state: ModuleEvalState,
     pub ns_oid: u32,
     pub env_oid: u32,
+    pub init_oid: u32,
+    pub init_atoms: Vec<Atom>,
     #[allow(dead_code)]
     pub env_has_const: bool,
     pub eval_materialize_cells: Vec<usize>,
@@ -405,15 +407,26 @@ pub struct ModuleState {
 #[derive(Clone)]
 pub(crate) struct ModuleStateSnapshot {
     cache: FxHashMap<String, u32>,
-    active_stack: Vec<String>,
+    active_stack: Box<[String]>,
     meta_cache: FxHashMap<String, u32>,
-    env_roots: Vec<u32>,
+    env_roots: Box<[u32]>,
     records: FxHashMap<String, ModuleRecord>,
-    cells: Vec<BindingCell>,
+    cells: Box<[BindingCell]>,
     ns_cells: FxHashMap<u32, usize>,
     error_holder_oid: Option<u32>,
     helpers: Option<ModuleNativeHelpers>,
     all_evaluated: bool,
+}
+
+impl ModuleStateSnapshot {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.cache.capacity() * 40
+            + self.meta_cache.capacity() * 40
+            + self.env_roots.len() * 4
+            + self.records.capacity() * (std::mem::size_of::<ModuleRecord>() + 32)
+            + self.cells.len() * std::mem::size_of::<BindingCell>()
+            + self.ns_cells.capacity() * 24
+    }
 }
 
 impl ModuleState {
@@ -427,14 +440,22 @@ impl ModuleState {
     }
 
     pub(crate) fn snapshot(&self) -> ModuleStateSnapshot {
+        let mut cache = self.cache.clone();
+        cache.shrink_to_fit();
+        let mut meta_cache = self.meta_cache.clone();
+        meta_cache.shrink_to_fit();
+        let mut records = self.records.clone();
+        records.shrink_to_fit();
+        let mut ns_cells = self.ns_cells.clone();
+        ns_cells.shrink_to_fit();
         ModuleStateSnapshot {
-            cache: self.cache.clone(),
-            active_stack: self.active_stack.clone(),
-            meta_cache: self.meta_cache.clone(),
-            env_roots: self.env_roots.clone(),
-            records: self.records.clone(),
-            cells: self.cells.clone(),
-            ns_cells: self.ns_cells.clone(),
+            cache,
+            active_stack: self.active_stack.clone().into_boxed_slice(),
+            meta_cache,
+            env_roots: self.env_roots.clone().into_boxed_slice(),
+            records,
+            cells: self.cells.clone().into_boxed_slice(),
+            ns_cells,
             error_holder_oid: self.error_holder_oid,
             helpers: self.helpers,
             all_evaluated: self
@@ -456,8 +477,9 @@ impl ModuleState {
         if graph_touched || self.meta_cache.len() != snap.meta_cache.len() {
             self.meta_cache.clone_from(&snap.meta_cache);
         }
-        if self.env_roots != snap.env_roots {
-            self.env_roots.clone_from(&snap.env_roots);
+        if self.env_roots.as_slice() != &*snap.env_roots {
+            self.env_roots.clear();
+            self.env_roots.extend_from_slice(&snap.env_roots);
         }
         if graph_touched || !snap.all_evaluated || self.records.len() != snap.records.len() {
             self.records.clone_from(&snap.records);
@@ -465,19 +487,21 @@ impl ModuleState {
         if graph_touched || self.ns_cells.len() != snap.ns_cells.len() {
             self.ns_cells.clone_from(&snap.ns_cells);
         }
-        if self.active_stack != snap.active_stack {
-            self.active_stack.clone_from(&snap.active_stack);
+        if self.active_stack.as_slice() != &*snap.active_stack {
+            self.active_stack.clear();
+            self.active_stack.extend(snap.active_stack.iter().cloned());
         }
         self.error_holder_oid = snap.error_holder_oid;
         self.helpers = snap.helpers;
 
         let n = snap.cells.len();
         if graph_touched || self.cells.len() < n {
-            self.cells.clone_from(&snap.cells);
+            self.cells.clear();
+            self.cells.extend(snap.cells.iter().cloned());
             return;
         }
         self.cells.truncate(n);
-        for (cur, saved) in self.cells.iter_mut().zip(&snap.cells) {
+        for (cur, saved) in self.cells.iter_mut().zip(snap.cells.iter()) {
             if cur.initialized != saved.initialized
                 || cur.materialized != saved.materialized
                 || cur.ns_targets.len() != saved.ns_targets.len()
@@ -623,14 +647,24 @@ fn native_cell_init(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
 }
 
 /// Materialize all `ExportedOnEval` bindings once a module's SCC completes evaluation cleanly,
+/// reclaim dead one-shot bootstrap objects (`init_oid`, `init_fn` accessors, `body_thunk_oid`),
 /// and clear `FLAG_HAS_OWN_META` on `env_oid` whenever zero own accessors remain
 /// (non-writable/non-configurable `const` attributes are already enforced directly from `Shape`).
 fn finalize_evaluated_module(vm: &mut Vm, mod_id: &str) {
-    let (env_oid, cells_to_mat) = {
+    let (env_oid, init_oid, init_atoms, body_thunk_oid, cells_to_mat) = {
         let Some(rec) = vm.module_state.records.get_mut(mod_id) else {
             return;
         };
-        (rec.env_oid, std::mem::take(&mut rec.eval_materialize_cells))
+        let init_oid = std::mem::replace(&mut rec.init_oid, INVALID_OBJ);
+        let init_atoms = std::mem::take(&mut rec.init_atoms);
+        let body_thunk_oid = rec.body_thunk_oid.take();
+        (
+            rec.env_oid,
+            init_oid,
+            init_atoms,
+            body_thunk_oid,
+            std::mem::take(&mut rec.eval_materialize_cells),
+        )
     };
     for cell_idx in cells_to_mat {
         let (c_env, local_atom, initialized, materialized) = {
@@ -654,6 +688,17 @@ fn finalize_evaluated_module(vm: &mut Vm, mod_id: &str) {
         for (ns_oid, export_atom) in ns_targets {
             vm.heap.set_own_prop(ns_oid, export_atom, val);
         }
+    }
+    if init_oid != INVALID_OBJ {
+        for atom in init_atoms {
+            vm.heap.remove_accessor(init_oid, atom);
+        }
+        vm.heap.maybe_clear_obj_accessor(init_oid);
+    }
+    if init_oid != INVALID_OBJ || body_thunk_oid.is_some() {
+        vm.module_state
+            .env_roots
+            .retain(|&oid| oid != init_oid && Some(oid) != body_thunk_oid);
     }
     if env_oid != INVALID_OBJ {
         vm.heap.maybe_clear_obj_accessor(env_oid);
@@ -737,10 +782,7 @@ fn typed_module_key(resolved: &str, mod_type: ImportModuleType) -> String {
     }
 }
 
-fn classify_ast_import_attrs(
-    vm: &mut Vm,
-    attrs: &[ImportAttribute],
-) -> Result<ImportModuleType, Value> {
+fn classify_ast_import_attrs_str(attrs: &[ImportAttribute]) -> Result<ImportModuleType, String> {
     let mut mod_type = ImportModuleType::Js;
     for attr in attrs {
         if attr.key.as_ref() == "type" {
@@ -748,14 +790,19 @@ fn classify_ast_import_attrs(
                 "json" => mod_type = ImportModuleType::Json,
                 "text" => mod_type = ImportModuleType::Text,
                 other => {
-                    return Err(vm.throw_type_error(format!(
-                        "Unsupported import attribute type '{other}'"
-                    )));
+                    return Err(format!("Unsupported import attribute type '{other}'"));
                 }
             }
         }
     }
     Ok(mod_type)
+}
+
+fn classify_ast_import_attrs(
+    vm: &mut Vm,
+    attrs: &[ImportAttribute],
+) -> Result<ImportModuleType, Value> {
+    classify_ast_import_attrs_str(attrs).map_err(|msg| vm.throw_type_error(msg))
 }
 
 fn load_synthetic_module(
@@ -831,6 +878,8 @@ fn load_synthetic_module(
             state: ModuleEvalState::Evaluated,
             ns_oid,
             env_oid,
+            init_oid: INVALID_OBJ,
+            init_atoms: Vec::new(),
             env_has_const: true,
             eval_materialize_cells: Vec::new(),
             deps: Vec::new(),
@@ -1219,17 +1268,103 @@ fn dynamic_import_with_referrer(
     Ok(Value::from_obj_id(prom_oid))
 }
 
+// ---------- Process-Wide Per-Bundle Compiled Module Cache ----------
+
+#[derive(Clone)]
+struct CachedSyntheticDep {
+    span: Span,
+    mod_type: ImportModuleType,
+    resolved_path: String,
+    dep_key: String,
+}
+
+struct CompiledModuleArtifact {
+    source_file: Arc<kodra_diag::SourceFile>,
+    deps: Vec<String>,
+    js_deps: Vec<String>,
+    synthetic_deps: Vec<CachedSyntheticDep>,
+    meta: ModuleStaticMeta,
+    compiled: CompiledProgram,
+    /// Prefix length of `canonical_interner` covering every `Atom` in `meta` and `compiled`.
+    required_interner_len: usize,
+}
+
+/// Thread-safe per-bundle cache of compiled ES modules (`Arc<ChunkCode>` + `Arc<SourceFile>` +
+/// static link metadata) anchored to a `BaseRuntimeImage`'s canonical `Interner` prefix.
+///
+/// Embedders (such as Convex's per-tenant `ComponentBundle`) create one cache per bundle so
+/// pooled VMs share compiled bytecode and source text zero-copy with **zero** cross-tenant
+/// sharing. If a VM's interner ever diverges from the canonical prefix, `eval_module_with_cache`
+/// transparently falls back to local per-VM compilation.
+pub struct CompiledModuleCache {
+    base_len: usize,
+    canonical_interner: std::sync::Mutex<Interner>,
+    entries: std::sync::RwLock<FxHashMap<String, Arc<CompiledModuleArtifact>>>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompiledModuleCache>();
+};
+
+impl CompiledModuleCache {
+    /// Create an empty cache anchored to `img`'s bootstrap `Interner`.
+    pub fn from_base_image(img: &crate::vm::BaseRuntimeImage) -> Self {
+        Self::from_interner(img.interner())
+    }
+
+    /// Create an empty cache anchored to `interner`'s current prefix.
+    pub fn from_interner(interner: &Interner) -> Self {
+        let cloned = interner.clone();
+        let base_len = cloned.len();
+        Self {
+            base_len,
+            canonical_interner: std::sync::Mutex::new(cloned),
+            entries: std::sync::RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Number of compiled modules currently cached.
+    pub fn len(&self) -> usize {
+        self.entries.read().map(|e| e.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 // ---------- Public Entry Points ----------
 
 /// Resolve, load, link, instantiate, and evaluate an ES module by specifier.
 /// Returns the module's namespace object (`ObjKind::ModuleNamespace`).
 pub fn eval_module(vm: &mut Vm, specifier: &str) -> Result<Value, RuntimeError> {
+    eval_module_opt_cache(vm, specifier, None)
+}
+
+/// Resolve, load, link, instantiate, and evaluate an ES module by specifier, reusing
+/// precompiled `Arc<ChunkCode>` + `Arc<SourceFile>` + static metadata from `cache` whenever
+/// `vm.interner` aligns with `cache`'s canonical prefix (eliminating redundant parse/lower/compile
+/// and duplicating 0 bytes of bytecode across pooled VMs).
+pub fn eval_module_with_cache(
+    vm: &mut Vm,
+    specifier: &str,
+    cache: &CompiledModuleCache,
+) -> Result<Value, RuntimeError> {
+    eval_module_opt_cache(vm, specifier, Some(cache))
+}
+
+fn eval_module_opt_cache(
+    vm: &mut Vm,
+    specifier: &str,
+    cache: Option<&CompiledModuleCache>,
+) -> Result<Value, RuntimeError> {
     let referrer = vm.module_state.active_stack.last().cloned();
     let resolved = resolve_with_vm_loader(vm, specifier, referrer.as_deref()).map_err(|err| {
         let thrown = throw_module_load_error(vm, err, None);
         vm.runtime_error_from_thrown(thrown, Phase::Module)
     })?;
-    let ns_oid = load_link_eval_entry(vm, &resolved, None, true)
+    let ns_oid = load_link_eval_entry_cached(vm, &resolved, None, true, cache)
         .map_err(|thrown| vm.runtime_error_from_thrown(thrown, Phase::Runtime))?;
     Ok(Value::from_obj_id(ns_oid))
 }
@@ -1431,7 +1566,9 @@ struct ModuleLinkInfo {
     env_has_const: bool,
     eval_materialize_cells: Vec<usize>,
     init_oid: u32,
+    init_atoms: Vec<Atom>,
     imp_oid: u32,
+    dyn_import_oid: u32,
     deps: Vec<String>,
     direct_exports: FxHashMap<Atom, usize>,
     indirect_exports: FxHashMap<Atom, (String, Atom)>,
@@ -1445,6 +1582,16 @@ fn load_link_eval_entry(
     entry_id: &str,
     entry_source: Option<LoadedModule>,
     drain: bool,
+) -> Result<u32, Value> {
+    load_link_eval_entry_cached(vm, entry_id, entry_source, drain, None)
+}
+
+fn load_link_eval_entry_cached(
+    vm: &mut Vm,
+    entry_id: &str,
+    entry_source: Option<LoadedModule>,
+    drain: bool,
+    cache: Option<&CompiledModuleCache>,
 ) -> Result<u32, Value> {
     // Fast path: already in graph
     if let Some(rec) = vm.module_state.records.get(entry_id) {
@@ -1474,11 +1621,11 @@ fn load_link_eval_entry(
         }
     }
 
-    // Phase 1: Stream-load, parse, analyze, lower, compile, and immediately DROP each module's
-    // AST before recursing into dependencies (caps concurrent AST memory to 1 module per thread!).
+    // Phase 1: Stream-load, parse, analyze, lower, compile (or reuse `CompiledModuleCache`),
+    // and immediately DROP each module's AST before recursing into dependencies.
     let mut batch: Vec<CompiledModuleEntry> = Vec::new();
     let mut batch_index: FxHashMap<String, usize> = FxHashMap::default();
-    load_graph_dfs(vm, entry_id, entry_source, &mut batch, &mut batch_index)?;
+    load_graph_dfs_cached(vm, entry_id, entry_source, cache, &mut batch, &mut batch_index)?;
 
     // Phase 2: Link, validate exports & imports, build live namespace objects (batch shapes!)
     let helpers = ensure_native_helpers(vm);
@@ -1560,8 +1707,17 @@ fn extract_module_static_meta(
     program: &Program,
     dep_map: &FxHashMap<(String, ImportModuleType), String>,
 ) -> Result<ModuleStaticMeta, Value> {
-    let default_slot_atom = vm.interner.intern("\x01default");
-    let eval_atom = vm.interner.intern("eval");
+    extract_module_static_meta_with_interner(&mut vm.interner, program, dep_map)
+        .map_err(|msg| vm.throw_type_error(msg))
+}
+
+fn extract_module_static_meta_with_interner(
+    interner: &mut Interner,
+    program: &Program,
+    dep_map: &FxHashMap<(String, ImportModuleType), String>,
+) -> Result<ModuleStaticMeta, String> {
+    let default_slot_atom = interner.intern("\x01default");
+    let eval_atom = interner.intern("eval");
 
     let mut local_decl_order: Vec<(Atom, bool)> = Vec::new();
     let mut local_decl_seen: FxHashSet<Atom> = FxHashSet::default();
@@ -1594,7 +1750,7 @@ fn extract_module_static_meta(
     for (stmt_idx, stmt) in program.body.iter().enumerate() {
         match &stmt.kind {
             StmtKind::Import(decl) => {
-                let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                let mt = classify_ast_import_attrs_str(&decl.attributes)?;
                 let dep_id = dep_map[&(decl.source.to_string(), mt)].clone();
                 for spec in &decl.specifiers {
                     match *spec {
@@ -1693,7 +1849,7 @@ fn extract_module_static_meta(
             }
             StmtKind::ExportNamed(decl) => {
                 if let Some(src) = &decl.source {
-                    let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                    let mt = classify_ast_import_attrs_str(&decl.attributes)?;
                     let dep_id = dep_map[&(src.to_string(), mt)].clone();
                     for spec in &decl.specifiers {
                         indirect_exports.insert(spec.exported, (dep_id.clone(), spec.local));
@@ -1705,7 +1861,7 @@ fn extract_module_static_meta(
                 }
             }
             StmtKind::ExportAll(decl) => {
-                let mt = classify_ast_import_attrs(vm, &decl.attributes)?;
+                let mt = classify_ast_import_attrs_str(&decl.attributes)?;
                 let dep_id = dep_map[&(decl.source.to_string(), mt)].clone();
                 if let Some(exported) = decl.exported {
                     star_as_raw.push((exported, dep_id));
@@ -1803,8 +1959,290 @@ fn load_graph_dfs(
     batch: &mut Vec<CompiledModuleEntry>,
     batch_index: &mut FxHashMap<String, usize>,
 ) -> Result<(), Value> {
+    load_graph_dfs_cached(vm, mod_id, inline_loaded, None, batch, batch_index)
+}
+
+enum CacheCompileErr {
+    TypeErr(String),
+    LoadErr(ModuleLoadError, Option<Span>),
+    SyntaxErr {
+        message: String,
+        code: &'static str,
+        hint: Option<String>,
+        span: Span,
+    },
+}
+
+fn try_load_from_compiled_cache(
+    vm: &mut Vm,
+    mod_id: &str,
+    cache: &CompiledModuleCache,
+) -> Result<Option<(CompiledModuleEntry, Vec<String>)>, Value> {
+    // Fast path: already compiled by an earlier VM in this bundle (zero lock contention on `entries`!).
+    if let Some(artifact) = cache
+        .entries
+        .read()
+        .ok()
+        .and_then(|e| e.get(mod_id).cloned())
+    {
+        let synced = {
+            let canon = cache.canonical_interner.lock().unwrap();
+            let req = artifact.required_interner_len.min(canon.len());
+            vm.interner
+                .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req])
+        };
+        if !synced {
+            return Ok(None);
+        }
+        let source_id = vm
+            .sources
+            .register_shared(Arc::clone(&artifact.source_file));
+        for sd in &artifact.synthetic_deps {
+            load_synthetic_module(
+                vm,
+                &sd.dep_key,
+                &sd.resolved_path,
+                sd.mod_type,
+                Some(SourceSpan::new(source_id, sd.span)),
+            )?;
+        }
+        let compiled = artifact.compiled.clone_shared(source_id);
+        let entry = CompiledModuleEntry {
+            id: mod_id.to_owned(),
+            source_id,
+            deps: artifact.deps.clone(),
+            meta: artifact.meta.clone(),
+            compiled,
+        };
+        return Ok(Some((entry, artifact.js_deps.clone())));
+    }
+
+    // Cache miss: load source outside the canonical interner lock, then double-check under lock
+    // so concurrent cold workers compile each module ONCE instead of N times!
+    let loaded = load_with_vm_loader(vm, mod_id)
+        .map_err(|err| throw_module_load_error(vm, err, None))?;
+    let kind = source_kind_for_path(mod_id);
+    let offset_map = loaded.offset_map();
+    let source_file = Arc::new(kodra_diag::SourceFile::new(
+        SourceId::NONE,
+        mod_id.to_owned(),
+        Arc::clone(&loaded.original_source),
+        kind,
+        offset_map,
+    ));
+
+    let compile_res: Result<(Arc<CompiledModuleArtifact>, bool), CacheCompileErr> = {
+        let mut canon = cache.canonical_interner.lock().unwrap();
+        if let Some(existing) = cache
+            .entries
+            .read()
+            .ok()
+            .and_then(|e| e.get(mod_id).cloned())
+        {
+            let req = existing.required_interner_len.min(canon.len());
+            let synced = vm
+                .interner
+                .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req]);
+            Ok((existing, synced))
+        } else {
+            let mut compile_inner = || -> Result<Arc<CompiledModuleArtifact>, CacheCompileErr> {
+                let program = kodra_parser::parse_module(loaded.executable_str(), &mut canon)
+                    .map_err(|e| CacheCompileErr::SyntaxErr {
+                        message: e.message,
+                        code: e.code,
+                        hint: e.hint,
+                        span: e.span,
+                    })?;
+
+                let mut raw_specs: Vec<(String, Span, ImportModuleType)> = Vec::new();
+                for stmt in &program.body {
+                    match &stmt.kind {
+                        StmtKind::Import(decl) => {
+                            let mt = classify_ast_import_attrs_str(&decl.attributes)
+                                .map_err(CacheCompileErr::TypeErr)?;
+                            raw_specs.push((decl.source.to_string(), decl.span, mt));
+                        }
+                        StmtKind::ExportNamed(decl) => {
+                            if let Some(src) = &decl.source {
+                                let mt = classify_ast_import_attrs_str(&decl.attributes)
+                                    .map_err(CacheCompileErr::TypeErr)?;
+                                raw_specs.push((src.to_string(), decl.span, mt));
+                            }
+                        }
+                        StmtKind::ExportAll(decl) => {
+                            let mt = classify_ast_import_attrs_str(&decl.attributes)
+                                .map_err(CacheCompileErr::TypeErr)?;
+                            raw_specs.push((decl.source.to_string(), decl.span, mt));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut deps: Vec<String> = Vec::new();
+                let mut js_deps: Vec<String> = Vec::new();
+                let mut synthetic_deps: Vec<CachedSyntheticDep> = Vec::new();
+                let mut dep_map: FxHashMap<(String, ImportModuleType), String> =
+                    FxHashMap::default();
+                for (spec, spec_span, mod_type) in raw_specs {
+                    let dep_id = if let Some(existing) = dep_map.get(&(spec.clone(), mod_type)) {
+                        existing.clone()
+                    } else {
+                        let resolved = resolve_with_vm_loader(vm, &spec, Some(mod_id))
+                            .map_err(|err| CacheCompileErr::LoadErr(err, Some(spec_span)))?;
+                        let dep_key = typed_module_key(&resolved, mod_type);
+                        if mod_type != ImportModuleType::Js {
+                            synthetic_deps.push(CachedSyntheticDep {
+                                span: spec_span,
+                                mod_type,
+                                resolved_path: resolved,
+                                dep_key: dep_key.clone(),
+                            });
+                        }
+                        dep_map.insert((spec, mod_type), dep_key.clone());
+                        dep_key
+                    };
+                    if !deps.contains(&dep_id) {
+                        deps.push(dep_id.clone());
+                        if mod_type == ImportModuleType::Js {
+                            js_deps.push(dep_id);
+                        }
+                    }
+                }
+
+                let meta = extract_module_static_meta_with_interner(&mut canon, &program, &dep_map)
+                    .map_err(CacheCompileErr::TypeErr)?;
+                let lowered = lower_module_program(
+                    program,
+                    &meta.local_env_names,
+                    &meta.live_env_names,
+                    &meta.import_names,
+                    &mut canon,
+                );
+                let mut compiled = kodra_bytecode::compile_with_hints(
+                    &lowered,
+                    &mut canon,
+                    loaded.type_hints.as_ref(),
+                )
+                .map_err(|e| CacheCompileErr::SyntaxErr {
+                    message: e.message,
+                    code: e.code,
+                    hint: e.hint,
+                    span: e.span,
+                })?;
+                drop(lowered);
+                if let Some(c0) = compiled.chunks.get_mut(0) {
+                    c0.kind = ChunkKind::ModuleFactory;
+                    c0.clear_type_hints();
+                }
+                if let Some(c1) = compiled.chunks.get_mut(1) {
+                    c1.kind = ChunkKind::ModuleFactory;
+                    c1.clear_type_hints();
+                }
+                let required_interner_len = canon.len();
+                Ok(Arc::new(CompiledModuleArtifact {
+                    source_file: Arc::clone(&source_file),
+                    deps,
+                    js_deps,
+                    synthetic_deps,
+                    meta,
+                    compiled,
+                    required_interner_len,
+                }))
+            };
+            match compile_inner() {
+                Ok(artifact) => {
+                    let req = artifact.required_interner_len.min(canon.len());
+                    let synced = vm
+                        .interner
+                        .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req]);
+                    if let Ok(mut w) = cache.entries.write() {
+                        w.insert(mod_id.to_owned(), Arc::clone(&artifact));
+                    }
+                    Ok((artifact, synced))
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    drop(loaded);
+    match compile_res {
+        Ok((artifact, true)) => {
+            let source_id = vm
+                .sources
+                .register_shared(Arc::clone(&artifact.source_file));
+            for sd in &artifact.synthetic_deps {
+                load_synthetic_module(
+                    vm,
+                    &sd.dep_key,
+                    &sd.resolved_path,
+                    sd.mod_type,
+                    Some(SourceSpan::new(source_id, sd.span)),
+                )?;
+            }
+            let compiled = artifact.compiled.clone_shared(source_id);
+            let entry = CompiledModuleEntry {
+                id: mod_id.to_owned(),
+                source_id,
+                deps: artifact.deps.clone(),
+                meta: artifact.meta.clone(),
+                compiled,
+            };
+            Ok(Some((entry, artifact.js_deps.clone())))
+        }
+        Ok((_artifact, false)) => Ok(None),
+        Err(CacheCompileErr::TypeErr(msg)) => Err(vm.throw_type_error(msg)),
+        Err(CacheCompileErr::LoadErr(err, sp)) => {
+            let source_id = vm.sources.register_shared(source_file);
+            Err(throw_module_load_error(
+                vm,
+                err,
+                sp.map(|s| SourceSpan::new(source_id, s)),
+            ))
+        }
+        Err(CacheCompileErr::SyntaxErr {
+            message,
+            code,
+            hint,
+            span,
+        }) => {
+            let source_id = vm.sources.register_shared(source_file);
+            Err(vm.alloc_rich_error(
+                "SyntaxError",
+                message,
+                Some(code),
+                hint,
+                None,
+                Some(SourceSpan::new(source_id, span)),
+            ))
+        }
+    }
+}
+
+fn load_graph_dfs_cached(
+    vm: &mut Vm,
+    mod_id: &str,
+    inline_loaded: Option<LoadedModule>,
+    cache: Option<&CompiledModuleCache>,
+    batch: &mut Vec<CompiledModuleEntry>,
+    batch_index: &mut FxHashMap<String, usize>,
+) -> Result<(), Value> {
     if vm.module_state.records.contains_key(mod_id) || batch_index.contains_key(mod_id) {
         return Ok(());
+    }
+
+    if inline_loaded.is_none() {
+        if let Some(c) = cache {
+            if let Some((entry, js_deps)) = try_load_from_compiled_cache(vm, mod_id, c)? {
+                let idx = batch.len();
+                batch_index.insert(mod_id.to_owned(), idx);
+                batch.push(entry);
+                for dep_id in js_deps {
+                    load_graph_dfs_cached(vm, &dep_id, None, Some(c), batch, batch_index)?;
+                }
+                return Ok(());
+            }
+        }
     }
 
     let loaded = match inline_loaded {
@@ -1936,7 +2374,7 @@ fn load_graph_dfs(
     });
 
     for dep_id in js_deps {
-        load_graph_dfs(vm, &dep_id, None, batch, batch_index)?;
+        load_graph_dfs_cached(vm, &dep_id, None, cache, batch, batch_index)?;
     }
 
     Ok(())
@@ -1951,9 +2389,24 @@ fn link_batch(
     let mut infos: Vec<ModuleLinkInfo> = Vec::with_capacity(batch.len());
     let mut info_idx_by_id: FxHashMap<String, usize> = FxHashMap::default();
 
+    // Pre-allocate long-lived per-module `dyn_import_oid` bound fns BEFORE any
+    // temporary `init_fn`/`tdz` bound fns so dead bootstrap slots form a clean
+    // tail that Major GC truncates to zero tombstones in `heap.bound_fns`.
+    let mut dyn_import_oids: Vec<u32> = Vec::with_capacity(batch.len());
+    for entry in batch {
+        let id_str_val = Value::from_str_id(vm.heap.alloc_str(&entry.id));
+        let dyn_import_oid = vm.heap.alloc_bound_fn(BoundFnData {
+            target: helpers.dyn_import_fn_oid,
+            bound_this: id_str_val,
+            bound_args: Vec::new(),
+        });
+        vm.module_state.env_roots.push(dyn_import_oid);
+        dyn_import_oids.push(dyn_import_oid);
+    }
+
     // Pass A: Allocate `env_oid` (+ optional `live_env_oid`), `init_oid`, `imp_oid`, `ns_oid`,
     // and `BindingCell`s using terminal batch shapes (zero O(K^2) intermediate shapes!).
-    for entry in batch {
+    for (batch_idx, entry) in batch.iter().enumerate() {
         let meta = &entry.meta;
         let null_shape = vm.heap.shapes.root_for_proto(INVALID_OBJ);
         let env_oid = vm.heap.alloc_obj(null_shape, ObjKind::Plain, NO_EXTRA);
@@ -2137,6 +2590,7 @@ fn link_batch(
 
         let idx = infos.len();
         info_idx_by_id.insert(entry.id.clone(), idx);
+        let init_atoms: Vec<Atom> = init_acc.iter().map(|&(a, _)| a).collect();
         infos.push(ModuleLinkInfo {
             id: entry.id.clone(),
             source_id: entry.source_id,
@@ -2146,7 +2600,9 @@ fn link_batch(
             env_has_const,
             eval_materialize_cells,
             init_oid,
+            init_atoms,
             imp_oid,
+            dyn_import_oid: dyn_import_oids[batch_idx],
             deps: entry.deps.clone(),
             direct_exports,
             indirect_exports: meta.indirect_exports.clone(),
@@ -2425,6 +2881,8 @@ fn link_batch(
                 state: ModuleEvalState::Linked,
                 ns_oid,
                 env_oid: infos[idx].env_oid,
+                init_oid: infos[idx].init_oid,
+                init_atoms: std::mem::take(&mut infos[idx].init_atoms),
                 env_has_const: infos[idx].env_has_const,
                 eval_materialize_cells: infos[idx].eval_materialize_cells.clone(),
                 deps: infos[idx].deps.clone(),
@@ -2580,7 +3038,7 @@ fn instantiate_module(
     vm: &mut Vm,
     entry: CompiledModuleEntry,
     info: ModuleLinkInfo,
-    helpers: ModuleNativeHelpers,
+    _helpers: ModuleNativeHelpers,
 ) -> Result<(), Value> {
     let compiled = entry.compiled;
 
@@ -2602,13 +3060,7 @@ fn instantiate_module(
     }
 
     let meta_oid = get_or_create_import_meta(vm, &entry.id);
-    let id_str_val = Value::from_str_id(vm.heap.alloc_str(&entry.id));
-    let dyn_import_oid = vm.heap.alloc_bound_fn(BoundFnData {
-        target: helpers.dyn_import_fn_oid,
-        bound_this: id_str_val,
-        bound_args: Vec::new(),
-    });
-    vm.module_state.env_roots.push(dyn_import_oid);
+    let dyn_import_oid = info.dyn_import_oid;
 
     let live_env_val = if info.live_env_oid != INVALID_OBJ {
         Value::from_obj_id(info.live_env_oid)

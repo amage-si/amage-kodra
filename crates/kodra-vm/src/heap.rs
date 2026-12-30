@@ -2674,7 +2674,8 @@ pub struct Heap {
     /// rejecting unique strings in L1 WITHOUT dereferencing `heap.strings` and covering all 32 bytes (incl. ISO-8601 dates!).
     /// 4-way 1024-set L1 short-string interning cache (`(tag32 << 32) | str_id`, 32 KiB boxed;
     /// 32B/bucket = all 4 ways fit in 1 L1 cache line, cutting `str_intern` conflict misses 4x!).
-    pub(crate) str_l1: Box<[[u64; 4]; 1024]>,
+    /// Backed by `Box<[[u64; 4]]>` so parked VMs can move this 32 KiB buffer into `WorkerVmScratch`.
+    pub(crate) str_l1: Box<[[u64; 4]]>,
     /// Size-classed recycled heap `String` buffer pool (32..=512B, empty on `Heap::new()` -> 0 startup cost).
     pub(crate) str_buf_pool: [Vec<String>; STR_POOL_BUCKETS],
     /// Bitmask of `str_buf_pool` size classes actually demanded by `alloc_str*` callers.
@@ -2891,7 +2892,7 @@ impl Heap {
             total_gc_runs: 0,
             total_freed_objects: 0,
             total_freed_strings: 0,
-            str_l1: Box::new([[0u64; 4]; 1024]),
+            str_l1: alloc_str_l1(),
             str_buf_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             str_pool_demand_mask: 0,
             has_str_slices: false,
@@ -7157,6 +7158,92 @@ impl Heap {
         }
         advised_bytes
     }
+
+    /// Rebuild `str_intern` from `self.strings` (used by `restore_request_checkpoint` on the cold
+    /// `!prefix_intact` / delta-mismatch path so `RequestCheckpoint` does not duplicate `str_intern`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebuild_str_intern_from_strings(&mut self) {
+        self.str_intern.clear();
+        for (idx, js) in self.strings.iter().enumerate() {
+            if idx == 0 || (!js.is_empty() && !js.is_slice() && js.len() <= STR_INTERN_MAX_LEN) {
+                self.str_intern.entry(js.clone()).or_insert(idx as u32);
+            }
+        }
+    }
+
+    /// Approximate private heap bytes owned by this `Heap` (for process-wide pool byte capping).
+    pub fn approx_memory_bytes(&self) -> usize {
+        let mut total = self.objects.len().saturating_mul(std::mem::size_of::<JsObject>());
+        total = total.saturating_add(
+            self.overflow_slots
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<Value>>()),
+        );
+        for v in &self.overflow_slots {
+            total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<Value>()));
+        }
+        total = total.saturating_add(
+            self.arrays
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<Value>>()),
+        );
+        for v in &self.arrays {
+            total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<Value>()));
+        }
+        total = total.saturating_add(
+            self.strings
+                .capacity()
+                .saturating_mul(std::mem::size_of::<JsStr>()),
+        );
+        for s in &self.strings {
+            total = total.saturating_add(s.heap_bytes());
+        }
+        total = total.saturating_add(self.str_intern.capacity().saturating_mul(48));
+        total = total.saturating_add(
+            self.closures
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ClosureData>()),
+        );
+        for c in &self.closures {
+            total = total.saturating_add(c.upvalues.capacity().saturating_mul(4));
+        }
+        total = total.saturating_add(
+            self.upvalues
+                .capacity()
+                .saturating_mul(std::mem::size_of::<UpvalueState>()),
+        );
+        total = total.saturating_add(
+            self.native_fns
+                .capacity()
+                .saturating_mul(std::mem::size_of::<NativeFnData>()),
+        );
+        total = total.saturating_add(
+            self.bound_fns
+                .capacity()
+                .saturating_mul(std::mem::size_of::<BoundFnData>()),
+        );
+        total = total.saturating_add(
+            self.module_namespaces
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ModuleNamespaceData>()),
+        );
+        for ns in &self.module_namespaces {
+            total = total.saturating_add(ns.live_bindings.capacity().saturating_mul(12));
+        }
+        total = total.saturating_add(self.shapes.total_bytes());
+        total = total.saturating_add(self.count_strong_collection_bytes());
+        total = total.saturating_add(self.accessors.capacity().saturating_mul(32));
+        total = total.saturating_add(self.str_l1.len().saturating_mul(32));
+        total
+    }
+}
+
+pub(crate) const STR_L1_LEN: usize = 1024;
+
+#[inline]
+pub(crate) fn alloc_str_l1() -> Box<[[u64; 4]]> {
+    vec![[0u64; 4]; STR_L1_LEN].into_boxed_slice()
 }
 
 /// ECMA-262 §7.2.11 `SameValueZero(x, y)` for JS `Map`/`Set` keys (handling `-0 === +0`,

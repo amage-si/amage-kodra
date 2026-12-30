@@ -39,8 +39,8 @@ pub use heap::{
     MAX_DENSE_ARRAY_LEN, TA_FLAG_DETACHED_OR_RESIZABLE, TA_FLAG_IMMUTABLE,
 };
 pub use modules::{
-    FileSystemModuleLoader, InMemoryModuleLoader, LoadedModule, ModuleLoadError,
-    ModuleLoadErrorKind, ModuleLoader, ModuleState, SourceTransform,
+    CompiledModuleCache, FileSystemModuleLoader, InMemoryModuleLoader, LoadedModule,
+    ModuleLoadError, ModuleLoadErrorKind, ModuleLoader, ModuleState, SourceTransform,
 };
 pub use shape::{
     Shape, ShapeId, ShapeTable, SHAPE_ATTR_CONFIGURABLE, SHAPE_ATTR_DEFAULT,
@@ -55,7 +55,7 @@ pub use jit_fastpaths::{ConstructIcCell, InstanceofIcCell};
 pub use vm::{
     jit_helpers, prop_stub_index, AwaitStep, BaseRuntimeImage, CallFrame, ChunkProfileEntry,
     EvalSource, GenJitFn, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1, JitOsrFn,
-    PropStubEntry, RequestCheckpoint, RuntimeError, Vm, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE,
+    PropStubEntry, RequestCheckpoint, RuntimeError, Vm, WorkerVmScratch, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE,
     JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
     JIT_ENTRY_FLAG_IS_BASELINE, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW,
     JIT_TIER_BASELINE, JIT_TIER_COUNTER_INIT, JIT_TIER_NONE, JIT_TIER_OPT, JIT_TIER_REJECTED,

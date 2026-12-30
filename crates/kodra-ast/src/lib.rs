@@ -360,6 +360,62 @@ impl Interner {
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
     }
+
+    /// Read-only slice of all interned strings indexed by `Atom::0`.
+    #[inline]
+    pub fn strings_slice(&self) -> &[Arc<str>] {
+        &self.strings
+    }
+
+    /// Synchronize this interner with a canonical prefix `canonical` originating from the same
+    /// `base_len` base image, sharing `Arc<str>` allocations zero-copy.
+    ///
+    /// Returns `true` iff every `Atom(0..canonical.len())` now resolves identically to `canonical`.
+    /// Returns `false` (leaving `self` untouched) if this interner diverged from `canonical`.
+    pub fn sync_from_canonical_after(&mut self, base_len: usize, canonical: &[Arc<str>]) -> bool {
+        if self.strings.len() < base_len || canonical.len() < base_len {
+            return false;
+        }
+        if base_len > 0 {
+            let last = base_len - 1;
+            if !Arc::ptr_eq(&self.strings[last], &canonical[last])
+                && *self.strings[last] != *canonical[last]
+            {
+                return false;
+            }
+        }
+        let common = self.strings.len().min(canonical.len());
+        for i in base_len..common {
+            if !Arc::ptr_eq(&self.strings[i], &canonical[i])
+                && *self.strings[i] != *canonical[i]
+            {
+                return false;
+            }
+        }
+        if self.strings.len() >= canonical.len() {
+            return true;
+        }
+        let suffix = &canonical[self.strings.len()..];
+        // Verify none of the suffix strings already lives at an earlier index in `self`.
+        for s in suffix {
+            if self.map.contains_key(s.as_ref()) {
+                return false;
+            }
+        }
+        self.strings.reserve(suffix.len());
+        self.map.reserve(suffix.len());
+        for s in suffix {
+            let id = self.strings.len() as u32;
+            let shared = Arc::clone(s);
+            let atom = Atom(id);
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_add(64usize.saturating_add(shared.len()));
+            self.strings.push(Arc::clone(&shared));
+            self.map.insert(shared, atom);
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
