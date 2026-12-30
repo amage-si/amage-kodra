@@ -2776,11 +2776,11 @@ impl<'a> LoopEmitter<'a> {
                     // 2a. Direct scalar-replaced access for a caller SROA object passed as `param_idx`!
                     if let Some((sroa_pidx, sroa_info)) = sroa_call_info {
                         if ins.op == Op::GetProp && ins.a == sroa_pidx {
-                            if let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) {
+                            if let Some(atom) = callee_ch.prop_ic_atom_opt(ins.b as usize) {
                                 if let Some(slot) = sroa_info.keys
                                     [..(sroa_info.field_count as usize)]
                                     .iter()
-                                    .position(|&k| k == ic.atom)
+                                    .position(|&k| k == atom)
                                 {
                                     self.last_rax_vreg = None;
                                     self.a.mov_rm64(
@@ -2799,11 +2799,11 @@ impl<'a> LoopEmitter<'a> {
                                 }
                             }
                         } else if ins.op == Op::SetProp && ins.dst == sroa_pidx {
-                            if let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) {
+                            if let Some(atom) = callee_ch.prop_ic_atom_opt(ins.b as usize) {
                                 if let Some(slot) = sroa_info.keys
                                     [..(sroa_info.field_count as usize)]
                                     .iter()
-                                    .position(|&k| k == ic.atom)
+                                    .position(|&k| k == atom)
                                 {
                                     self.last_rax_vreg = None;
                                     self.load_reg_canon(
@@ -2838,11 +2838,10 @@ impl<'a> LoopEmitter<'a> {
                                     return false;
                                 }
                                 let ok_fold = callee_ch
-                                    .prop_ics
-                                    .get(nins.b as usize)
-                                    .and_then(|ic| {
+                                    .prop_ic_atom_opt(nins.b as usize)
+                                    .and_then(|atom| {
                                         bb_cse::resolve_unconditional_shape_prop(
-                                            self.vm, sh_id, ic.atom,
+                                            self.vm, sh_id, atom,
                                         )
                                     })
                                     .is_some();

@@ -3861,8 +3861,8 @@ impl<'a> LoopEmitter<'a> {
                     scan_aliases = recv_init_mask;
                 }
                 if ins.op == Op::GetProp && is_alias(scan_aliases, ins.a) {
-                    if let Some(ic) = self.chunk.prop_ics.get(ins.b as usize) {
-                        if bb_cse::is_special_prop(ic.atom) {
+                    if let Some(atom) = self.chunk.prop_ic_atom_opt(ins.b as usize) {
+                        if bb_cse::is_special_prop(atom) {
                             require_plain = true;
                         }
                         if !need_proto_epoch {
@@ -3870,7 +3870,7 @@ impl<'a> LoopEmitter<'a> {
                                 if bb_cse::resolve_unconditional_shape_prop(
                                     self.vm,
                                     region.shapes[idx],
-                                    ic.atom,
+                                    atom,
                                 )
                                 .is_some_and(|kind| kind.needs_proto_epoch())
                                 {
@@ -3950,9 +3950,9 @@ impl<'a> LoopEmitter<'a> {
                 let cch = &vm.program.chunks[br.callee_chunk_idx];
                 for &ins in &cch.code {
                     if ins.op == Op::GetProp {
-                        if let Some(ic) = cch.prop_ics.get(ins.b as usize) {
+                        if let Some(atom) = cch.prop_ic_atom_opt(ins.b as usize) {
                             if let Some(KnownSlotKind::OwnOverflow { ov_idx, .. }) =
-                                bb_cse::resolve_unconditional_shape_prop(vm, shape_id, ic.atom)
+                                bb_cse::resolve_unconditional_shape_prop(vm, shape_id, atom)
                             {
                                 *max_ov = Some(max_ov.map_or(ov_idx, |m| m.max(ov_idx)));
                             }
@@ -3985,10 +3985,10 @@ impl<'a> LoopEmitter<'a> {
                         ov_aliases = recv_init_mask;
                     }
                     if ins.op == Op::GetProp && is_alias(ov_aliases, ins.a) {
-                        if let Some(ic) = self.chunk.prop_ics.get(ins.b as usize) {
+                        if let Some(atom) = self.chunk.prop_ic_atom_opt(ins.b as usize) {
                             if let Some(KnownSlotKind::OwnOverflow { ov_idx, .. }) =
                                 bb_cse::resolve_unconditional_shape_prop(
-                                    self.vm, shape_id, ic.atom,
+                                    self.vm, shape_id, atom,
                                 )
                             {
                                 arm_max_ov_idx =
@@ -4209,9 +4209,9 @@ impl<'a> LoopEmitter<'a> {
                 let ins = ins_cur;
                 if let (Some(sh), Some(split_state)) = (known_shape, self.active_split_recv) {
                     if ins.op == Op::GetProp && is_alias(recv_aliases_mask, ins.a) {
-                        if let Some(ic) = self.chunk.prop_ics.get(ins.b as usize) {
+                        if let Some(atom) = self.chunk.prop_ic_atom_opt(ins.b as usize) {
                             if let Some(kind) =
-                                bb_cse::resolve_unconditional_shape_prop(self.vm, sh, ic.atom)
+                                bb_cse::resolve_unconditional_shape_prop(self.vm, sh, atom)
                             {
                                 // Same-BB repeat load of an unchanged own prop on the split receiver
                                 // (e.g. `ev.meta.priority + ev.meta.source`): reuse the register copy!
@@ -4223,7 +4223,7 @@ impl<'a> LoopEmitter<'a> {
                                     )
                                 {
                                     cached_split_props.iter().find_map(|e| match *e {
-                                        Some((a, r)) if a == ic.atom => Some(r),
+                                        Some((a, r)) if a == atom => Some(r),
                                         _ => None,
                                     })
                                 } else {
@@ -4260,9 +4260,9 @@ impl<'a> LoopEmitter<'a> {
                                     if let Some(slot) =
                                         cached_split_props.iter_mut().find(|e| e.is_none())
                                     {
-                                        *slot = Some((ic.atom, ins.dst));
+                                        *slot = Some((atom, ins.dst));
                                     } else {
-                                        cached_split_props[0] = Some((ic.atom, ins.dst));
+                                        cached_split_props[0] = Some((atom, ins.dst));
                                     }
                                 }
                                 continue;

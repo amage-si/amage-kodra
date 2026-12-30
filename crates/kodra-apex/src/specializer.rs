@@ -314,8 +314,8 @@ pub fn is_chunk_apex_candidate(vm: &Vm, chunk_idx: u32) -> bool {
                 if ins.a == 0 {
                     arg0_getprops += 1;
                 }
-                if let Some(ic) = ch.prop_ics.get(ins.b as usize) {
-                    if ic.atom == atoms::ENTRIES || ic.atom == atoms::KEYS {
+                if let Some(atom) = ch.prop_ic_atom_opt(ins.b as usize) {
+                    if atom == atoms::ENTRIES || atom == atoms::KEYS {
                         has_shape_iter = true;
                     }
                 }

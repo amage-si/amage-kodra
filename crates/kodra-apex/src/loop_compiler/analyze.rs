@@ -7026,8 +7026,8 @@
                 p -= 1;
                 let prev = chunk.code[p];
                 if prev.op == Op::GetProp && prev.dst == fn_reg && prev.a == re_reg {
-                    if let Some(ic) = chunk.prop_ics.get(prev.b as usize) {
-                        if vm.interner.resolve(ic.atom) == "exec" {
+                    if let Some(atom) = chunk.prop_ic_atom_opt(prev.b as usize) {
+                        if vm.interner.resolve(atom) == "exec" {
                             is_exec = true;
                         }
                     }

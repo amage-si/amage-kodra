@@ -241,9 +241,9 @@ impl<'a> LoopEmitter<'a> {
                                 Some(Constant::Str(_))
                             ),
                             Op::ConcatStr | Op::Typeof | Op::TypeofGlobal => true,
-                            Op::GetProp => ch.prop_ics.get(ins.b as usize).is_some_and(|ic| {
+                            Op::GetProp => ch.prop_ic_atom_opt(ins.b as usize).is_some_and(|atom| {
                                 matches!(
-                                    self.vm.interner.resolve(ic.atom),
+                                    self.vm.interner.resolve(atom),
                                     "input" | "source" | "text" | "str" | "src" | "raw" | "line"
                                 )
                             }),
@@ -300,8 +300,8 @@ impl<'a> LoopEmitter<'a> {
                     if ins.op == Op::NewArray {
                         obj_is_seq_like = true;
                     } else if ins.op == Op::GetProp {
-                        if let Some(ic) = ch.prop_ics.get(ins.b as usize) {
-                            let name = self.vm.interner.resolve(ic.atom);
+                        if let Some(atom) = ch.prop_ic_atom_opt(ins.b as usize) {
+                            let name = self.vm.interner.resolve(atom);
                             if matches!(
                                 name,
                                 "input"

@@ -7589,7 +7589,7 @@ mod tests {
             .get_own_prop(vm.global_obj, vm.interner.lookup("__kElem").unwrap())
             .unwrap()
             .bits();
-        let fresh_prop_atom = vm.program.chunks[touch_chunk].prop_ics[0].atom;
+        let fresh_prop_atom = vm.program.chunks[touch_chunk].prop_ic_atom(0);
 
         for (name, should_cache) in [
             ("__childPx", false),
@@ -7679,14 +7679,16 @@ mod tests {
         let ro_atom = vm.interner.lookup("ro").unwrap();
         let rw_atom = vm.interner.lookup("rw").unwrap();
         let ro_ic_idx = vm.program.chunks[touch_chunk]
-            .prop_ics
+            .shared
+            .prop_ic_atoms
             .iter()
-            .position(|ic| ic.atom == ro_atom)
+            .position(|&a| a == ro_atom)
             .expect("ro ic_idx") as u32;
         let rw_ic_idx = vm.program.chunks[touch_chunk]
-            .prop_ics
+            .shared
+            .prop_ic_atoms
             .iter()
-            .position(|ic| ic.atom == rw_atom)
+            .position(|&a| a == rw_atom)
             .expect("rw ic_idx") as u32;
         let site = (touch_chunk as u64) << 32;
         let target_bits = Value::from_obj_id(target_oid).bits();
