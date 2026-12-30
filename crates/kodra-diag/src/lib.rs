@@ -10,7 +10,7 @@ pub use kodra_ast::{SourceId, Span};
 pub use render::{render_diagnostic, RenderOptions};
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// A byte span anchored to a specific `SourceId` (enables cross-file diagnostic labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -179,7 +179,7 @@ pub enum SourceKind {
 pub struct SourceFile {
     pub id: SourceId,
     pub name: String,
-    pub source: String,
+    pub source: Arc<str>,
     pub kind: SourceKind,
     pub offset_map: Option<OffsetMap>,
     line_starts: OnceLock<Vec<u32>>,
@@ -189,14 +189,14 @@ impl SourceFile {
     pub fn new(
         id: SourceId,
         name: String,
-        source: String,
+        source: impl Into<Arc<str>>,
         kind: SourceKind,
         offset_map: Option<OffsetMap>,
     ) -> Self {
         Self {
             id,
             name,
-            source,
+            source: source.into(),
             kind,
             offset_map,
             line_starts: OnceLock::new(),
@@ -340,7 +340,7 @@ pub struct ResolvedLocation {
 /// Per-VM or per-command source registry mapping `SourceId -> SourceFile`.
 #[derive(Debug, Default)]
 pub struct SourceTable {
-    files: Vec<SourceFile>,
+    files: Vec<Arc<SourceFile>>,
     total_bytes: usize,
 }
 
@@ -352,15 +352,45 @@ impl SourceTable {
     pub fn register(
         &mut self,
         name: impl Into<String>,
-        source: impl Into<String>,
+        source: impl AsRef<str>,
+        kind: SourceKind,
+        offset_map: Option<OffsetMap>,
+    ) -> SourceId {
+        let src: Arc<str> = Arc::from(source.as_ref());
+        self.register_arc(name, src, kind, offset_map)
+    }
+
+    /// Zero-copy source registration backed by an already-shared `Arc<str>`.
+    pub fn register_arc(
+        &mut self,
+        name: impl Into<String>,
+        source: Arc<str>,
         kind: SourceKind,
         offset_map: Option<OffsetMap>,
     ) -> SourceId {
         let id = SourceId(self.files.len() as u32);
-        let src = source.into();
-        self.total_bytes += src.len();
+        self.total_bytes += source.len();
         self.files
-            .push(SourceFile::new(id, name.into(), src, kind, offset_map));
+            .push(Arc::new(SourceFile::new(id, name.into(), source, kind, offset_map)));
+        id
+    }
+
+    /// Register a pre-built `Arc<SourceFile>` (shares `name`, `source`, `offset_map`, and lazy
+    /// `line_starts` across VMs with zero string copy).
+    pub fn register_shared(&mut self, file: Arc<SourceFile>) -> SourceId {
+        let id = SourceId(self.files.len() as u32);
+        self.total_bytes += file.source.len();
+        if file.id == id {
+            self.files.push(file);
+        } else {
+            self.files.push(Arc::new(SourceFile::new(
+                id,
+                file.name.clone(),
+                Arc::clone(&file.source),
+                file.kind,
+                file.offset_map.clone(),
+            )));
+        }
         id
     }
 
@@ -369,7 +399,15 @@ impl SourceTable {
         if id.is_none() {
             return None;
         }
-        self.files.get(id.0 as usize)
+        self.files.get(id.0 as usize).map(Arc::as_ref)
+    }
+
+    #[inline]
+    pub fn get_arc(&self, id: SourceId) -> Option<Arc<SourceFile>> {
+        if id.is_none() {
+            return None;
+        }
+        self.files.get(id.0 as usize).map(Arc::clone)
     }
 
     #[inline]

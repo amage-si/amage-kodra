@@ -668,6 +668,42 @@ impl ShapeTable {
                     }
                 }
             }
+            // L5: Prune auxiliary transition/variant maps referencing shapes anchored to dead
+            // local prototypes (not present in `root_by_proto` or `dormant_local_roots`) so
+            // repeated requests with local prototypes cannot grow these maps unboundedly.
+            let shapes_ref = &self.shapes;
+            let active_roots = &self.root_by_proto;
+            let dormant_roots = &self.dormant_local_roots;
+            let is_live_shape = |sid: ShapeId| -> bool {
+                let Some(sh) = shapes_ref.get(sid as usize) else {
+                    return false;
+                };
+                let p = sh.proto;
+                p < obj_wm
+                    || p == INVALID_OBJ
+                    || active_roots.contains_key(&p)
+                    || dormant_roots.contains_key(&p)
+            };
+            if !self.attr_add_transitions.is_empty() {
+                self.attr_add_transitions
+                    .retain(|&(from, _, _), &mut to| is_live_shape(from) && is_live_shape(to));
+            }
+            if !self.attr_mod_transitions.is_empty() {
+                self.attr_mod_transitions
+                    .retain(|&(from, _, _), &mut to| is_live_shape(from) && is_live_shape(to));
+            }
+            if !self.accessor_variants.is_empty() {
+                self.accessor_variants
+                    .retain(|&from, &mut to| is_live_shape(from) && is_live_shape(to));
+            }
+            if !self.accessor_bloom_variants.is_empty() {
+                self.accessor_bloom_variants
+                    .retain(|&(from, _), &mut to| is_live_shape(from) && is_live_shape(to));
+            }
+            if !self.clean_variants.is_empty() {
+                self.clean_variants
+                    .retain(|&from, &mut to| is_live_shape(from) && is_live_shape(to));
+            }
         }
         pruned_count
     }
@@ -915,6 +951,107 @@ impl ShapeTable {
         next_id
     }
 
+    /// Create ONE terminal shape directly with exact-capacity `prop_order` (and optional `attrs`),
+    /// bypassing intermediate transition shapes even when `keys.len() <= 64`.
+    ///
+    /// Designed for singleton/static objects such as ES module environments (`env_oid`, `imp_oid`,
+    /// `ns_oid`) where sequential `set_own_prop` + `set_prop_attrs` would otherwise create `2K`
+    /// dead intermediate shapes (`O(K^2)` atoms) per module!
+    pub fn create_batch_shape(
+        &mut self,
+        base_proto: u32,
+        keys: &[Atom],
+        attrs: Option<&[u8]>,
+        has_own_accessor: bool,
+        own_acc_bloom: u64,
+    ) -> ShapeId {
+        let root = self.root_for_proto(base_proto);
+        if keys.is_empty() {
+            return if has_own_accessor {
+                self.mark_accessor_shape_with_bloom(root, own_acc_bloom)
+            } else {
+                root
+            };
+        }
+        let max_n = keys.len().min(MAX_SHAPE_SLOTS);
+        let mut prop_order = Vec::with_capacity(max_n);
+        let mut pa_opt: Option<Vec<u8>> = attrs.map(|_| Vec::with_capacity(max_n));
+        if max_n <= 8 {
+            for (i, &k) in keys.iter().enumerate() {
+                if let Some(pos) = prop_order.iter().position(|&existing| existing == k) {
+                    if let (Some(pa), Some(attr_slice)) = (&mut pa_opt, attrs) {
+                        pa[pos] = attr_slice[i] & SHAPE_ATTR_DEFAULT;
+                    }
+                } else {
+                    if prop_order.len() >= MAX_SHAPE_SLOTS {
+                        break;
+                    }
+                    prop_order.push(k);
+                    if let (Some(pa), Some(attr_slice)) = (&mut pa_opt, attrs) {
+                        pa.push(attr_slice[i] & SHAPE_ATTR_DEFAULT);
+                    }
+                }
+            }
+        } else {
+            let mut seen =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(max_n, Default::default());
+            for (i, &k) in keys.iter().enumerate() {
+                if let Some(&pos) = seen.get(&k) {
+                    if let (Some(pa), Some(attr_slice)) = (&mut pa_opt, attrs) {
+                        pa[pos] = attr_slice[i] & SHAPE_ATTR_DEFAULT;
+                    }
+                } else {
+                    if prop_order.len() >= MAX_SHAPE_SLOTS {
+                        break;
+                    }
+                    seen.insert(k, prop_order.len());
+                    prop_order.push(k);
+                    if let (Some(pa), Some(attr_slice)) = (&mut pa_opt, attrs) {
+                        pa.push(attr_slice[i] & SHAPE_ATTR_DEFAULT);
+                    }
+                }
+            }
+        }
+        prop_order.shrink_to_fit();
+        let prop_cap = prop_order.capacity();
+        let (attr_flags, pa_final) = match pa_opt {
+            Some(mut pa) => {
+                let flags = compute_attr_flags(&pa);
+                if flags == 0 {
+                    (0u8, None)
+                } else {
+                    pa.shrink_to_fit();
+                    (flags, Some(pa))
+                }
+            }
+            None => (0u8, None),
+        };
+        let pa_cap = pa_final.as_ref().map_or(0, Vec::capacity);
+        let clean_rare = Shape::rare_with_attrs_and_bloom(pa_final, 0);
+        let clean_has_rare = clean_rare.is_some();
+        let clean_id = self.shapes.len() as ShapeId;
+        self.shapes.push(Shape {
+            proto: base_proto,
+            fast_len: 0,
+            lookup_hits: AtomicU8::new(0),
+            has_own_accessor: false,
+            attr_flags,
+            prop_order,
+            fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
+            prop_index: AtomicPtr::new(std::ptr::null_mut()),
+            transitions: None,
+            rare: clean_rare,
+        });
+        self.account_shape_push(prop_cap, pa_cap, clean_has_rare);
+        if has_own_accessor {
+            // `mark_accessor_shape_with_bloom` links `clean_variants[acc_id] = clean_id`,
+            // so `clear_accessor_shape(acc_id)` later recovers `clean_id` in O(1) with 0 new shapes!
+            self.mark_accessor_shape_with_bloom(clean_id, own_acc_bloom)
+        } else {
+            clean_id
+        }
+    }
+
     /// Build or fetch the final shape for a static object literal `{ k0, k1, ... }`.
     pub fn shape_for_keys(&mut self, base_proto: u32, keys: &[Atom]) -> ShapeId {
         if keys.len() > 64 {
@@ -1116,15 +1253,12 @@ impl ShapeTable {
         let proto = self.shapes[from as usize].proto;
         let clean = if self.shapes[from as usize].prop_order.is_empty() {
             self.root_for_proto(proto)
-        } else if let Some(pa) = self.shapes[from as usize]
-            .prop_attrs_slice()
-            .map(|s| s.to_vec())
-        {
-            let keys = self.shapes[from as usize].prop_order.clone();
-            self.shape_for_keys_with_attrs(proto, &keys, &pa)
         } else {
+            let pa = self.shapes[from as usize]
+                .prop_attrs_slice()
+                .map(|s| s.to_vec());
             let keys = self.shapes[from as usize].prop_order.clone();
-            self.shape_for_keys(proto, &keys)
+            self.create_batch_shape(proto, &keys, pa.as_deref(), false, 0)
         };
         self.clean_variants.insert(from, clean);
         self.accessor_variants.entry(clean).or_insert(from);

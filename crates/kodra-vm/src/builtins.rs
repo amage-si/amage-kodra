@@ -176,7 +176,10 @@ pub fn set_prop_attrs(
     // (Zod `_zod` / esbuild) while setting `FLAG_HAS_OWN_META` whenever `!writable || !configurable`
     // so all existing JIT `SetProp`/`DeleteProp` ICs stay 100% sound.
     let obj = vm.heap.objects[oid as usize];
-    if matches!(obj.kind, ObjKind::Plain | ObjKind::NativeFn)
+    if matches!(
+        obj.kind,
+        ObjKind::Plain | ObjKind::NativeFn | ObjKind::ModuleNamespace
+    )
         && (obj.flags & crate::heap::FLAG_ARGUMENTS) == 0
         && oid != vm.global_obj
         && !vm.heap.accessors.contains_key(&(oid, key))

@@ -4906,6 +4906,58 @@ impl Heap {
         self.gc_scratch.record_recent_accessor(oid, atom);
     }
 
+    /// Batch-insert own accessors on `oid` whose `Shape` already encodes the combined
+    /// `has_own_accessor = true` and `own_accessor_bloom` (skips K intermediate bloom shapes!).
+    pub fn insert_accessors_batch_no_shape(&mut self, oid: u32, entries: &[(Atom, Accessor)]) {
+        if entries.is_empty() {
+            return;
+        }
+        if self.gc_scratch.accessor_bloom_ext_gen != self.accessors_gen {
+            self.rebuild_accessor_bloom_ext();
+        }
+        self.accessors.reserve(entries.len());
+        for (atom, acc) in entries {
+            let atom = *atom;
+            self.accessors.insert((oid, atom), acc.clone());
+            self.accessor_atoms_bloom |= 1u64 << (atom.0 & 63);
+            self.set_accessor_bloom_ext_atom(atom);
+            self.gc_scratch.record_recent_accessor(oid, atom);
+        }
+        self.accessors_tracked_len = self.accessors.len();
+        self.accessors_gen = self.accessors_gen.wrapping_add(1);
+        self.gc_scratch.accessor_bloom_ext_gen = self.accessors_gen;
+    }
+
+    /// Initialize an empty object `obj_id` with a pre-built terminal `shape_id` and exact `vals`
+    /// slice (1 shape, exact-capacity overflow, zero intermediate transitions).
+    pub fn init_obj_with_batch_shape(&mut self, obj_id: u32, shape_id: ShapeId, vals: &[Value]) {
+        debug_assert!(vals.len() <= crate::shape::MAX_SHAPE_SLOTS);
+        let n = vals.len();
+        {
+            let obj = &mut self.objects[obj_id as usize];
+            obj.shape = shape_id;
+            obj.slot_len = n as u16;
+            let inline_n = n.min(INLINE_SLOTS);
+            obj.inline_slots[..inline_n].copy_from_slice(&vals[..inline_n]);
+            if inline_n < INLINE_SLOTS {
+                obj.inline_slots[inline_n..INLINE_SLOTS].fill(Value::UNDEFINED);
+            }
+        }
+        if n > INLINE_SLOTS {
+            let ov_id = self.alloc_overflow_from_slice(&vals[INLINE_SLOTS..]);
+            self.objects[obj_id as usize].overflow = ov_id;
+            self.mark_card_dirty(obj_id);
+        }
+        if self.gc_scratch.card_table_active
+            && vals.iter().any(|v| v.bits() >= crate::value::TAG_STR)
+        {
+            self.gc_scratch.mark_card_dirty(obj_id);
+        }
+        if self.max_heap_bytes != 0 {
+            self.sync_shape_bytes_cold();
+        }
+    }
+
     /// Set or update the getter on `(oid, atom)`, updating both bloom filters and `own_accessor_bloom`.
     #[inline]
     pub fn set_accessor_getter(&mut self, oid: u32, atom: Atom, getter: Value) {

@@ -531,7 +531,7 @@ pub fn cmd_test_worker(opts: TestWorkerOpts) -> i32 {
         let kind = source_kind_for_path(&opts.file, is_ts, false);
         let original = match &loaded.transform {
             kodra_vm::SourceTransform::Identity => None,
-            _ => Some(loaded.original_source.as_str()),
+            _ => Some(loaded.original_source.as_ref()),
         };
         vm.eval_with_source(EvalSource {
             filename: &opts.file,

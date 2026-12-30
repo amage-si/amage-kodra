@@ -23494,7 +23494,7 @@ pub struct BaseRuntimeImage {
     proxy_trap_atoms: [Atom; 13],
     sym_iter_atom: Option<Atom>,
     atom_get_own_prop_desc: Atom,
-    sources_snapshot: Vec<(String, String, SourceKind, Option<OffsetMap>)>,
+    sources_snapshot: Vec<std::sync::Arc<kodra_diag::SourceFile>>,
     orig_array_push_oid: u32,
     orig_weak_map_get_oid: u32,
     orig_weak_map_set_oid: u32,
@@ -23856,13 +23856,8 @@ impl Vm {
         }
         let mut sources_snapshot = Vec::with_capacity(self.sources.len());
         for i in 0..self.sources.len() {
-            if let Some(sf) = self.sources.get(SourceId(i as u32)) {
-                sources_snapshot.push((
-                    sf.name.clone(),
-                    sf.source.clone(),
-                    sf.kind,
-                    sf.offset_map.clone(),
-                ));
+            if let Some(sf) = self.sources.get_arc(SourceId(i as u32)) {
+                sources_snapshot.push(sf);
             }
         }
         let heap = HeapImage {
@@ -24361,8 +24356,8 @@ impl Vm {
         }
 
         let mut sources = SourceTable::new();
-        for (name, src, kind, map) in &img.sources_snapshot {
-            sources.register(name.clone(), src.clone(), *kind, map.clone());
+        for sf in &img.sources_snapshot {
+            sources.register_shared(std::sync::Arc::clone(sf));
         }
 
         let mut module_state = crate::modules::ModuleState::default();
