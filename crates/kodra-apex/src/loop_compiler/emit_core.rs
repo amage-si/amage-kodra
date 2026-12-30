@@ -8461,7 +8461,7 @@ impl<'a> LoopEmitter<'a> {
 
                 // ---- Closures, Calls, Construct, Return, Throw, Strings ----
                 Op::CreateClosure => {
-                    let target_idx = ins.get_u32();
+                    let target_idx = self.active_chunk().resolve_closure_chunk(ins.get_u32());
                     let tch = &self.vm.program.chunks[target_idx as usize];
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_r_imm32(Reg::Rsi, target_idx);

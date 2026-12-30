@@ -235,7 +235,7 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 if ins.flags == 22 {
                     if (ins.dst as usize) >= frame_regs
                         || (ins.a as usize) >= frame_regs
-                        || (ins.b as usize) >= chunk.prop_ics.len()
+                        || (ins.b as usize) >= chunk.prop_ic_count()
                     {
                         return Err("bad_reg");
                     }
@@ -287,7 +287,7 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
                 }
             }
             Op::CreateClosure => {
-                let target = ins.get_u32() as usize;
+                let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
                 let Some(tch) = vm.program.chunks.get(target) else {
                     return Err("bad_closure_chunk");
                 };

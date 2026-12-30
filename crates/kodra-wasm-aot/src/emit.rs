@@ -978,7 +978,7 @@ fn emit_nb_instr(
             }
         }
         Op::CreateClosure => {
-            let target_idx = op_ins.get_u32() as u64;
+            let target_idx = chunk.resolve_closure_chunk(op_ins.get_u32()) as u64;
             ins.i64_const((TAG_FN_REF | target_idx) as i64)
                 .local_set(dst);
         }

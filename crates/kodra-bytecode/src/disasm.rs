@@ -46,7 +46,7 @@ fn disassemble_inner(
             "=== chunk #{i} {name} (params={}, regs={}, ics={}, upvalues={}, spans={}{source_hdr}) ===",
             chunk.param_count,
             chunk.max_regs,
-            chunk.prop_ics.len(),
+            chunk.prop_ic_count(),
             chunk.upvalues.len(),
             chunk.spans.len()
         );
@@ -95,9 +95,8 @@ fn disassemble_inner(
                 }
                 Op::GetProp | Op::SetProp | Op::DefineProp | Op::DeleteProp => {
                     let prop = chunk
-                        .prop_ics
-                        .get(ins.b as usize)
-                        .map(|ic| interner.resolve(ic.atom))
+                        .prop_ic_atom_opt(ins.b as usize)
+                        .map(|atom| interner.resolve(atom))
                         .unwrap_or("?");
                     let _ = write!(line_buf, " r{}, r{}, .'{prop}' (ic={})", ins.dst, ins.a, ins.b);
                 }
@@ -112,7 +111,12 @@ fn disassemble_inner(
                     );
                 }
                 Op::CreateClosure => {
-                    let _ = write!(line_buf, " r{}, chunk#{}", ins.dst, ins.get_u32());
+                    let _ = write!(
+                        line_buf,
+                        " r{}, chunk#{}",
+                        ins.dst,
+                        chunk.resolve_closure_chunk(ins.get_u32())
+                    );
                 }
                 Op::Return => {
                     let _ = write!(line_buf, " r{}", ins.a);

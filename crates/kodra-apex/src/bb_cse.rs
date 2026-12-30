@@ -2372,7 +2372,7 @@ pub fn plan_bb_cse_with_purity_and_captured(
                 // `r14` onto `r13`'s active CSE slot (`UsePolyGroup` instead of 2x shape check!).
                 let dst = ins.dst;
                 let obj = ins.a;
-                let atom_opt = chunk.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                let atom_opt = chunk.prop_ic_atom_opt(ins.b as usize);
                 let prev_alias = atom_opt.and_then(|atom| {
                     if dst == obj || is_captured(dst) || is_captured(obj) {
                         return None;
@@ -3191,7 +3191,8 @@ pub fn analyze_stack_iters_cfg_for_chunk(vm: &Vm, chunk: &Chunk) -> StackIterPla
     let mut captured_locals = vec![false; n_regs];
     for &ins in &chunk.code {
         if ins.op == Op::CreateClosure {
-            if let Some(tch) = vm.program.chunks.get(ins.get_u32() as usize) {
+            let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
+            if let Some(tch) = vm.program.chunks.get(target) {
                 for u in &tch.upvalues {
                     if u.is_local {
                         if let Some(slot) = captured_locals.get_mut(u.index as usize) {

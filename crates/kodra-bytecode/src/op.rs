@@ -1,4 +1,6 @@
 use kodra_ast::{Atom, SourceId, Span};
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Fixed-width 8-byte register bytecode instruction.
 #[repr(C)]
@@ -262,11 +264,17 @@ impl PropIc {
 }
 
 /// Site cache for object literals `{ k0: v0, k1: v1, ... }` with static keys.
-#[derive(Debug, Clone)]
+/// Static keys live in immutable `ChunkCode::obj_site_keys`; this per-VM cell is only 4 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectLiteralSite {
-    pub keys: Vec<Atom>,
     /// Cached final `ShapeId` once built on first execution (`u32::MAX` = uninitialized).
     pub cached_shape_id: u32,
+}
+
+impl ObjectLiteralSite {
+    pub const EMPTY: Self = Self {
+        cached_shape_id: u32::MAX,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,9 +466,13 @@ pub struct WideHandler {
     pub finally_pc: u32,
 }
 
-/// A compiled function or top-level script chunk.
+/// Immutable compiled bytecode & static metadata shared across VMs via `Arc<ChunkCode>`.
+///
+/// Every slice is stored as exact-capacity `Box<[T]>` (zero `Vec` capacity slack), and
+/// `Op::CreateClosure` payloads stay chunk-local (resolved via `Chunk::chunk_base`), so
+/// `ChunkCode` never needs mutation after compilation.
 #[derive(Debug, Clone)]
-pub struct Chunk {
+pub struct ChunkCode {
     pub name: Option<Atom>,
     pub param_count: u16,
     pub fn_length: u16,
@@ -472,71 +484,35 @@ pub struct Chunk {
     pub is_strict: bool,
     pub is_class_ctor: bool,
     pub is_derived_ctor: bool,
-    pub skip_jit: bool,
+    pub default_skip_jit: bool,
     pub has_rest_param: bool,
     pub uses_arguments: bool,
-    pub kind: ChunkKind,
-    pub source_id: SourceId,
+    pub default_kind: ChunkKind,
     pub span: Span,
-    pub code: Vec<Instr>,
-    pub consts: Vec<Constant>,
-    pub prop_ics: Vec<PropIc>,
-    pub obj_sites: Vec<ObjectLiteralSite>,
-    pub upvalues: Vec<UpvalueDesc>,
+    pub code: Box<[Instr]>,
+    pub consts: Box<[Constant]>,
+    /// Static property-site atoms (`4 B/site`), decoupled from mutable per-VM `PropIc` (`92 B/site`).
+    pub prop_ic_atoms: Box<[Atom]>,
+    /// Static object-literal key lists, decoupled from mutable per-VM `ObjectLiteralSite` (`4 B/site`).
+    pub obj_site_keys: Box<[Box<[Atom]>]>,
+    pub upvalues: Box<[UpvalueDesc]>,
     /// Compact RLE bytecode PC -> source `Span` table (sorted ascending by `pc`).
-    pub spans: Vec<PcSpanEntry>,
+    pub spans: Box<[PcSpanEntry]>,
     /// Deduplicated local variable & parameter names (used for cold `ReferenceError` suggestions).
-    pub local_names: Vec<Atom>,
+    pub local_names: Box<[Atom]>,
     /// Sparse `obj.prop(...)` call-site metadata (sorted ascending by `call_pc`).
-    pub call_sites: Vec<CallSiteInfo>,
+    pub call_sites: Box<[CallSiteInfo]>,
     /// Zero-overhead unwind regions for `for..of` / `for await..of` (inner-to-outer).
-    pub iter_close_regions: Vec<IterCloseRegion>,
+    pub iter_close_regions: Box<[IterCloseRegion]>,
     /// Out-of-line 32-bit handler targets for `Op::PushHandler` with `flags == 1`.
-    pub wide_handlers: Vec<WideHandler>,
+    pub wide_handlers: Box<[WideHandler]>,
     /// Tagged template callsite `(cooked, raw)` string lists (`None` cooked = invalid escape -> `undefined`).
-    pub template_sites: Vec<(Box<[Option<Box<str>>]>, Box<[Box<str>]>)>,
-    /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
-    pub hot_count: u32,
+    pub template_sites: Box<[(Box<[Option<Box<str>>]>, Box<[Box<str>]>)]>,
     /// Optional TypeScript type hints preserved by `kodra-ts` for guarded Tier-2 specialization.
     pub type_hints: Option<Box<ChunkTypeHints>>,
 }
 
-impl Chunk {
-    pub fn new(name: Option<Atom>) -> Self {
-        Self {
-            name,
-            param_count: 0,
-            fn_length: 0,
-            max_regs: 0,
-            is_async: false,
-            is_generator: false,
-            is_arrow: false,
-            is_method: false,
-            is_strict: false,
-            is_class_ctor: false,
-            is_derived_ctor: false,
-            skip_jit: false,
-            has_rest_param: false,
-            uses_arguments: false,
-            kind: ChunkKind::Function,
-            source_id: SourceId::NONE,
-            span: Span::NONE,
-            code: Vec::new(),
-            consts: Vec::new(),
-            prop_ics: Vec::new(),
-            obj_sites: Vec::new(),
-            upvalues: Vec::new(),
-            spans: Vec::new(),
-            local_names: Vec::new(),
-            call_sites: Vec::new(),
-            iter_close_regions: Vec::new(),
-            wide_handlers: Vec::new(),
-            template_sites: Vec::new(),
-            hot_count: 0,
-            type_hints: None,
-        }
-    }
-
+impl ChunkCode {
     /// Decode `(catch_pc, finally_pc)` for an `Op::PushHandler` instruction (16-bit inline or 32-bit wide).
     #[inline]
     pub fn handler_targets(&self, ins: Instr) -> (Option<u32>, Option<u32>) {
@@ -584,6 +560,302 @@ impl Chunk {
     }
 }
 
+/// Mutable builder used during compilation (and unit tests) to produce an immutable `Arc<ChunkCode>`.
+#[derive(Debug, Clone)]
+pub struct ChunkBuilder {
+    pub name: Option<Atom>,
+    pub param_count: u16,
+    pub fn_length: u16,
+    pub max_regs: u16,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_arrow: bool,
+    pub is_method: bool,
+    pub is_strict: bool,
+    pub is_class_ctor: bool,
+    pub is_derived_ctor: bool,
+    pub skip_jit: bool,
+    pub has_rest_param: bool,
+    pub uses_arguments: bool,
+    pub kind: ChunkKind,
+    pub source_id: SourceId,
+    pub span: Span,
+    pub code: Vec<Instr>,
+    pub consts: Vec<Constant>,
+    pub prop_ic_atoms: Vec<Atom>,
+    pub obj_site_keys: Vec<Box<[Atom]>>,
+    pub upvalues: Vec<UpvalueDesc>,
+    pub spans: Vec<PcSpanEntry>,
+    pub local_names: Vec<Atom>,
+    pub call_sites: Vec<CallSiteInfo>,
+    pub iter_close_regions: Vec<IterCloseRegion>,
+    pub wide_handlers: Vec<WideHandler>,
+    pub template_sites: Vec<(Box<[Option<Box<str>>]>, Box<[Box<str>]>)>,
+    pub type_hints: Option<Box<ChunkTypeHints>>,
+}
+
+impl ChunkBuilder {
+    pub fn new(name: Option<Atom>) -> Self {
+        Self {
+            name,
+            param_count: 0,
+            fn_length: 0,
+            max_regs: 0,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            is_method: false,
+            is_strict: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            skip_jit: false,
+            has_rest_param: false,
+            uses_arguments: false,
+            kind: ChunkKind::Function,
+            source_id: SourceId::NONE,
+            span: Span::NONE,
+            code: Vec::new(),
+            consts: Vec::new(),
+            prop_ic_atoms: Vec::new(),
+            obj_site_keys: Vec::new(),
+            upvalues: Vec::new(),
+            spans: Vec::new(),
+            local_names: Vec::new(),
+            call_sites: Vec::new(),
+            iter_close_regions: Vec::new(),
+            wide_handlers: Vec::new(),
+            template_sites: Vec::new(),
+            type_hints: None,
+        }
+    }
+
+    /// Freeze this builder into a compact `Chunk` backed by exact-capacity `Arc<ChunkCode>`
+    /// with lazily unallocated per-VM `prop_ics` and `obj_sites` (0 bytes while cold).
+    pub fn finish(self) -> Chunk {
+        let kind = self.kind;
+        let skip_jit = self.skip_jit;
+        let source_id = self.source_id;
+        let shared = Arc::new(ChunkCode {
+            name: self.name,
+            param_count: self.param_count,
+            fn_length: self.fn_length,
+            max_regs: self.max_regs,
+            is_async: self.is_async,
+            is_generator: self.is_generator,
+            is_arrow: self.is_arrow,
+            is_method: self.is_method,
+            is_strict: self.is_strict,
+            is_class_ctor: self.is_class_ctor,
+            is_derived_ctor: self.is_derived_ctor,
+            default_skip_jit: skip_jit,
+            has_rest_param: self.has_rest_param,
+            uses_arguments: self.uses_arguments,
+            default_kind: kind,
+            span: self.span,
+            code: self.code.into_boxed_slice(),
+            consts: self.consts.into_boxed_slice(),
+            prop_ic_atoms: self.prop_ic_atoms.into_boxed_slice(),
+            obj_site_keys: self.obj_site_keys.into_boxed_slice(),
+            upvalues: self.upvalues.into_boxed_slice(),
+            spans: self.spans.into_boxed_slice(),
+            local_names: self.local_names.into_boxed_slice(),
+            call_sites: self.call_sites.into_boxed_slice(),
+            iter_close_regions: self.iter_close_regions.into_boxed_slice(),
+            wide_handlers: self.wide_handlers.into_boxed_slice(),
+            template_sites: self.template_sites.into_boxed_slice(),
+            type_hints: self.type_hints,
+        });
+        Chunk {
+            shared,
+            prop_ics: Box::new([]),
+            obj_sites: Box::new([]),
+            chunk_base: 0,
+            hot_count: 0,
+            source_id,
+            kind,
+            skip_jit,
+        }
+    }
+}
+
+/// Per-VM runtime wrapper around an immutable `Arc<ChunkCode>`.
+///
+/// Cold chunks (~85–90% of functions in large 100+ module apps) pay **0 bytes** for
+/// `prop_ics` and `obj_sites` until their first execution (`ensure_ics()`).
+#[derive(Debug, Clone)]
+pub struct Chunk {
+    pub shared: Arc<ChunkCode>,
+    /// Lazily materialized per-VM inline caches (`len() == 0` when cold, `== shared.prop_ic_atoms.len()` when warm).
+    pub prop_ics: Box<[PropIc]>,
+    /// Lazily materialized per-VM object-literal shape caches (`len() == 0` when cold, `== shared.obj_site_keys.len()` when warm).
+    pub obj_sites: Box<[ObjectLiteralSite]>,
+    /// Base offset added to raw `Op::CreateClosure` indices in `shared.code` so `ChunkCode` stays immutable.
+    pub chunk_base: u32,
+    /// Hotness counter (incremented on calls & loop backedges to trigger JIT tier-up).
+    pub hot_count: u32,
+    pub source_id: SourceId,
+    pub kind: ChunkKind,
+    pub skip_jit: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<Chunk>() <= 64);
+
+impl Deref for Chunk {
+    type Target = ChunkCode;
+    #[inline(always)]
+    fn deref(&self) -> &ChunkCode {
+        &self.shared
+    }
+}
+
+impl Chunk {
+    pub fn new(name: Option<Atom>) -> Self {
+        ChunkBuilder::new(name).finish()
+    }
+
+    /// Instantiate a cold per-VM `Chunk` sharing `shared` (`1` refcount bump, `0` heap allocs).
+    #[inline]
+    pub fn from_shared(shared: Arc<ChunkCode>, source_id: SourceId) -> Self {
+        let kind = shared.default_kind;
+        let skip_jit = shared.default_skip_jit;
+        Self {
+            shared,
+            prop_ics: Box::new([]),
+            obj_sites: Box::new([]),
+            chunk_base: 0,
+            hot_count: 0,
+            source_id,
+            kind,
+            skip_jit,
+        }
+    }
+
+    /// Materialize per-VM `prop_ics` and `obj_sites` on first entry so interpreter and JIT
+    /// raw pointers stay valid for the entire frame lifetime with zero per-op null checks.
+    #[inline(always)]
+    pub fn ensure_ics(&mut self) {
+        if self.prop_ics.is_empty() && !self.shared.prop_ic_atoms.is_empty() {
+            self.materialize_prop_ics_cold();
+        }
+        if self.obj_sites.is_empty() && !self.shared.obj_site_keys.is_empty() {
+            self.materialize_obj_sites_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_prop_ics_cold(&mut self) {
+        self.prop_ics = self
+            .shared
+            .prop_ic_atoms
+            .iter()
+            .map(|&atom| PropIc::new(atom))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_obj_sites_cold(&mut self) {
+        self.obj_sites = vec![ObjectLiteralSite::EMPTY; self.shared.obj_site_keys.len()]
+            .into_boxed_slice();
+    }
+
+    /// Resolve a raw chunk-local `Op::CreateClosure` operand to its global VM chunk index.
+    #[inline(always)]
+    pub fn resolve_closure_chunk(&self, raw_idx: u32) -> u32 {
+        raw_idx.wrapping_add(self.chunk_base)
+    }
+
+    /// Static number of property inline-cache sites in this chunk (safe even when cold).
+    #[inline(always)]
+    pub fn prop_ic_count(&self) -> usize {
+        self.shared.prop_ic_atoms.len()
+    }
+
+    /// Static property `Atom` at `idx` (prefers materialized `prop_ics[idx].atom` so embedder
+    /// rewrites such as Convex return-converter overrides are always observed).
+    #[inline(always)]
+    pub fn prop_ic_atom(&self, idx: usize) -> Atom {
+        if let Some(ic) = self.prop_ics.get(idx) {
+            ic.atom
+        } else {
+            self.shared.prop_ic_atoms[idx]
+        }
+    }
+
+    #[inline(always)]
+    pub fn prop_ic_atom_opt(&self, idx: usize) -> Option<Atom> {
+        self.prop_ics
+            .get(idx)
+            .map(|ic| ic.atom)
+            .or_else(|| self.shared.prop_ic_atoms.get(idx).copied())
+    }
+
+    /// Return materialized `PropIc` if warm, or an empty cold `PropIc::new(atom)` without allocating.
+    #[inline(always)]
+    pub fn prop_ic_or_empty(&self, idx: usize) -> PropIc {
+        if let Some(ic) = self.prop_ics.get(idx) {
+            *ic
+        } else {
+            PropIc::new(self.shared.prop_ic_atoms[idx])
+        }
+    }
+
+    #[inline(always)]
+    pub fn prop_ic_or_empty_opt(&self, idx: usize) -> Option<PropIc> {
+        self.prop_ics
+            .get(idx)
+            .copied()
+            .or_else(|| self.shared.prop_ic_atoms.get(idx).copied().map(PropIc::new))
+    }
+
+    /// Static number of object-literal sites in this chunk (safe even when cold).
+    #[inline(always)]
+    pub fn obj_site_count(&self) -> usize {
+        self.shared.obj_site_keys.len()
+    }
+
+    #[inline(always)]
+    pub fn obj_site_keys(&self, idx: usize) -> &[Atom] {
+        &self.shared.obj_site_keys[idx]
+    }
+
+    #[inline(always)]
+    pub fn obj_site_keys_opt(&self, idx: usize) -> Option<&[Atom]> {
+        self.shared.obj_site_keys.get(idx).map(|k| &**k)
+    }
+
+    #[inline(always)]
+    pub fn obj_site_cached_shape(&self, idx: usize) -> u32 {
+        self.obj_sites.get(idx).map_or(u32::MAX, |s| s.cached_shape_id)
+    }
+
+    #[inline]
+    pub fn set_obj_site_cached_shape(&mut self, idx: usize, shape_id: u32) {
+        if self.obj_sites.is_empty() && !self.shared.obj_site_keys.is_empty() {
+            self.materialize_obj_sites_cold();
+        }
+        if let Some(site) = self.obj_sites.get_mut(idx) {
+            site.cached_shape_id = shape_id;
+        }
+    }
+
+    /// Clear `type_hints` on this chunk (copy-on-write only when actually set).
+    pub fn clear_type_hints(&mut self) {
+        if self.shared.type_hints.is_some() {
+            Arc::make_mut(&mut self.shared).type_hints = None;
+        }
+    }
+
+    /// Approximate per-VM private heap bytes held by this chunk (excluding shared `Arc<ChunkCode>`).
+    #[inline]
+    pub fn approx_private_bytes(&self) -> usize {
+        self.prop_ics.len() * std::mem::size_of::<PropIc>()
+            + self.obj_sites.len() * std::mem::size_of::<ObjectLiteralSite>()
+    }
+}
+
 /// Complete compiled program (chunk 0 is top-level script; 1..N are nested functions).
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
@@ -594,6 +866,22 @@ impl CompiledProgram {
     pub fn set_source_id(&mut self, source_id: SourceId) {
         for ch in &mut self.chunks {
             ch.source_id = source_id;
+        }
+    }
+
+    /// Instantiate a cold copy of this program sharing every `Arc<ChunkCode>` (`0` bytecode copies).
+    pub fn clone_shared(&self, source_id: SourceId) -> Self {
+        Self {
+            chunks: self
+                .chunks
+                .iter()
+                .map(|ch| {
+                    let mut c = Chunk::from_shared(Arc::clone(&ch.shared), source_id);
+                    c.kind = ch.kind;
+                    c.skip_jit = ch.skip_jit;
+                    c
+                })
+                .collect(),
         }
     }
 }

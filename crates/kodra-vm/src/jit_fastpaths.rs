@@ -2475,7 +2475,7 @@ pub extern "C" fn jit_arr_filter_map_reduce_fast(
             && fc.code[1].op == kodra_bytecode::Op::Return
             && fc.code[1].a == fc.code[0].dst
         {
-            let ic = fc.prop_ics[fc.code[0].b as usize];
+            let ic = fc.prop_ic_or_empty(fc.code[0].b as usize);
             if ic.state == 1 && (ic.slot as usize) < crate::heap::INLINE_SLOTS {
                 Some((ic.shape_id, ic.slot as usize))
             } else {

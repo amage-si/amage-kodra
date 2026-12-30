@@ -1373,7 +1373,7 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     // 1. Compact TypedTS service loops (e.g. `summarize` in `20_typescript_real_service.ts`):
     //    whole-function inlining (`computeFee`), 4-way `TurboStrElemIc` (`out[cfg.plan]`),
     //    inline `JsStr` `===` and unboxed F64 fields beat both Tier-2 and V8/Bun!
-    if ch.type_hints.is_some() && has_loop && ch.prop_ics.len() >= 8 && !has_mega_call {
+    if ch.type_hints.is_some() && has_loop && ch.prop_ic_count() >= 8 && !has_mega_call {
         return true;
     }
     if uses_this || has_mega_call {
@@ -1404,7 +1404,7 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
     //    `call_this_count in 1..=2`, `!has_get_elem` so pure integer sum loops like `01_sum_loop`
     //    and TypedArray loops like `09_typed_array_binary` stay on Tier-2!).
     if has_loop && call_count == 0 && mega_prop_ics == 0 && ch.code.len() <= 60 {
-        if (call_this_count == 0 && ch.prop_ics.len() >= 4)
+        if (call_this_count == 0 && ch.prop_ic_count() >= 4)
             || (has_bitwise
                 && ch.max_regs <= 16
                 && call_this_count >= 1
@@ -1439,7 +1439,7 @@ fn auto_policy_picks_turbo(vm: &Vm, chunk_idx: usize) -> bool {
         && mega_prop_ics == 0
         && has_inlinable_small_callee
         && ((ch.code.len() <= 35 && call_count >= 2)
-            || (ch.code.len() <= 10 && call_count == 1 && ch.prop_ics.is_empty()))
+            || (ch.code.len() <= 10 && call_count == 1 && ch.prop_ic_count() == 0))
     {
         return true;
     }

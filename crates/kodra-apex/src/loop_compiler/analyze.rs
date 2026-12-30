@@ -820,7 +820,7 @@
         for k in (start..pc).rev() {
             let ins = chunk.code[k];
             if ins.op == Op::GetProp && ins.dst == fn_reg {
-                let atom = chunk.prop_ics.get(ins.b as usize)?.atom;
+                let atom = chunk.prop_ic_atom_opt(ins.b as usize)?;
                 return match (argc, atom) {
                     (1, atoms::FLOOR) => Some(InlineMathKind::Floor),
                     (1, atoms::CEIL) => Some(InlineMathKind::Ceil),
@@ -882,7 +882,7 @@
                     Op::GetProp => {
                         let atom_matches = chunk.name.is_some()
                             && chunk.name
-                                == chunk.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                                == chunk.prop_ic_atom_opt(ins.b as usize);
                         if !atom_matches {
                             false
                         } else if is_method {
@@ -1245,7 +1245,7 @@
                     }
                 }
                 Op::GetProp | Op::SetProp | Op::DefineProp | Op::DeleteProp => {
-                    if (ins.b as usize) >= chunk.prop_ics.len() {
+                    if (ins.b as usize) >= chunk.prop_ic_count() {
                         return Err("bad_prop_ic");
                     }
                     if ins.op == Op::GetProp {
@@ -1255,13 +1255,13 @@
                     }
                 }
                 Op::NewObjectLiteral => {
-                    if (ins.a as usize) >= chunk.obj_sites.len() {
+                    if (ins.a as usize) >= chunk.obj_site_count() {
                         return Err("bad_obj_site");
                     }
                     has_new_obj_lit = true;
                 }
                 Op::CreateClosure => {
-                    let target = ins.get_u32() as usize;
+                    let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
                     let Some(tch) = vm.program.chunks.get(target) else {
                         return Err("bad_closure_chunk");
                     };
@@ -3638,17 +3638,17 @@
                 {
                     continue;
                 }
-                let Some(site) = chunk.obj_sites.get(site_idx as usize) else {
+                let Some(site_keys) = chunk.obj_site_keys_opt(site_idx as usize) else {
                     continue;
                 };
-                if site.keys.len() != field_count as usize {
+                if site_keys.len() != field_count as usize {
                     continue;
                 }
                 // Reject duplicate keys in the object literal.
                 let mut distinct_keys = true;
-                for i in 0..site.keys.len() {
-                    for j in (i + 1)..site.keys.len() {
-                        if site.keys[i] == site.keys[j] {
+                for i in 0..site_keys.len() {
+                    for j in (i + 1)..site_keys.len() {
+                        if site_keys[i] == site_keys[j] {
                             distinct_keys = false;
                             break;
                         }
@@ -3735,7 +3735,7 @@
                 let mat_slot = scalar_base + (field_count as u16);
                 sroa_extra_regs += (field_count as usize) + 1;
                 let mut keys = [atoms::LENGTH; 4];
-                for (ki, &a) in site.keys.iter().enumerate().take(4) {
+                for (ki, &a) in site_keys.iter().enumerate().take(4) {
                     keys[ki] = a;
                 }
                 sroa_slots.push(SroaSlotInfo {
@@ -5257,7 +5257,7 @@
                 {
                     return None;
                 }
-                let tag_atom = chunk.prop_ics.get(i_tag.b as usize)?.atom;
+                let tag_atom = chunk.prop_ic_atom_opt(i_tag.b as usize)?;
                 if bb_cse::is_special_prop(tag_atom) {
                     return None;
                 }
@@ -5286,7 +5286,7 @@
                     && chunk.code[p3 + 1].op == Op::Return
                     && chunk.code[p3 + 1].dst == i3.dst
                 {
-                    let val_atom = chunk.prop_ics.get(i3.b as usize)?.atom;
+                    let val_atom = chunk.prop_ic_atom_opt(i3.b as usize)?;
                     if bb_cse::is_special_prop(val_atom) {
                         return None;
                     }
@@ -5832,7 +5832,8 @@
         // ---- Speculative dominant `this` / `upvalue[0]` shape hints for cold `state == 0` props ----
         let mut cold_prop_shape_hint: Vec<u32> = Vec::new();
         if (get_prop_count > 0 || set_prop_count > 0)
-            && chunk.prop_ics.iter().any(|ic| ic.state == 0)
+            && chunk.prop_ic_count() > 0
+            && (chunk.prop_ics.is_empty() || chunk.prop_ics.iter().any(|ic| ic.state == 0))
         {
             let (dom_this, dom_uv0) =
                 bb_cse::infer_dominant_origin_shapes(vm, chunk, &is_jump_target);
@@ -6837,7 +6838,7 @@
         let Some(exec_atom) = vm.interner.lookup("exec") else {
             return results;
         };
-        if !chunk.prop_ics.iter().any(|ic| ic.atom == exec_atom) {
+        if !chunk.shared.prop_ic_atoms.contains(&exec_atom) {
             return results;
         }
         let code_len = chunk.code.len();
@@ -7379,7 +7380,7 @@
         let Some(object_atom) = vm.interner.lookup("Object") else {
             return results;
         };
-        if !chunk.prop_ics.iter().any(|ic| ic.atom == keys_atom) {
+        if !chunk.shared.prop_ic_atoms.contains(&keys_atom) {
             return results;
         }
         let code_len = chunk.code.len();

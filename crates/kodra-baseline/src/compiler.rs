@@ -1740,7 +1740,7 @@ fn analyze_baseline_fast_paths(
     let mut bb_cse = std::mem::take(&mut scratch.bb_cse);
     bb_cse.clear();
     let mut n_bb_cse = 0usize;
-    if !chunk.prop_ics.is_empty() && code_len >= 2 {
+    if chunk.prop_ic_count() > 0 && code_len >= 2 {
         const BB_OBJ_THIS: u16 = 0xFFFE;
         #[derive(Clone, Copy)]
         struct BbEntry {
@@ -1816,8 +1816,7 @@ fn analyze_baseline_fast_paths(
                     }
                 }
                 Op::GetProp => {
-                    let pic = &chunk.prop_ics[ins.b as usize];
-                    let atom = pic.atom;
+                    let atom = chunk.prop_ic_atom(ins.b as usize);
                     let is_special_prop =
                         matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
                     let obj_key = if ins.a < 64 && (bb_this_regs & (1u64 << ins.a)) != 0 {
@@ -2242,7 +2241,7 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
                     22 => {
                         if (ins.dst as usize) >= frame_regs
                             || (ins.a as usize) >= frame_regs
-                            || (ins.b as usize) >= chunk.prop_ics.len()
+                            || (ins.b as usize) >= chunk.prop_ic_count()
                         {
                             return Err("bad_reg");
                         }
@@ -2308,7 +2307,7 @@ fn analyze_eligibility(vm: &Vm, chunk: &Chunk) -> Result<ChunkPlan, &'static str
                 }
             }
             Op::CreateClosure => {
-                let target = ins.get_u32() as usize;
+                let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
                 let Some(tch) = vm.program.chunks.get(target) else {
                     return Err("bad_closure_chunk");
                 };
@@ -2891,9 +2890,8 @@ pub(crate) fn compile_chunk(
                 let count = ins.flags as usize;
                 if count <= INLINE_SLOTS
                     && chunk
-                        .obj_sites
-                        .get(ins.a as usize)
-                        .is_some_and(|s| s.keys.len() == count)
+                        .obj_site_keys_opt(ins.a as usize)
+                        .is_some_and(|keys| keys.len() == count)
                 {
                     n_obj_lit += 1;
                 }
@@ -3655,9 +3653,8 @@ pub(crate) fn compile_generator_chunk_inner(
                 let count = ins.flags as usize;
                 if count <= INLINE_SLOTS
                     && chunk
-                        .obj_sites
-                        .get(ins.a as usize)
-                        .is_some_and(|s| s.keys.len() == count)
+                        .obj_site_keys_opt(ins.a as usize)
+                        .is_some_and(|keys| keys.len() == count)
                 {
                     n_obj_lit += 1;
                 }
@@ -4808,7 +4805,7 @@ impl<'a> Emitter<'a> {
                 p -= 1;
                 let prev = self.chunk.code[p];
                 if prev.op == Op::GetProp && prev.dst == fn_reg {
-                    let pic = &self.chunk.prop_ics[prev.b as usize];
+                    let pic = self.chunk.prop_ic_or_empty(prev.b as usize);
                     if pic.state == 3 && pic.proto_obj != u32::MAX {
                         found = peek_proto_prop_val(self.vm, pic.proto_obj, pic.slot)
                             .and_then(Value::as_obj_id)
@@ -7737,17 +7734,15 @@ impl<'a> Emitter<'a> {
                 let site_inline_ok = count <= INLINE_SLOTS
                     && self
                         .chunk
-                        .obj_sites
-                        .get(site_idx)
-                        .is_some_and(|s| s.keys.len() == count);
+                        .obj_site_keys_opt(site_idx)
+                        .is_some_and(|keys| keys.len() == count);
                 if site_inline_ok {
                     // Pre-populate cell if the shape is already resolved & verified at compile time
                     let pre_shape = self
                         .chunk
-                        .obj_sites
-                        .get(site_idx)
-                        .and_then(|site| {
-                            let sid = site.cached_shape_id;
+                        .obj_site_keys_opt(site_idx)
+                        .and_then(|keys| {
+                            let sid = self.chunk.obj_site_cached_shape(site_idx);
                             if sid == u32::MAX {
                                 return None;
                             }
@@ -7758,7 +7753,7 @@ impl<'a> Emitter<'a> {
                             {
                                 return None;
                             }
-                            for (i, &k) in site.keys.iter().enumerate() {
+                            for (i, &k) in keys.iter().enumerate() {
                                 if sh.lookup(k) != Some(i as u16) {
                                     return None;
                                 }
@@ -7977,7 +7972,7 @@ impl<'a> Emitter<'a> {
                     return;
                 }
 
-                let pic = &self.chunk.prop_ics[ins.b as usize];
+                let pic = self.chunk.prop_ic_or_empty(ins.b as usize);
                 let atom = pic.atom;
                 let is_special_prop = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
                 let has_bb_cse = self.fast_plan.n_bb_cse > 0;
@@ -8209,7 +8204,7 @@ impl<'a> Emitter<'a> {
                 let cell_ptr = unsafe { self.set_arena_ptr.add(self.set_arena_idx) } as usize;
                 self.set_arena_idx += 1;
 
-                let pic = &self.chunk.prop_ics[ins.b as usize];
+                let pic = self.chunk.prop_ic_or_empty(ins.b as usize);
                 let hot_overflow_set = pic.state == 1 && (pic.slot as usize) >= INLINE_SLOTS;
 
                 let try1 = self.a.create_label();
@@ -8887,7 +8882,7 @@ impl<'a> Emitter<'a> {
 
             // ---- Closures, Calls, Construct, Return ----
             Op::CreateClosure => {
-                let target_idx = ins.get_u32();
+                let target_idx = self.chunk.resolve_closure_chunk(ins.get_u32());
                 let tch = &self.vm.program.chunks[target_idx as usize];
                 if tch.upvalues.is_empty() {
                     let no_proto_init = (tch.is_arrow || tch.is_method)

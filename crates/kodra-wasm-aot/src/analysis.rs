@@ -108,7 +108,7 @@ pub fn build_global_fn_map(program: &CompiledProgram) -> FxHashMap<Atom, usize> 
         for ins in &script.code {
             match ins.op {
                 Op::CreateClosure => {
-                    let target = ins.get_u32() as usize;
+                    let target = script.resolve_closure_chunk(ins.get_u32()) as usize;
                     if target < program.chunks.len() {
                         reg_fn.insert(ins.dst, target);
                     }
@@ -308,7 +308,7 @@ pub fn analyze_chunk(
                 }
 
                 Op::CreateClosure => {
-                    let target = ins.get_u32() as usize;
+                    let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
                     let target_chunk = program
                         .chunks
                         .get(target)
@@ -323,7 +323,7 @@ pub fn analyze_chunk(
 
                 Op::GetProp => {
                     let obj_state = state.get(ins.a as usize).copied().unwrap_or(RegVal::Dynamic);
-                    let ic = chunk.prop_ics.get(ins.b as usize).ok_or(
+                    let atom = chunk.prop_ic_atom_opt(ins.b as usize).ok_or(
                         WasmAotError::UnsupportedOpcode {
                             chunk_idx,
                             pc,
@@ -331,7 +331,7 @@ pub fn analyze_chunk(
                         },
                     )?;
                     if obj_state == RegVal::MathObj {
-                        if let Some(rw) = math_prop_rewrite(ic.atom) {
+                        if let Some(rw) = math_prop_rewrite(atom) {
                             prop_rewrites.insert(pc, rw);
                         } else {
                             return Err(WasmAotError::UnsupportedOpcode {
@@ -446,15 +446,15 @@ fn step_regval(
         }
         Op::CreateClosure => {
             if dst < state.len() {
-                state[dst] = RegVal::ChunkFn(ins.get_u32() as usize);
+                state[dst] = RegVal::ChunkFn(chunk.resolve_closure_chunk(ins.get_u32()) as usize);
             }
         }
         Op::GetProp => {
             if dst < state.len() {
                 let obj = state.get(ins.a as usize).copied().unwrap_or(RegVal::Dynamic);
                 if obj == RegVal::MathObj {
-                    if let Some(ic) = chunk.prop_ics.get(ins.b as usize) {
-                        state[dst] = match math_prop_rewrite(ic.atom) {
+                    if let Some(atom) = chunk.prop_ic_atom_opt(ins.b as usize) {
+                        state[dst] = match math_prop_rewrite(atom) {
                             Some(PropRewrite::MathFn(mop)) => RegVal::MathFn(mop),
                             _ => RegVal::Dynamic,
                         };
@@ -1124,7 +1124,7 @@ pub fn analyze_chunk_dynamic(
                 }
 
                 Op::CreateClosure => {
-                    let target = ins.get_u32() as usize;
+                    let target = chunk.resolve_closure_chunk(ins.get_u32()) as usize;
                     let target_chunk = program
                         .chunks
                         .get(target)

@@ -113,7 +113,7 @@ impl<'a> LoopEmitter<'a> {
             for k in (start..pc).rev() {
                 let ins = ch.code[k];
                 if ins.op == Op::GetProp && ins.dst == unshifted_fn_reg {
-                    return ch.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                    return ch.prop_ic_atom_opt(ins.b as usize);
                 }
                 if is_jt.get(k).copied().unwrap_or(false) || jump_target(ins).is_some() {
                     break;
@@ -2895,7 +2895,7 @@ impl<'a> LoopEmitter<'a> {
                             let frame = self.inline_stack.last().unwrap();
                             frame.known_this_shape.and_then(|sh_id| {
                                 if ins.a < 64 && (frame.this_regs_mask & (1u64 << ins.a)) != 0 {
-                                    let atom = callee_ch.prop_ics.get(ins.b as usize)?.atom;
+                                    let atom = callee_ch.prop_ic_atom_opt(ins.b as usize)?;
                                     let kind = bb_cse::resolve_unconditional_shape_prop(
                                         self.vm, sh_id, atom,
                                     )?;
@@ -3258,7 +3258,7 @@ impl<'a> LoopEmitter<'a> {
                     let gic = site
                         .fused_get_prop_ic_idx
                         .expect("getter site must have prop_ic_idx");
-                    let atom = self.active_chunk().prop_ics[gic as usize].atom;
+                    let atom = self.active_chunk().prop_ic_atom(gic as usize);
                     let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
                     self.load_reg_raw(Reg::Rsi, shifted_arg_base);
                     if self.may_be_u48(shifted_arg_base) {
@@ -3298,7 +3298,7 @@ impl<'a> LoopEmitter<'a> {
 
                 if let (Some(gpc), Some(gic)) = (site.fused_get_prop_pc, site.fused_get_prop_ic_idx)
                 {
-                    let atom = self.active_chunk().prop_ics[gic as usize].atom;
+                    let atom = self.active_chunk().prop_ic_atom(gic as usize);
                     let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
                     self.load_reg_raw(Reg::Rsi, shifted_arg_base);
                     if self.may_be_u48(shifted_arg_base) {

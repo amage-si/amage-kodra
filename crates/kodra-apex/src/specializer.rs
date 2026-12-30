@@ -652,7 +652,7 @@ fn probe_eval_safe_frame<'a>(
                     return None;
                 };
                 let oid = ov.as_obj_id()?;
-                let atom = ch.prop_ics.get(ins.b as usize)?.atom;
+                let atom = ch.prop_ic_atom_opt(ins.b as usize)?;
                 let obj = *vm.heap.objects.get(oid as usize)?;
                 if matches!(obj.kind, ObjKind::Proxy | ObjKind::ModuleNamespace)
                     || vm.heap.accessors.contains_key(&(oid, atom))
@@ -2409,11 +2409,9 @@ impl<'a> Specializer<'a> {
                         return Err("too_many_literal_props");
                     }
                     let keys = self.vm.program.chunks[chunk_idx as usize]
-                        .obj_sites
-                        .get(site_idx)
+                        .obj_site_keys_opt(site_idx)
                         .ok_or("bad_obj_site")?
-                        .keys
-                        .clone();
+                        .to_vec();
                     if keys.len() != count {
                         return Err("obj_site_len_mismatch");
                     }
@@ -2463,26 +2461,20 @@ impl<'a> Specializer<'a> {
                 }
                 Op::GetProp => {
                     let atom = self.vm.program.chunks[chunk_idx as usize]
-                        .prop_ics
-                        .get(ins.b as usize)
-                        .ok_or("bad_prop_ic")?
-                        .atom;
+                        .prop_ic_atom_opt(ins.b as usize)
+                        .ok_or("bad_prop_ic")?;
                     regs[ins.dst as usize] = self.eval_get_prop(regs[ins.a as usize], atom)?;
                 }
                 Op::SetProp => {
                     let atom = self.vm.program.chunks[chunk_idx as usize]
-                        .prop_ics
-                        .get(ins.b as usize)
-                        .ok_or("bad_prop_ic")?
-                        .atom;
+                        .prop_ic_atom_opt(ins.b as usize)
+                        .ok_or("bad_prop_ic")?;
                     self.eval_set_prop(regs[ins.dst as usize], atom, regs[ins.a as usize], true)?;
                 }
                 Op::DefineProp => {
                     let atom = self.vm.program.chunks[chunk_idx as usize]
-                        .prop_ics
-                        .get(ins.b as usize)
-                        .ok_or("bad_prop_ic")?
-                        .atom;
+                        .prop_ic_atom_opt(ins.b as usize)
+                        .ok_or("bad_prop_ic")?;
                     self.eval_set_prop(regs[ins.dst as usize], atom, regs[ins.a as usize], false)?;
                 }
                 Op::GetElem => {
@@ -2524,7 +2516,8 @@ impl<'a> Specializer<'a> {
                     }
                 }
                 Op::CreateClosure => {
-                    let target_chunk = ins.get_u32();
+                    let target_chunk = self.vm.program.chunks[chunk_idx as usize]
+                        .resolve_closure_chunk(ins.get_u32());
                     let uv_descs = self
                         .vm
                         .program
@@ -6125,9 +6118,7 @@ impl<'a> Specializer<'a> {
                         return Ok(None);
                     };
                     let Some(atom) = self.vm.program.chunks[cb_chunk as usize]
-                        .prop_ics
-                        .get(ins.b as usize)
-                        .map(|ic| ic.atom)
+                        .prop_ic_atom_opt(ins.b as usize)
                     else {
                         return Ok(None);
                     };

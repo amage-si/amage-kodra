@@ -344,7 +344,7 @@ impl<'a> LoopEmitter<'a> {
                             return ElemKeyHint::StrFirst;
                         }
                         Op::GetProp => {
-                            key_prop_atom = ch.prop_ics.get(ins.b as usize).map(|ic| ic.atom);
+                            key_prop_atom = ch.prop_ic_atom_opt(ins.b as usize);
                             break;
                         }
                         _ => return ElemKeyHint::IntFirst,

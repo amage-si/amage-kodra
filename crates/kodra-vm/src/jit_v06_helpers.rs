@@ -443,7 +443,7 @@ pub extern "C" fn jit_delete_prop(
     let vm = unsafe { &mut *vm };
     let (atom, is_strict) = {
         let ch = &vm.program.chunks[chunk_idx as usize];
-        (ch.prop_ics[ic_idx as usize].atom, ch.is_strict)
+        (ch.prop_ic_atom(ic_idx as usize), ch.is_strict)
     };
     let res = vm.exec_delete_prop(Value::from_bits(obj_bits), atom);
     vm.sync_jit_ptrs();
@@ -599,7 +599,7 @@ pub extern "C" fn jit_define_method(
     flags: u32,
 ) -> u64 {
     let vm = unsafe { &mut *vm };
-    let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+    let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
     if let Some(oid) = Value::from_bits(target_bits).as_obj_id() {
         let res = vm.define_method_on_obj(oid, atom, None, Value::from_bits(func_bits), flags as u8);
         vm.sync_jit_ptrs();

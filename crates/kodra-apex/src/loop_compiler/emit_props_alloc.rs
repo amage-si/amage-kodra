@@ -157,15 +157,13 @@
             let cur_cidx = self.active_chunk_idx() as u32;
             let site_inline_ok = count <= INLINE_SLOTS
                 && cur_ch
-                    .obj_sites
-                    .get(site_idx)
-                    .is_some_and(|s| s.keys.len() == count);
+                    .obj_site_keys_opt(site_idx)
+                    .is_some_and(|keys| keys.len() == count);
             if site_inline_ok {
                 let pre_shape = cur_ch
-                    .obj_sites
-                    .get(site_idx)
-                    .and_then(|site| {
-                        let sid = site.cached_shape_id;
+                    .obj_site_keys_opt(site_idx)
+                    .and_then(|keys| {
+                        let sid = cur_ch.obj_site_cached_shape(site_idx);
                         if sid == u32::MAX {
                             return None;
                         }
@@ -176,7 +174,7 @@
                         {
                             return None;
                         }
-                        for (i, &k) in site.keys.iter().enumerate() {
+                        for (i, &k) in keys.iter().enumerate() {
                             if sh.lookup(k) != Some(i as u16) {
                                 return None;
                             }
@@ -308,7 +306,7 @@
             let cell_ptr = (cell_ref as *mut LoopPropIcCell) as usize;
             self.prop_arena_idx += 1;
 
-            let prop_ic = self.active_chunk().prop_ics[ic_idx as usize];
+            let prop_ic = self.active_chunk().prop_ic_or_empty(ic_idx as usize);
             let atom = prop_ic.atom;
             let is_special_prop = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
             let cse_op = self.active_cse_op(pc);
@@ -1408,7 +1406,7 @@
             let cell_ptr = (cell_ref as *mut LoopSetPropIcCell) as usize;
             self.set_arena_idx += 1;
 
-            let prop_ic = self.active_chunk().prop_ics[ic_idx as usize];
+            let prop_ic = self.active_chunk().prop_ic_or_empty(ic_idx as usize);
             let atom = prop_ic.atom;
             #[derive(Clone, Copy)]
             enum SetCseFast {

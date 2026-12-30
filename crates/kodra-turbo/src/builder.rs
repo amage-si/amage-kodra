@@ -100,10 +100,11 @@ impl RegSet256 {
 /// Extract bytecode registers read and written by one bytecode instruction, including implicit
 /// local-variable captures of `BcOp::CreateClosure` so FrontierCut deopt snapshots preserve every
 /// local variable captured by a cold closure!
-fn bc_reads_writes_vm(vm: &Vm, ins: Instr, reads: &mut Vec<u16>, writes: &mut Vec<u16>) {
+fn bc_reads_writes_vm(vm: &Vm, ch: &Chunk, ins: Instr, reads: &mut Vec<u16>, writes: &mut Vec<u16>) {
     bc_reads_writes(ins, reads, writes);
     if ins.op == BcOp::CreateClosure {
-        if let Some(tch) = vm.program.chunks.get(ins.get_u32() as usize) {
+        let target = ch.resolve_closure_chunk(ins.get_u32()) as usize;
+        if let Some(tch) = vm.program.chunks.get(target) {
             for u in &tch.upvalues {
                 if u.is_local {
                     reads.push(u.index);
@@ -395,11 +396,11 @@ fn is_hard_unsupported_op(op: BcOp) -> bool {
 
 /// Returns `true` iff `ins` is a `BcOp::CreateClosure` whose target captures local variables
 /// (or parent upvalues inside an inlined upvalue callee) and therefore cannot run inline in Tier-3.
-fn is_unsupported_local_closure(vm: &Vm, callee_has_uvs: bool, ins: Instr) -> bool {
+fn is_unsupported_local_closure(vm: &Vm, ch: &Chunk, callee_has_uvs: bool, ins: Instr) -> bool {
     if ins.op != BcOp::CreateClosure {
         return false;
     }
-    let target = ins.get_u32() as usize;
+    let target = ch.resolve_closure_chunk(ins.get_u32()) as usize;
     !vm.program.chunks.get(target).is_some_and(|tch| {
         if callee_has_uvs {
             tch.upvalues.is_empty()
@@ -765,8 +766,9 @@ fn try_unroll_const_for_of(ch: &Chunk, arr_param: usize, arr_len: usize) -> Opti
     }
 
     let mut out = ch.clone();
-    out.code = new_code;
-    out.max_regs = ch.max_regs + 1;
+    let shared = std::sync::Arc::make_mut(&mut out.shared);
+    shared.code = new_code.into_boxed_slice();
+    shared.max_regs = ch.max_regs + 1;
     Some(out)
 }
 
@@ -816,7 +818,7 @@ fn compute_handler_frontier_cuts(
                     }
                     cut_bb[bi] = true;
                 }
-                BcOp::CreateClosure if is_unsupported_local_closure(vm, callee_has_uvs, ins) => {
+                BcOp::CreateClosure if is_unsupported_local_closure(vm, ch, callee_has_uvs, ins) => {
                     any_cut = true;
                     if bi == 0 || cfg.is_loop_header[bi] {
                         return None;
@@ -936,7 +938,7 @@ pub fn is_chunk_eligible(vm: &Vm, chunk_idx: usize) -> Result<(), &'static str> 
         }
         // `CreateClosure` supports 0-upvalue & parent-upvalue closures inline, and cold non-entry
         // local-capturing closures via FrontierCut on first compile!
-        if is_unsupported_local_closure(vm, false, ins) {
+        if is_unsupported_local_closure(vm, ch, false, ins) {
             if is_recompile {
                 return Err("unsupported_local_closure");
             }
@@ -1068,7 +1070,7 @@ fn analyze_bc_cfg(vm: &Vm, ch: &Chunk) -> BcCfg {
         let mut def = RegSet256::default();
         let mut ruse = RegSet256::default();
         for pc in leaders[bi]..block_ends[bi] {
-            bc_reads_writes_vm(vm, ch.code[pc], &mut rbuf, &mut wbuf);
+            bc_reads_writes_vm(vm, ch, ch.code[pc], &mut rbuf, &mut wbuf);
             for &r in &rbuf {
                 let i = r as usize;
                 if i < 256 && (def.0[i >> 6] & (1u64 << (i & 63))) == 0 {
@@ -1125,7 +1127,7 @@ fn live_before_pc(vm: &Vm, ch: &Chunk, cfg: &BcCfg, bc_bb: usize, target_pc: usi
     let mut rbuf = Vec::with_capacity(8);
     let mut wbuf = Vec::with_capacity(4);
     for pc in (target_pc..cfg.block_ends[bc_bb]).rev() {
-        bc_reads_writes_vm(vm, ch.code[pc], &mut rbuf, &mut wbuf);
+        bc_reads_writes_vm(vm, ch, ch.code[pc], &mut rbuf, &mut wbuf);
         for &w in &wbuf {
             live.remove(w);
         }
@@ -3548,7 +3550,7 @@ impl<'a> SsaBuilder<'a> {
                     let obj_vreg = ins.a;
                     let obj_val = env.vregs[obj_vreg as usize];
                     let ic_idx = ins.b;
-                    let ic = ch.prop_ics.get(ic_idx as usize).copied();
+                    let ic = ch.prop_ic_or_empty_opt(ic_idx as usize);
 
                     // Case 0: Already proven shape on `obj_val` along this path!
                     // Soundness: never emit a new `GuardObjPtr` or `GuardProtoEpoch` if we are
@@ -3739,10 +3741,7 @@ impl<'a> SsaBuilder<'a> {
                                 for _ in 0..2 {
                                     for &ci in &ch.code[..pc] {
                                         if ci.op == BcOp::NewObjectLiteral && ci.dst == src_reg {
-                                            let sh = ch
-                                                .obj_sites
-                                                .get(ci.a as usize)
-                                                .map_or(u32::MAX, |s| s.cached_shape_id);
+                                            let sh = ch.obj_site_cached_shape(ci.a as usize);
                                             if sh != u32::MAX {
                                                 return Some(sh);
                                             }
@@ -4190,7 +4189,7 @@ impl<'a> SsaBuilder<'a> {
                     let val = env.vregs[ins.a as usize];
                     self.fresh_plain_objs.remove(&val);
                     let ic_idx = ins.b;
-                    let ic = ch.prop_ics.get(ic_idx as usize).copied();
+                    let ic = ch.prop_ic_or_empty_opt(ic_idx as usize);
                     let Some(ic) = ic else {
                         return Err("missing_set_prop_ic");
                     };
@@ -4795,10 +4794,9 @@ impl<'a> SsaBuilder<'a> {
                     let site_idx = ins.a;
                     let count = ins.flags as usize;
                     let shape_id = ch
-                        .obj_sites
-                        .get(site_idx as usize)
-                        .and_then(|s| {
-                            let sid = s.cached_shape_id;
+                        .obj_site_keys_opt(site_idx as usize)
+                        .and_then(|keys| {
+                            let sid = ch.obj_site_cached_shape(site_idx as usize);
                             if sid == u32::MAX || (sid as usize) >= self.vm.heap.shapes.shapes.len() {
                                 return None;
                             }
@@ -4807,11 +4805,11 @@ impl<'a> SsaBuilder<'a> {
                                 || sh.has_non_default_attrs()
                                 || sh.proto != self.vm.heap.object_proto
                                 || sh.prop_order.len() != count
-                                || s.keys.len() != count
+                                || keys.len() != count
                             {
                                 return None;
                             }
-                            for (i, &k) in s.keys.iter().enumerate() {
+                            for (i, &k) in keys.iter().enumerate() {
                                 if sh.lookup(k) != Some(i as u16) {
                                     return None;
                                 }
@@ -4901,7 +4899,7 @@ impl<'a> SsaBuilder<'a> {
                     }
                 }
                 BcOp::DefineProp => {
-                    let Some(ic) = ch.prop_ics.get(ins.b as usize) else {
+                    let Some(atom) = ch.prop_ic_atom_opt(ins.b as usize) else {
                         return Err("missing_define_prop_ic");
                     };
                     let obj = env.vregs[ins.dst as usize];
@@ -4918,7 +4916,7 @@ impl<'a> SsaBuilder<'a> {
                         Op::DefinePropGeneric {
                             obj,
                             val,
-                            atom: ic.atom,
+                            atom,
                         },
                         pc_u32,
                     );
@@ -4969,7 +4967,7 @@ impl<'a> SsaBuilder<'a> {
                     env.linked_get_prop.remove(&ins.dst);
                 }
                 BcOp::CreateClosure => {
-                    let target_chunk = ins.get_u32();
+                    let target_chunk = ch.resolve_closure_chunk(ins.get_u32());
                     let (_, v) = self
                         .func
                         .push_inst(cur_bb, Op::CreateClosure { target_chunk }, pc_u32);
@@ -6768,7 +6766,7 @@ impl<'a> SsaBuilder<'a> {
                 has_cut_op = true;
                 continue;
             }
-            if is_unsupported_local_closure(self.vm, has_uvs, ci) {
+            if is_unsupported_local_closure(self.vm, callee_ch, has_uvs, ci) {
                 has_cut_op = true;
                 continue;
             }
@@ -8125,9 +8123,8 @@ fn vreg_used_as_string(vm: &Vm, ch: &kodra_bytecode::Chunk, reg: u16) -> bool {
                 if obj < aliases.len()
                     && aliases[obj]
                     && ch
-                        .prop_ics
-                        .get(i.b as usize)
-                        .is_some_and(|ic| is_string_only_method(vm.interner.resolve(ic.atom)))
+                        .prop_ic_atom_opt(i.b as usize)
+                        .is_some_and(|atom| is_string_only_method(vm.interner.resolve(atom)))
                 {
                     return true;
                 }

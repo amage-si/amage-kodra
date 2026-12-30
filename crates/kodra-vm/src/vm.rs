@@ -2920,7 +2920,7 @@ impl Vm {
         }
         if ops <= 40 {
             if profile == JIT_PROF_HOT_HELPER {
-                if ops <= 28 && ch.prop_ics.is_empty() && ch.upvalues.is_empty() {
+                if ops <= 28 && ch.prop_ic_count() == 0 && ch.upvalues.is_empty() {
                     return 128;
                 }
                 return 2048;
@@ -3029,7 +3029,7 @@ impl Vm {
                     hot_count: eff_hot,
                     tier,
                     bytecode_len: ch.code.len(),
-                    prop_ic_count: ch.prop_ics.len(),
+                    prop_ic_count: ch.prop_ic_count(),
                     megamorphic_ics,
                     has_type_hints: ch.type_hints.is_some(),
                 })
@@ -3087,6 +3087,7 @@ impl Vm {
             return self.jit_entries.get(chunk_idx).copied().flatten();
         }
         // Tier-2 (`JIT_TIER_OPT`) -> Tier-3 (`JIT_TIER_TURBO`) steady-state upgrade!
+        self.program.chunks[chunk_idx].ensure_ics();
         if cur_tier == JIT_TIER_OPT {
             let mut backend = self.jit.take()?;
             self.jit_stats.compile_attempts += 1;
@@ -4762,16 +4763,12 @@ impl Vm {
     pub fn run_program(&mut self, compiled: CompiledProgram) -> Result<Value, RuntimeError> {
         let base_chunk = self.program.chunks.len();
         let added = compiled.chunks.len();
-        // Remap chunk indices inside CreateClosure instructions if running multiple scripts in one VM
+        // Offset chunk-local `CreateClosure` indices via `chunk_base` so `Arc<ChunkCode>` stays immutable!
         let mut chunks = compiled.chunks;
         if base_chunk > 0 {
+            let base = base_chunk as u32;
             for ch in &mut chunks {
-                for ins in &mut ch.code {
-                    if ins.op == Op::CreateClosure {
-                        let old = ins.get_u32();
-                        ins.set_u32(old + base_chunk as u32);
-                    }
-                }
+                ch.chunk_base = ch.chunk_base.wrapping_add(base);
             }
         }
         self.program.chunks.extend(chunks);
@@ -5813,6 +5810,7 @@ impl Vm {
         ic_idx: usize,
         op_pc: u32,
     ) -> Result<Value, Value> {
+        self.program.chunks[chunk_idx].ensure_ics();
         let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
         if let Some(oid) = obj_val.as_obj_id() {
             let obj_kind = self.heap.objects[oid as usize].kind;
@@ -6646,6 +6644,7 @@ impl Vm {
             .chunks
             .get(chunk_idx)
             .is_some_and(|c| c.is_strict);
+        self.program.chunks[chunk_idx].ensure_ics();
         let Some(oid) = obj_val.as_obj_id() else {
             if op_pc != PC_UNKNOWN {
                 self.set_top_frame_pc(op_pc);
@@ -8809,9 +8808,9 @@ impl Vm {
                 JIT_PROF_HOT_HELPER
             } else if has_create_closure {
                 JIT_PROF_DEFERRED_HELPER_16
-            } else if code.len() > 64 && (ch.prop_ics.len() >= 6 || has_call_op) {
+            } else if code.len() > 64 && (ch.prop_ic_count() >= 6 || has_call_op) {
                 JIT_PROF_DEFERRED_HELPER_32
-            } else if code.len() > 28 && has_call_op && ch.prop_ics.len() >= 3 {
+            } else if code.len() > 28 && has_call_op && ch.prop_ic_count() >= 3 {
                 JIT_PROF_DEFERRED_HELPER_16
             } else if ch.param_count == 0 && has_call_op {
                 JIT_PROF_DEFERRED_HELPER_8
@@ -8908,7 +8907,7 @@ impl Vm {
 
             if is_orchestrator {
                 JIT_PROF_DEFERRED_LOOP
-            } else if ch.prop_ics.is_empty() && ch.kind == ChunkKind::Function {
+            } else if ch.prop_ic_count() == 0 && ch.kind == ChunkKind::Function {
                 JIT_PROF_IMMEDIATE_LOOP
             } else {
                 JIT_PROF_COMPUTE_LOOP
@@ -9081,6 +9080,7 @@ impl Vm {
         if ch.skip_jit || ch.is_generator || ch.is_async {
             return None;
         }
+        self.program.chunks[chunk_idx].ensure_ics();
         let mut backend = self.jit.take()?;
         if is_derived_ctor && !backend.supports_baseline() {
             self.jit = Some(backend);
@@ -9793,6 +9793,7 @@ impl Vm {
                 return None;
             }
             self.jit_osr_attempted[chunk_idx] = true;
+            self.program.chunks[chunk_idx].ensure_ics();
             let mut backend = self.jit.take()?;
             let t0 = Instant::now();
             let compiled = backend.compile_chunk_osr(self, chunk_idx, target_pc);
@@ -10177,6 +10178,7 @@ impl Vm {
         let frame_idx = self.active_frames.len() - 1;
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         let mut cached_arguments: Option<u32> = initial_arguments;
+        self.program.chunks[chunk_idx].ensure_ics();
         // SAFETY: `Chunk.code` is immutable and append-only in `self.program.chunks`; its
         // heap buffer never moves or frees for the lifetime of `Vm`, even if `eval()` appends new chunks.
         let code_ptr: *const Instr = self.program.chunks[chunk_idx].code.as_ptr();
@@ -12055,7 +12057,8 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = val;
                 }
                 Op::CreateClosure => {
-                    let target_chunk = ins.get_u32() as usize;
+                    let target_chunk = self.program.chunks[chunk_idx]
+                        .resolve_closure_chunk(ins.get_u32()) as usize;
                     let obj_id = self.exec_create_closure(target_chunk, base, cid);
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(obj_id);
                 }
@@ -12785,9 +12788,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn resolve_obj_literal_shape(&mut self, chunk_idx: usize, site_idx: usize) -> u32 {
-        let keys = self.program.chunks[chunk_idx].obj_sites[site_idx].keys.clone();
-        let shape = self.heap.shapes.shape_for_keys(self.heap.object_proto, &keys);
-        self.program.chunks[chunk_idx].obj_sites[site_idx].cached_shape_id = shape;
+        let shape = {
+            let keys = &self.program.chunks[chunk_idx].shared.obj_site_keys[site_idx];
+            self.heap.shapes.shape_for_keys(self.heap.object_proto, keys)
+        };
+        self.program.chunks[chunk_idx].set_obj_site_cached_shape(site_idx, shape);
         shape
     }
 
@@ -16319,6 +16324,7 @@ impl Vm {
         if !(fast_ready || self.gen_warmup_child_cold(child_oid, child_gid)) {
             return None;
         }
+        self.program.chunks[child_chunk].ensure_ics();
         let (child_code_ptr, child_ics_ptr, child_sites_ptr) = {
             let ch = unsafe { self.program.chunks.get_unchecked(child_chunk) };
             (
@@ -16405,6 +16411,7 @@ impl Vm {
                 }
                 self.jit_gen_attempted[chunk_idx] = true;
                 self.jit_stats.compile_attempts += 1;
+                self.program.chunks[chunk_idx].ensure_ics();
                 let mut backend = self.jit.take()?;
                 let t0 = Instant::now();
                 let compiled = backend.compile_chunk_generator(self, chunk_idx);
@@ -16780,6 +16787,7 @@ impl Vm {
                 }
                 self.jit_gen_attempted[chunk_idx] = true;
                 self.jit_stats.compile_attempts += 1;
+                self.program.chunks[chunk_idx].ensure_ics();
                 let mut backend = self.jit.take()?;
                 let t0 = std::time::Instant::now();
                 let compiled = backend.compile_chunk_generator(self, chunk_idx);
@@ -17129,6 +17137,7 @@ impl Vm {
             }
             (root_gen_oid, root_gid, g.chunk_idx as usize, g.pc, rptr)
         };
+        self.program.chunks[cur_chunk_idx].ensure_ics();
         let (mut code_ptr, mut prop_ics_ptr, mut obj_sites_ptr) = {
             let ch = unsafe { self.program.chunks.get_unchecked(cur_chunk_idx) };
             (
@@ -21578,11 +21587,13 @@ pub mod jit_helpers {
         count: u32,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
-        let mut shape = vm.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].cached_shape_id;
+        let mut shape = vm.program.chunks[chunk_idx as usize].obj_site_cached_shape(site_idx as usize);
         if shape == u32::MAX {
-            let keys = vm.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].keys.clone();
-            shape = vm.heap.shapes.shape_for_keys(vm.heap.object_proto, &keys);
-            vm.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].cached_shape_id = shape;
+            shape = {
+                let keys = &vm.program.chunks[chunk_idx as usize].shared.obj_site_keys[site_idx as usize];
+                vm.heap.shapes.shape_for_keys(vm.heap.object_proto, keys)
+            };
+            vm.program.chunks[chunk_idx as usize].set_obj_site_cached_shape(site_idx as usize, shape);
         }
         let slice = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count as usize) };
         let id = vm.heap.alloc_literal_obj(shape, slice);
@@ -22541,9 +22552,7 @@ pub mod jit_helpers {
                     vm.program
                         .chunks
                         .get_unchecked(chunk_idx as usize)
-                        .prop_ics
-                        .get_unchecked(ic_idx as usize)
-                        .atom
+                        .prop_ic_atom(ic_idx as usize)
                 };
                 let key_val = vm.atom_to_str_val(atom);
                 let res = crate::proxy_reflect::proxy_get_normalized(vm, oid, key_val, obj_val);
@@ -22592,9 +22601,7 @@ pub mod jit_helpers {
                     vm.program
                         .chunks
                         .get_unchecked(chunk_idx as usize)
-                        .prop_ics
-                        .get_unchecked(ic_idx as usize)
-                        .atom
+                        .prop_ic_atom(ic_idx as usize)
                 };
                 let key_val = vm.atom_to_str_val(atom);
                 let res =
@@ -25742,10 +25749,10 @@ impl Vm {
             if ins.op != Op::GetProp {
                 continue;
             }
-            let Some(ic) = target_ch.prop_ics.get(ins.b as usize) else {
+            let Some(atom) = target_ch.prop_ic_atom_opt(ins.b as usize) else {
                 continue;
             };
-            if ic.atom != stringify_atom {
+            if atom != stringify_atom {
                 continue;
             }
             // Every `.stringify` load in `target_ch` must feed a `CallThis` whose return value
@@ -26226,7 +26233,6 @@ fn _use_map_hash(h: &Heap, v: Value) -> u64 {
 #[cfg(test)]
 mod vm_core_tests {
     use super::*;
-    use kodra_bytecode::Chunk;
 
     fn eval_str(src: &str) -> String {
         let mut vm = Vm::new();
@@ -26277,7 +26283,7 @@ mod vm_core_tests {
         vm.eval("Symbol.iterator = Symbol('Symbol.iterator');").unwrap();
 
         // Build a function chunk that executes Op::LoadArguments twice (testing identity)
-        let mut chunk = Chunk::new(Some(vm.interner.intern("argFn")));
+        let mut chunk = kodra_bytecode::ChunkBuilder::new(Some(vm.interner.intern("argFn")));
         chunk.param_count = 1;
         chunk.max_regs = 4;
         chunk.uses_arguments = true;
@@ -26285,11 +26291,12 @@ mod vm_core_tests {
         chunk.code.push(Instr::new(Op::LoadArguments, 1, 0, 0));
         chunk.code.push(Instr::new(Op::LoadArguments, 2, 0, 0));
         chunk.code.push(Instr::new(Op::StrictEq, 3, 1, 2));
-        let ic_same = chunk.prop_ics.len() as u16;
+        let ic_same = chunk.prop_ic_atoms.len() as u16;
         let same_atom = vm.interner.intern("sameRef");
-        chunk.prop_ics.push(PropIc::new(same_atom));
+        chunk.prop_ic_atoms.push(same_atom);
         chunk.code.push(Instr::new(Op::SetProp, 1, 3, ic_same));
         chunk.code.push(Instr::new(Op::Return, 0, 1, 0));
+        let chunk = chunk.finish();
 
         let cidx = vm.program.chunks.len() as u32;
         vm.program.chunks.push(chunk);
@@ -26694,12 +26701,12 @@ mod vm_core_tests {
         // (waits for IC warmup on call #1 instead of immediate pre-call JIT, triggering OSR at backedge 256).
         // regs: r0 = n, r1 = acc, r2 = i, r3 = this, r4 = tmp
         let make_loop_chunk = |vm: &mut Vm| -> (usize, u32) {
-            let mut ch = Chunk::new(Some(vm.interner.intern("sumWithThis")));
+            let mut ch = kodra_bytecode::ChunkBuilder::new(Some(vm.interner.intern("sumWithThis")));
             ch.param_count = 1;
             ch.max_regs = 5;
             ch.is_strict = true;
             let dummy_atom = vm.interner.intern("bias");
-            ch.prop_ics.push(PropIc::new(dummy_atom));
+            ch.prop_ic_atoms.push(dummy_atom);
             ch.code.push(Instr::new(Op::LoadInt, 1, 0, 0)); // 0: acc = 0
             ch.code.push(Instr::new(Op::LoadInt, 2, 0, 0)); // 1: i = 0
             ch.code.push(Instr::new(Op::LtJumpFalse, 2, 0, 6)); // 2: if !(i < n) goto 6
@@ -26710,7 +26717,7 @@ mod vm_core_tests {
             ch.code.push(Instr::new(Op::Add, 1, 1, 3)); // 7: acc = acc + this
             ch.code.push(Instr::new(Op::Return, 0, 1, 0)); // 8: return acc
             let cidx = vm.program.chunks.len();
-            vm.program.chunks.push(ch);
+            vm.program.chunks.push(ch.finish());
             vm.jit_entries.push(None);
             vm.jit_fn1_entries.push(None);
             vm.jit_cmp2_entries.push(None);
@@ -26970,10 +26977,10 @@ mod vm_core_tests {
 
     #[test]
     fn smart_tier_counter_and_profile_hot_chunks_accounting() {
-        use kodra_bytecode::{Chunk, ChunkTypeHints, TsTypeHint};
+        use kodra_bytecode::{Chunk, ChunkBuilder, ChunkTypeHints, TsTypeHint};
 
         let make_chunk = |ops: usize, with_hints: bool| -> Chunk {
-            let mut ch = Chunk::new(None);
+            let mut ch = ChunkBuilder::new(None);
             ch.code.resize(ops, Instr::new(Op::LoadUndefined, 0, 0, 0));
             if with_hints {
                 ch.type_hints = Some(Box::new(ChunkTypeHints {
@@ -26982,7 +26989,7 @@ mod vm_core_tests {
                     this_fields: Vec::new(),
                 }));
             }
-            ch
+            ch.finish()
         };
 
         // TS-hinted chunks promote rapidly during warmup (24)

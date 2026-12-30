@@ -567,13 +567,14 @@ fn compile_and_instantiate_js_impl<T: HasVm>(
         // stays synchronized with `vm.program.chunks`.
         let mut stub_prog = compiled.clone();
         if let Some(script_chunk) = stub_prog.chunks.first_mut() {
-            script_chunk.code.clear();
-            script_chunk.code.push(kodra_bytecode::Instr::new(
+            let shared = std::sync::Arc::make_mut(&mut script_chunk.shared);
+            shared.code = vec![kodra_bytecode::Instr::new(
                 kodra_bytecode::Op::ReturnUndefined,
                 0,
                 0,
                 0,
-            ));
+            )]
+            .into_boxed_slice();
         }
         vm.run_program(stub_prog)?;
     }
@@ -1284,7 +1285,7 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
         "define_prop",
         |mut caller: Caller<'_, T>, obj: i64, val: i64, chunk_idx: i32, ic_idx: i32| {
             let vm = caller.data_mut().vm_mut();
-            let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+            let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
             if let Some(oid) = Value::from_bits(obj as u64).as_obj_id() {
                 if !vm.heap.accessors.is_empty() && vm.heap.remove_accessor(oid, atom).is_some() {
                     vm.heap.maybe_clear_obj_accessor(oid);
@@ -1306,7 +1307,7 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
          ic_idx: i32,
          flags: i32| {
             let vm = caller.data_mut().vm_mut();
-            let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+            let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
             let func_val = Value::from_bits(func as u64);
             if let Some(oid) = Value::from_bits(target as u64).as_obj_id() {
                 if let Some(foid) = func_val.as_obj_id() {
@@ -1358,7 +1359,7 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
         "delete_prop",
         |mut caller: Caller<'_, T>, obj: i64, chunk_idx: i32, ic_idx: i32| -> i64 {
             let vm = caller.data_mut().vm_mut();
-            let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+            let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
             let ok = if let Some(oid) = Value::from_bits(obj as u64).as_obj_id() {
                 let o = vm.heap.objects[oid as usize];
                 if atom == atoms::LENGTH && o.kind == ObjKind::Array {
@@ -1510,11 +1511,13 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
             check_vm_sandbox_alloc(vm, 64 + vals.as_slice().len() * 8)?;
             let cidx = chunk_idx as usize;
             let sidx = site_idx as usize;
-            let mut shape = vm.program.chunks[cidx].obj_sites[sidx].cached_shape_id;
+            let mut shape = vm.program.chunks[cidx].obj_site_cached_shape(sidx);
             if shape == u32::MAX {
-                let keys = vm.program.chunks[cidx].obj_sites[sidx].keys.clone();
-                shape = vm.heap.shapes.shape_for_keys(vm.heap.object_proto, &keys);
-                vm.program.chunks[cidx].obj_sites[sidx].cached_shape_id = shape;
+                shape = {
+                    let keys = &vm.program.chunks[cidx].shared.obj_site_keys[sidx];
+                    vm.heap.shapes.shape_for_keys(vm.heap.object_proto, keys)
+                };
+                vm.program.chunks[cidx].set_obj_site_cached_shape(sidx, shape);
             }
             let id = vm.heap.alloc_literal_obj(shape, vals.as_slice());
             Ok(Value::from_obj_id(id).bits() as i64)

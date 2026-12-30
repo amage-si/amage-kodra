@@ -286,7 +286,7 @@ fn fallback_interp_chunks(vm: &Vm, top_n: usize) -> Vec<ChunkProfileEntry> {
                     hot_count: ch.hot_count,
                     tier: JIT_TIER_NONE,
                     bytecode_len: ch.code.len(),
-                    prop_ic_count: ch.prop_ics.len(),
+                    prop_ic_count: ch.prop_ic_count(),
                     megamorphic_ics,
                     has_type_hints: ch.type_hints.is_some(),
                 },

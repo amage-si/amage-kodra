@@ -1918,11 +1918,11 @@ fn load_graph_dfs(
     compiled.set_source_id(source_id);
     if let Some(c0) = compiled.chunks.get_mut(0) {
         c0.kind = ChunkKind::ModuleFactory;
-        c0.type_hints = None;
+        c0.clear_type_hints();
     }
     if let Some(c1) = compiled.chunks.get_mut(1) {
         c1.kind = ChunkKind::ModuleFactory;
-        c1.type_hints = None;
+        c1.clear_type_hints();
     }
 
     let idx = batch.len();
@@ -2638,7 +2638,7 @@ fn instantiate_module(
                 .chunk_idx as usize;
             if let Some(ch) = vm.program.chunks.get_mut(bc_idx) {
                 ch.kind = ChunkKind::ModuleBody;
-                ch.type_hints = None;
+                ch.clear_type_hints();
             }
         }
         vm.module_state.env_roots.push(thunk_oid);

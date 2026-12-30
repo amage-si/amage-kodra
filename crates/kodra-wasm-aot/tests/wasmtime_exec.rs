@@ -1,5 +1,5 @@
 use kodra_ast::Interner;
-use kodra_bytecode::{Chunk, CompiledProgram, Instr, Op};
+use kodra_bytecode::{CompiledProgram, Instr, Op};
 use kodra_vm::Vm;
 use kodra_wasm_aot::{
     box_bool, box_f64, box_i32, box_null, box_undefined, compile_chunk_to_wasm,
@@ -615,7 +615,7 @@ fn test_irreducible_cfg_automatic_br_table_fallback() {
     //   5: LtJumpFalse r1, r2 -> 7  // if !(acc < limit) return acc
     //   6: Jump -> 1                // Right -> Left
     //   7: Return r1
-    let mut chunk = Chunk::new(None);
+    let mut chunk = kodra_bytecode::ChunkBuilder::new(None);
     chunk.param_count = 3;
     chunk.max_regs = 3;
     chunk.code = vec![
@@ -629,7 +629,7 @@ fn test_irreducible_cfg_automatic_br_table_fallback() {
         Instr::new(Op::Return, 0, 1, 0),
     ];
     let prog = CompiledProgram {
-        chunks: vec![chunk],
+        chunks: vec![chunk.finish()],
     };
 
     let report =

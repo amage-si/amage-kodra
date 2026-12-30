@@ -1959,7 +1959,8 @@ fn emit_dyn_instr(
             ins.local_get(locs.s_i64_a).local_set(dst);
         }
         Op::CreateClosure => {
-            let target_chunk = (op_ins.get_u32() + options.chunk_idx_offset) as i32;
+            let target_chunk =
+                (chunk.resolve_closure_chunk(op_ins.get_u32()) + options.chunk_idx_offset) as i32;
             ins.i32_const(target_chunk)
                 .call(idxs.create_closure.unwrap())
                 .local_set(dst);

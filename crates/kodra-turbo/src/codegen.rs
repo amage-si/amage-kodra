@@ -7341,7 +7341,7 @@ extern "C" fn turbo_get_prop_ic_fill(
     if let Some(oid) = obj_val.as_obj_id() {
         if let Some(&obj) = vm.heap.objects.get(oid as usize) {
             if (obj.flags & FLAG_GC_FREE) == 0 && (obj.kind as u8) < (ObjKind::Proxy as u8) {
-                let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+                let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
                 let name = vm.interner.resolve(atom);
                 let is_virtual = matches!(
                     (obj.kind, name),
@@ -7515,7 +7515,7 @@ extern "C" fn turbo_get_prop_ic_fill(
         }
     } else if obj_val.as_str_id().is_some() {
         // Cache `String.prototype` method/property lookups on primitive `TAG_STR` receivers!
-        let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+        let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
         let name = vm.interner.resolve(atom);
         let is_index_or_length =
             name == "length" || name.as_bytes().first().is_some_and(u8::is_ascii_digit);
@@ -7618,7 +7618,7 @@ extern "C" fn turbo_set_prop_ic_fill(
     let atom = if ic_idx == u16::MAX as u32 {
         kodra_ast::Atom(unsafe { (*ic_ptr).atom_id })
     } else {
-        vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom
+        vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize)
     };
     let res = if ic_idx == u16::MAX as u32 {
         // Constant-string `BcOp::SetElem` lowered to `SetPropGeneric(ic_idx = u16::MAX)`:

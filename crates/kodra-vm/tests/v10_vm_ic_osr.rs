@@ -415,9 +415,9 @@ fn v10_vm_ic_osr_unlock_fast_tier2_and_script_osr() {
 
     // 2. Verify size-proportional Tier-2 counter formula across small/medium/large chunks.
     let make_chunk = |ops: usize| -> Chunk {
-        let mut ch = Chunk::new(None);
+        let mut ch = kodra_bytecode::ChunkBuilder::new(None);
         ch.code = vec![Instr::new(Op::LoadUndefined, 0, 0, 0); ops];
-        ch
+        ch.finish()
     };
     let small_ch = make_chunk(50);
     let c_small = Vm::compute_fast_tier2_counter(&small_ch, 3, 2048);

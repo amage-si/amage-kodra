@@ -12748,7 +12748,7 @@ fn analyze_pure_sort_comparator(vm: &Vm, cb: Value) -> Option<PureSortPlan> {
         return None;
     }
     let code = &chunk.code;
-    let prop_ics = &chunk.prop_ics;
+    let prop_ic_atoms = &chunk.shared.prop_ic_atoms;
 
     // Helper: symbolically execute a straight-line then-branch `[start..end)` that MUST end in
     // `Op::Return` returning `DiffProp(expected_atom, desc)` (with no jumps or side effects).
@@ -12776,7 +12776,7 @@ fn analyze_pure_sort_comparator(vm: &Vm, cb: Value) -> Option<PureSortPlan> {
                     let PureCmpReg::Param(p) = r[ins.a as usize] else {
                         return None;
                     };
-                    let atom = prop_ics.get(ins.b as usize)?.atom;
+                    let atom = *prop_ic_atoms.get(ins.b as usize)?;
                     if atom != expected_atom {
                         return None;
                     }
@@ -12848,7 +12848,7 @@ fn analyze_pure_sort_comparator(vm: &Vm, cb: Value) -> Option<PureSortPlan> {
                 let PureCmpReg::Param(p) = regs[ins.a as usize] else {
                     return None;
                 };
-                let atom = prop_ics.get(ins.b as usize)?.atom;
+                let atom = *prop_ic_atoms.get(ins.b as usize)?;
                 regs[ins.dst as usize] = PureCmpReg::Prop(p, atom);
                 pc += 1;
             }

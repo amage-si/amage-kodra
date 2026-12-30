@@ -1846,9 +1846,8 @@ mod x64_impl {
                         let site_idx = ins.a as usize;
                         if count <= INLINE_SLOTS
                             && ch
-                                .obj_sites
-                                .get(site_idx)
-                                .is_some_and(|s| s.keys.len() == count)
+                                .obj_site_keys_opt(site_idx)
+                                .is_some_and(|keys| keys.len() == count)
                         {
                             c.n_obj_lit += 1;
                         }

@@ -145,7 +145,7 @@ struct DisposeScopeFrame {
 }
 
 struct FnCompiler {
-    chunk: Chunk,
+    chunk: ChunkBuilder,
     locals: Vec<Local>,
     /// 128-bit superset bloom filter of local `Atom`s in `locals` (1-insn miss reject in `resolve_local`/`resolve_upvalue_meta`).
     local_bloom: [u64; 2],
@@ -176,7 +176,7 @@ struct FnCompiler {
 
 impl FnCompiler {
     fn new(name: Option<Atom>, is_script: bool) -> Self {
-        let mut chunk = Chunk::new(name);
+        let mut chunk = ChunkBuilder::new(name);
         chunk.kind = if is_script {
             ChunkKind::Script
         } else {
@@ -321,13 +321,13 @@ impl FnCompiler {
 
     #[inline]
     fn add_prop_ic(&mut self, atom: Atom) -> u16 {
-        let len = self.chunk.prop_ics.len();
+        let len = self.chunk.prop_ic_atoms.len();
         if len >= u16::MAX as usize {
             self.prop_ic_overflow = true;
             return u16::MAX;
         }
         let idx = len as u16;
-        self.chunk.prop_ics.push(PropIc::new(atom));
+        self.chunk.prop_ic_atoms.push(atom);
         idx
     }
 
@@ -547,7 +547,7 @@ pub fn compile_with_hints(
         .with_code(codes::E5002_BYTECODE_LIMIT)
         .with_hint("Split large top-level code into smaller helper functions."));
     }
-    compiler.chunks[0] = main_fn.chunk;
+    compiler.chunks[0] = main_fn.chunk.finish();
     Ok(CompiledProgram {
         chunks: compiler.chunks,
     })
@@ -1954,7 +1954,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        self.chunks[chunk_idx as usize] = finished.chunk;
+        self.chunks[chunk_idx as usize] = finished.chunk.finish();
         Ok(chunk_idx)
     }
 
@@ -4939,11 +4939,11 @@ impl<'a> Compiler<'a> {
                     }
                     self.cur_mut().temp_floor = prev_floor;
                     if !has_dup {
-                        let site_idx = self.cur().chunk.obj_sites.len() as u16;
-                        self.cur_mut().chunk.obj_sites.push(ObjectLiteralSite {
-                            keys,
-                            cached_shape_id: u32::MAX,
-                        });
+                        let site_idx = self.cur().chunk.obj_site_keys.len() as u16;
+                        self.cur_mut()
+                            .chunk
+                            .obj_site_keys
+                            .push(keys.into_boxed_slice());
                         self.cur_mut().emit(Instr::with_flags(
                             Op::NewObjectLiteral,
                             props.len() as u8,

@@ -3868,7 +3868,7 @@ fn resolve_fused_callee_cold(
                         if vm_ref
                             .program
                             .chunks
-                            .get(ins.get_u32() as usize)
+                            .get(ch.resolve_closure_chunk(ins.get_u32()) as usize)
                             .is_some_and(|tch| tch.upvalues.iter().any(|u| u.is_local))
                         {
                             has_cap = true;
@@ -5857,7 +5857,7 @@ pub extern "C" fn baseline_get_prop_fill_ic(
         let hdr = vm_ref.heap.objects[oid as usize];
         if (hdr.kind as u8) < (ObjKind::Proxy as u8) {
             let chunk_idx = (site >> 32) as usize;
-            let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+            let atom = vm_ref.program.chunks[chunk_idx].prop_ic_atom(ic_idx as usize);
             let sh = vm_ref.heap.shapes.get(hdr.shape);
             if sh.may_have_own_accessor(atom) {
                 return res;
@@ -5938,7 +5938,7 @@ pub extern "C" fn baseline_get_prop_fill_ic(
         }
     } else if val.is_str() {
         let chunk_idx = (site >> 32) as usize;
-        let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+        let atom = vm_ref.program.chunks[chunk_idx].prop_ic_atom(ic_idx as usize);
         let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
         if !is_special {
             if let Some((proto_oid, slot)) = resolve_string_proto_slot_clean(vm_ref, atom) {
@@ -6012,7 +6012,7 @@ pub extern "C" fn baseline_set_prop_fill_ic(
         return res;
     }
     let chunk_idx = (site >> 32) as usize;
-    let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+    let atom = vm_ref.program.chunks[chunk_idx].prop_ic_atom(ic_idx as usize);
     if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
         return res;
     }
@@ -6289,29 +6289,31 @@ pub extern "C" fn baseline_resolve_obj_lit_shape(
     if count_u > INLINE_SLOTS {
         return u32::MAX;
     }
-    let Some(site) = vm_ref
+    let Some(keys_len) = vm_ref
         .program
         .chunks
         .get(chunk_idx as usize)
-        .and_then(|c| c.obj_sites.get(site_idx as usize))
+        .and_then(|c| c.obj_site_keys_opt(site_idx as usize))
+        .map(|k| k.len())
     else {
         return u32::MAX;
     };
-    if site.keys.len() != count_u {
+    if keys_len != count_u {
         return u32::MAX;
     }
-    let mut shape = site.cached_shape_id;
+    let mut shape = vm_ref.program.chunks[chunk_idx as usize].obj_site_cached_shape(site_idx as usize);
     if shape == u32::MAX {
-        let keys = site.keys.clone();
-        shape = vm_ref
-            .heap
-            .shapes
-            .shape_for_keys(vm_ref.heap.object_proto, &keys);
-        vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].cached_shape_id =
-            shape;
+        shape = {
+            let keys = &vm_ref.program.chunks[chunk_idx as usize].shared.obj_site_keys[site_idx as usize];
+            vm_ref
+                .heap
+                .shapes
+                .shape_for_keys(vm_ref.heap.object_proto, keys)
+        };
+        vm_ref.program.chunks[chunk_idx as usize].set_obj_site_cached_shape(site_idx as usize, shape);
     }
     let sh = vm_ref.heap.shapes.get(shape);
-    let keys = &vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].keys;
+    let keys = &vm_ref.program.chunks[chunk_idx as usize].shared.obj_site_keys[site_idx as usize];
     if sh.has_own_accessor
         || sh.proto != vm_ref.heap.object_proto
         || sh.prop_order.len() != count_u
@@ -6339,7 +6341,7 @@ pub extern "C" fn baseline_define_prop(
     flags: u32,
 ) -> u64 {
     let vm = unsafe { &mut *vm };
-    let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+    let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
     if let Some(oid) = Value::from_bits(obj).as_obj_id() {
         if flags == 1
             && vm.interner.resolve(atom).starts_with("__kodra_priv_")
@@ -7013,7 +7015,7 @@ pub extern "C" fn baseline_get_super_prop(
     let vm_ref = unsafe { &mut *vm };
     let lookup_val = Value::from_bits(lookup_bits);
     let receiver = Value::from_bits(recv_bits);
-    let atom = vm_ref.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+    let atom = vm_ref.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
     if lookup_val.is_nullish() {
         let prop_name = vm_ref.interner.resolve(atom).to_owned();
         let err = vm_ref.throw_type_error(format!(

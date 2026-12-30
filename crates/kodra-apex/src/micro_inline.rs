@@ -419,12 +419,12 @@ fn is_callee_inlineable_inner(vm: &Vm, chunk_idx: usize, allow_closed_upvalues: 
                 }
             }
             Op::GetProp | Op::SetProp | Op::DefineProp | Op::DeleteProp => {
-                if (ins.b as usize) >= ch.prop_ics.len() {
+                if (ins.b as usize) >= ch.prop_ic_count() {
                     return false;
                 }
             }
             Op::NewObjectLiteral => {
-                if (ins.a as usize) >= ch.obj_sites.len() {
+                if (ins.a as usize) >= ch.obj_site_count() {
                     return false;
                 }
             }
@@ -1067,7 +1067,7 @@ fn find_linked_esm_env_callee(
         pc -= 1;
         let ins = chunk.code[pc];
         if ins.op == Op::GetProp && ins.dst == fn_reg {
-            let atom = chunk.prop_ics.get(ins.b as usize)?.atom;
+            let atom = chunk.prop_ic_atom_opt(ins.b as usize)?;
             found_gp = Some((pc, ins.a, atom));
             break;
         }
@@ -2966,8 +2966,7 @@ fn plan_local_sroa_inner(
             && ins.flags <= MAX_SROA_FIELDS
         {
             let keys = chunk_opt
-                .and_then(|ch| ch.obj_sites.get(ins.a as usize))
-                .map(|s| s.keys.as_slice());
+                .and_then(|ch| ch.obj_site_keys_opt(ins.a as usize));
             allocs.push((
                 pc,
                 ins.dst,
@@ -2987,9 +2986,7 @@ fn plan_local_sroa_inner(
                             detect_callee_return_literal(callee_ch)
                         {
                             let keys = callee_ch
-                                .obj_sites
-                                .get(site_idx as usize)
-                                .map(|s| s.keys.as_slice());
+                                .obj_site_keys_opt(site_idx as usize);
                             allocs.push((
                                 pc,
                                 site.dst,
@@ -3089,19 +3086,19 @@ fn callee_uses_param_only_as_known_props(
         }
         match ins.op {
             Op::GetProp if ins.a == param_idx && ins.dst != param_idx => {
-                let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) else {
+                let Some(atom) = callee_ch.prop_ic_atom_opt(ins.b as usize) else {
                     return false;
                 };
-                if !keys.contains(&ic.atom) {
+                if !keys.contains(&atom) {
                     return false;
                 }
                 saw_use = true;
             }
             Op::SetProp if ins.dst == param_idx && ins.a != param_idx => {
-                let Some(ic) = callee_ch.prop_ics.get(ins.b as usize) else {
+                let Some(atom) = callee_ch.prop_ic_atom_opt(ins.b as usize) else {
                     return false;
                 };
-                if !keys.contains(&ic.atom) {
+                if !keys.contains(&atom) {
                     return false;
                 }
                 saw_use = true;

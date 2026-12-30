@@ -302,7 +302,7 @@
         vm_ref.strings_ptr = vm_ref.heap.strings.as_ptr();
         let val = Value::from_bits(obj);
         let chunk_idx = (site >> 32) as usize;
-        let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+        let atom = vm_ref.program.chunks[chunk_idx].prop_ic_atom(ic_idx as usize);
         let is_special = matches!(atom, atoms::LENGTH | atoms::NAME | atoms::SIZE);
         let cell_opt = if cell_ptr.is_null() {
             None
@@ -615,7 +615,7 @@
             return res;
         }
         let chunk_idx = (site >> 32) as usize;
-        let atom = vm_ref.program.chunks[chunk_idx].prop_ics[ic_idx as usize].atom;
+        let atom = vm_ref.program.chunks[chunk_idx].prop_ic_atom(ic_idx as usize);
         if !vm_ref.heap.accessors.is_empty() && vm_ref.heap.accessors.contains_key(&(oid, atom)) {
             return res;
         }
@@ -2643,29 +2643,31 @@
         if count_u > INLINE_SLOTS {
             return u32::MAX;
         }
-        let Some(site) = vm_ref
+        let Some(keys_len) = vm_ref
             .program
             .chunks
             .get(chunk_idx as usize)
-            .and_then(|c| c.obj_sites.get(site_idx as usize))
+            .and_then(|c| c.obj_site_keys_opt(site_idx as usize))
+            .map(|k| k.len())
         else {
             return u32::MAX;
         };
-        if site.keys.len() != count_u {
+        if keys_len != count_u {
             return u32::MAX;
         }
-        let mut shape = site.cached_shape_id;
+        let mut shape = vm_ref.program.chunks[chunk_idx as usize].obj_site_cached_shape(site_idx as usize);
         if shape == u32::MAX {
-            let keys = site.keys.clone();
-            shape = vm_ref
-                .heap
-                .shapes
-                .shape_for_keys(vm_ref.heap.object_proto, &keys);
-            vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].cached_shape_id =
-                shape;
+            shape = {
+                let keys = &vm_ref.program.chunks[chunk_idx as usize].shared.obj_site_keys[site_idx as usize];
+                vm_ref
+                    .heap
+                    .shapes
+                    .shape_for_keys(vm_ref.heap.object_proto, keys)
+            };
+            vm_ref.program.chunks[chunk_idx as usize].set_obj_site_cached_shape(site_idx as usize, shape);
         }
         let sh = vm_ref.heap.shapes.get(shape);
-        let keys = &vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize].keys;
+        let keys = &vm_ref.program.chunks[chunk_idx as usize].shared.obj_site_keys[site_idx as usize];
         if sh.has_own_accessor
             || sh.proto != vm_ref.heap.object_proto
             || sh.prop_order.len() != count_u
@@ -2820,7 +2822,7 @@
         flags: u32,
     ) -> u64 {
         let vm = unsafe { &mut *vm };
-        let atom = vm.program.chunks[chunk_idx as usize].prop_ics[ic_idx as usize].atom;
+        let atom = vm.program.chunks[chunk_idx as usize].prop_ic_atom(ic_idx as usize);
         if let Some(oid) = Value::from_bits(obj).as_obj_id() {
             if flags == 1
                 && vm.interner.resolve(atom).starts_with("__kodra_priv_")
@@ -3203,11 +3205,11 @@
         let vm_ref = unsafe { &mut *vm };
         let obj_val = Value::from_bits(obj_bits);
         let keys: [Atom; 4] = {
-            let site = &vm_ref.program.chunks[chunk_idx as usize].obj_sites[site_idx as usize];
+            let site_keys = vm_ref.program.chunks[chunk_idx as usize].obj_site_keys(site_idx as usize);
             let mut ks = [atoms::LENGTH; 4];
-            let n = (field_count as usize).min(4).min(site.keys.len());
+            let n = (field_count as usize).min(4).min(site_keys.len());
             for i in 0..n {
-                ks[i] = site.keys[i];
+                ks[i] = site_keys[i];
             }
             ks
         };
