@@ -1077,8 +1077,8 @@ fn v10_vm_ic_base_runtime_image_roundtrip() {
     assert_eq!(vm2.orig_date_get_utc_minutes_oid, base.orig_date_get_utc_minutes_oid);
     assert_eq!(vm2.orig_date_get_utc_seconds_oid, base.orig_date_get_utc_seconds_oid);
     assert_eq!(vm2.orig_date_get_utc_ms_oid, base.orig_date_get_utc_ms_oid);
-    assert_eq!(vm2.jit_gen_entries_len, vm2.program.chunks.len());
-    assert!(!vm2.jit_gen_entries_ptr.is_null());
+    // `jit_gen_raw_ptrs` is lazily allocated on first generator/async JIT compile (0 bytes while cold).
+    assert_eq!(vm2.jit_gen_entries_len, vm2.jit_gen_raw_ptrs.len());
 
     // Exercise `jit_call_at` and `jit_set_elem` + `str_atom_cache` on the hydrated isolate!
     let out = vm2

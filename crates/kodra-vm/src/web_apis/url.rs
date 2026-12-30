@@ -2153,7 +2153,7 @@ fn usp_ctor_fn(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
             .prop_order
             .clone();
         let mut pairs = Vec::new();
-        for atom in prop_order {
+        for &atom in &*prop_order {
             let ks = vm.interner.resolve(atom).to_owned();
             if ks.starts_with('\x01') {
                 continue;

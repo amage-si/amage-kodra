@@ -1540,7 +1540,7 @@ fn obj_own_keys(vm: &mut Vm, oid: u32) -> Result<Vec<Value>, Value> {
         }
         // Include `[Symbol.toStringTag]` if present on the namespace object
         let prop_order = vm.heap.shapes.get(obj.shape).prop_order.clone();
-        for a in prop_order {
+        for &a in &*prop_order {
             if let Some(sym_id) = parse_sym_key(vm.interner.resolve(a)) {
                 out.push(Value::from_sym_id(sym_id));
             }
@@ -1574,7 +1574,7 @@ fn obj_own_keys(vm: &mut Vm, oid: u32) -> Result<Vec<Value>, Value> {
     }
 
     let prop_order = vm.heap.shapes.get(obj.shape).prop_order.clone();
-    for atom in prop_order {
+    for &atom in &*prop_order {
         let s = vm.interner.resolve(atom);
         if is_internal_key(s) {
             if parse_sym_key(s).is_some() && seen.insert(atom) {
@@ -5759,7 +5759,7 @@ fn wrap_realm_proto_accessors_and_methods(
 fn copy_own_props_and_accessors(vm: &mut Vm, src_oid: u32, dst_oid: u32) {
     let shape_id = vm.heap.objects[src_oid as usize].shape;
     let keys = vm.heap.shapes.get(shape_id).prop_order.clone();
-    for (slot, k) in keys.into_iter().enumerate() {
+    for (slot, &k) in keys.iter().enumerate() {
         let v = vm.heap.get_slot(src_oid, slot as u16);
         let attrs = get_prop_attrs(vm, src_oid, k);
         vm.heap.set_own_prop(dst_oid, k, v);

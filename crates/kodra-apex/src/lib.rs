@@ -1057,14 +1057,10 @@ pub unsafe extern "C" fn apex_trampoline_slow(
                     vm_mut.jit_tier_counters[cidx] = 4_000;
                 }
                 if let Some((f1, c2)) = loop_fast {
-                    if cidx < vm_mut.jit_fn1_entries.len() {
-                        vm_mut.jit_fn1_entries[cidx] = f1;
-                    }
-                    if cidx < vm_mut.jit_cmp2_entries.len() {
-                        vm_mut.jit_cmp2_entries[cidx] = c2;
-                    }
-                } else if cidx < vm_mut.jit_fn1_entries.len() {
-                    vm_mut.jit_fn1_entries[cidx] = None;
+                    vm_mut.set_jit_fn1_entry(cidx, f1);
+                    vm_mut.set_jit_cmp2_entry(cidx, c2);
+                } else {
+                    vm_mut.set_jit_fn1_entry(cidx, None);
                 }
                 return fb(vm, this_bits, args_ptr, argc);
             }

@@ -4038,7 +4038,7 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
                 let has_non_enum = sh.has_non_enumerable();
                 let prop_order = &sh.prop_order;
                 let mut cacheable = true;
-                for &atom in prop_order {
+                for &atom in prop_order.iter() {
                     let s = vm.interner.resolve(atom);
                     if is_internal_key(s) || parse_canonical_array_index(s).is_some() {
                         cacheable = false;
@@ -4082,7 +4082,7 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
                         ));
                     }
                     let atoms_vec: Vec<Atom> = if !has_non_enum {
-                        prop_order.clone()
+                        prop_order.to_vec()
                     } else {
                         prop_order
                             .iter()
@@ -4615,7 +4615,7 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
         let mut indices: Vec<(u32, Atom)> = Vec::new();
         let mut strings: Vec<Atom> = Vec::with_capacity(prop_order.len());
         let mut symbols: Vec<Atom> = Vec::new();
-        for &atom in prop_order {
+        for &atom in prop_order.iter() {
             let s = vm.interner.resolve(atom);
             if is_internal_key(s) {
                 if include_symbols && parse_sym_key(s).is_some() {
@@ -4675,7 +4675,7 @@ pub(crate) fn own_property_keys_ordered(vm: &mut Vm, oid: u32, include_symbols: 
     }
 
     let prop_order = vm.heap.shapes.get(obj.shape).prop_order.clone();
-    for atom in prop_order {
+    for &atom in &*prop_order {
         let s = vm.interner.resolve(atom);
         if is_internal_key(s) {
             if include_symbols && parse_sym_key(s).is_some() && seen.insert(atom) {
@@ -4914,7 +4914,7 @@ pub(crate) fn try_assign_clean_plain_merge_ic(vm: &mut Vm, toid: u32, soid: u32)
             return false;
         }
         let s_order = &vm.heap.shapes.get(s_shape).prop_order;
-        if entry.as_slice() != s_order.as_slice() {
+        if entry.as_slice() != &**s_order {
             return false;
         }
         for i in 0..prop_len {
@@ -8867,7 +8867,7 @@ fn collect_sparse_present_indices(
                 }
             }
         }
-        for &atom in &vm.heap.shapes.get(co.shape).prop_order {
+        for &atom in vm.heap.shapes.get(co.shape).prop_order.iter() {
             let s = vm.interner.resolve(atom);
             if !is_internal_key(s) {
                 if let Ok(k) = s.parse::<u64>() {
@@ -12083,7 +12083,7 @@ fn arr_concat(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> 
                                 }
                             }
                         }
-                        for &atom in &vm.heap.shapes.get(co.shape).prop_order {
+                        for &atom in vm.heap.shapes.get(co.shape).prop_order.iter() {
                             let s = vm.interner.resolve(atom);
                             if !is_internal_key(s) {
                                 if let Ok(k) = s.parse::<u64>() {
@@ -26417,7 +26417,7 @@ fn get_or_build_named_groups_shape(
         if let Some(sh) = vm.heap.shapes.shapes.get(e.shape as usize) {
             if sh.proto == INVALID_OBJ
                 && sh.prop_order.len() == n
-                && sh.prop_order.as_slice() == e.atoms.as_ref()
+                && &*sh.prop_order == e.atoms.as_ref()
             {
                 return e.shape;
             }
@@ -33177,7 +33177,7 @@ fn structured_clone_inner(
             }
             vm.heap.arrays[new_aid] = cloned_elems;
             vm.heap.sync_array_header(new_aid);
-            for (slot, atom) in prop_order.into_iter().enumerate() {
+            for (slot, &atom) in prop_order.iter().enumerate() {
                 let v = vm.heap.get_slot(oid, slot as u16);
                 let cv = structured_clone_inner(vm, v, seen, depth + 1)?;
                 vm.heap.set_own_prop(new_oid, atom, cv);
@@ -33232,7 +33232,7 @@ fn structured_clone_inner(
             let new_oid = vm.heap.alloc_plain_obj();
             let new_val = Value::from_obj_id(new_oid);
             seen.insert(oid, new_val);
-            for (slot, atom) in prop_order.into_iter().enumerate() {
+            for (slot, &atom) in prop_order.iter().enumerate() {
                 let v = vm.heap.get_slot(oid, slot as u16);
                 let cv = structured_clone_inner(vm, v, seen, depth + 1)?;
                 vm.heap.set_own_prop(new_oid, atom, cv);

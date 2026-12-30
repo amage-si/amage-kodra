@@ -408,7 +408,7 @@ impl Vm {
         // 3. `globalThis` own shape keys
         if self.global_obj != INVALID_OBJ {
             let shape = self.heap.objects[self.global_obj as usize].shape;
-            for &atom in &self.heap.shapes.get(shape).prop_order {
+            for &atom in self.heap.shapes.get(shape).prop_order.iter() {
                 let s = self.interner.resolve(atom);
                 if !s.is_empty() && !s.starts_with('\x01') {
                     candidates.push(s);
@@ -478,7 +478,7 @@ impl Vm {
                     prop_exists = true;
                 }
                 let shape = self.heap.objects[cur as usize].shape;
-                for &atom in &self.heap.shapes.get(shape).prop_order {
+                for &atom in self.heap.shapes.get(shape).prop_order.iter() {
                     let s = self.interner.resolve(atom);
                     if !s.is_empty() && !s.starts_with('\x01') {
                         candidates.push(s);

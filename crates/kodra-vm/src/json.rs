@@ -2160,7 +2160,7 @@ impl<'a> FastCheckCtx<'a> {
         if shape.lookup(self.to_json_atom).is_some() {
             return false;
         }
-        for &atom in &shape.prop_order {
+        for &atom in shape.prop_order.iter() {
             if self.interner.resolve(atom).starts_with('\x01') {
                 return false;
             }

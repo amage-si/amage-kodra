@@ -487,6 +487,8 @@ pub struct ChunkCode {
     pub default_skip_jit: bool,
     pub has_rest_param: bool,
     pub uses_arguments: bool,
+    /// `true` iff `code` contains an adjacent `Op::Mul; Op::Mod` pair eligible for fusion check.
+    pub has_mul_mod: bool,
     pub default_kind: ChunkKind,
     pub span: Span,
     pub code: Box<[Instr]>,
@@ -635,6 +637,13 @@ impl ChunkBuilder {
         let kind = self.kind;
         let skip_jit = self.skip_jit;
         let source_id = self.source_id;
+        let has_mul_mod = self.code.len() >= 2
+            && self.code.windows(2).any(|w| {
+                w[0].op == Op::Mul
+                    && w[1].op == Op::Mod
+                    && w[1].a == w[0].dst
+                    && w[1].b != w[0].dst
+            });
         let shared = Arc::new(ChunkCode {
             name: self.name,
             param_count: self.param_count,
@@ -650,6 +659,7 @@ impl ChunkBuilder {
             default_skip_jit: skip_jit,
             has_rest_param: self.has_rest_param,
             uses_arguments: self.uses_arguments,
+            has_mul_mod,
             default_kind: kind,
             span: self.span,
             code: self.code.into_boxed_slice(),

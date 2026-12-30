@@ -4390,7 +4390,7 @@
                             let mut can_cache = true;
                             let atoms_vec: Vec<Atom> = {
                                 let sh = vm_ref.heap.shapes.get(sh_id);
-                                for &atom in &sh.prop_order {
+                                for &atom in sh.prop_order.iter() {
                                     let s = vm_ref.interner.resolve(atom);
                                     if s.starts_with('\x01') || is_canonical_array_index_str(s) {
                                         can_cache = false;
@@ -4398,7 +4398,7 @@
                                     }
                                 }
                                 if can_cache {
-                                    sh.prop_order.clone()
+                                    sh.prop_order.to_vec()
                                 } else {
                                     Vec::new()
                                 }

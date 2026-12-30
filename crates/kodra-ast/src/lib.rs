@@ -287,14 +287,51 @@ define_well_known_atoms! {
     SET_PROTOTYPE_OF => "setPrototypeOf",
     IS => "is",
     PERFORMANCE => "performance",
+    MOD_GET => "\x01mod_get",
+    MOD_SET => "\x01mod_set",
+    MOD_INIT_FN => "\x01mod_init_fn",
+    MOD_IMP_ERR => "\x01mod_imp_err",
+    MOD_DYN_IMPORT => "\x01mod_dyn_import",
+    MOD_DYN_JOB => "\x01mod_dyn_job",
+    MOD_WAIT_OK => "\x01mod_wait_ok",
+    MOD_WAIT_ERR => "\x01mod_wait_err",
+    URL => "url",
+}
+
+/// Immutable frozen snapshot of an `Interner` prefix shared zero-copy via `Arc`
+/// across all VMs derived from the same `BaseRuntimeImage` or `CompiledModuleCache`.
+#[derive(Debug)]
+pub struct FrozenInterner {
+    map: FxHashMap<Arc<str>, Atom>,
+    strings: Box<[Arc<str>]>,
+}
+
+impl FrozenInterner {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+
+    #[inline]
+    pub fn strings_slice(&self) -> &[Arc<str>] {
+        &self.strings
+    }
 }
 
 /// Fast string interner mapping strings <-> `Atom(u32)`.
 ///
-/// Uses shared `Arc<str>` storage so each interned string has a single heap allocation shared
-/// between `map`, `strings`, and cloned VMs (`BaseRuntimeImage -> Vm::from_base_image`).
+/// Supports an immutable `Arc<FrozenInterner>` prefix (`0..shared_len`) shared zero-copy across
+/// pooled VMs so each VM pays **0 bytes** for base-image and cached-module atoms and only allocates
+/// private `map`/`strings` entries if it interns fresh atoms beyond the shared prefix.
 #[derive(Debug, Clone)]
 pub struct Interner {
+    shared: Option<Arc<FrozenInterner>>,
+    shared_len: usize,
     map: FxHashMap<Arc<str>, Atom>,
     strings: Vec<Arc<str>>,
     approx_bytes: usize,
@@ -310,6 +347,8 @@ impl Interner {
     pub fn new() -> Self {
         let cap = WELL_KNOWN_ATOM_STRS.len().next_power_of_two() * 2;
         let mut interner = Self {
+            shared: None,
+            shared_len: 0,
             map: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
             strings: Vec::with_capacity(cap),
             approx_bytes: 0,
@@ -320,12 +359,54 @@ impl Interner {
         interner
     }
 
+    /// Construct a fresh `Interner` backed zero-copy by `frozen` (`0` private bytes).
+    #[inline]
+    pub fn from_frozen(frozen: Arc<FrozenInterner>) -> Self {
+        let shared_len = frozen.strings.len();
+        Self {
+            shared: Some(frozen),
+            shared_len,
+            map: FxHashMap::default(),
+            strings: Vec::new(),
+            approx_bytes: 0,
+        }
+    }
+
+    /// Freeze all current atoms (`0..self.len()`) into a shareable `Arc<FrozenInterner>`.
+    pub fn freeze(&self) -> Arc<FrozenInterner> {
+        if self.strings.is_empty() {
+            if let Some(sh) = &self.shared {
+                if sh.strings.len() == self.shared_len {
+                    return Arc::clone(sh);
+                }
+            }
+        }
+        let total = self.len();
+        let mut strings = Vec::with_capacity(total);
+        let mut map = FxHashMap::with_capacity_and_hasher(total, Default::default());
+        if let Some(sh) = &self.shared {
+            for (i, s) in sh.strings[..self.shared_len].iter().enumerate() {
+                strings.push(Arc::clone(s));
+                map.insert(Arc::clone(s), Atom(i as u32));
+            }
+        }
+        for (off, s) in self.strings.iter().enumerate() {
+            let id = (self.shared_len + off) as u32;
+            strings.push(Arc::clone(s));
+            map.insert(Arc::clone(s), Atom(id));
+        }
+        Arc::new(FrozenInterner {
+            map,
+            strings: strings.into_boxed_slice(),
+        })
+    }
+
     #[inline]
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(&atom) = self.map.get(s) {
+        if let Some(atom) = self.lookup(s) {
             return atom;
         }
-        let id = self.strings.len() as u32;
+        let id = (self.shared_len + self.strings.len()) as u32;
         let shared: Arc<str> = Arc::from(s);
         let atom = Atom(id);
         self.strings.push(Arc::clone(&shared));
@@ -337,82 +418,150 @@ impl Interner {
 
     #[inline]
     pub fn lookup(&self, s: &str) -> Option<Atom> {
+        if let Some(sh) = &self.shared {
+            if let Some(&atom) = sh.map.get(s) {
+                if (atom.0 as usize) < self.shared_len {
+                    return Some(atom);
+                }
+            }
+        }
+        if self.map.is_empty() {
+            return None;
+        }
         self.map.get(s).copied()
     }
 
     #[inline]
     pub fn resolve(&self, atom: Atom) -> &str {
-        &self.strings[atom.0 as usize]
+        let idx = atom.0 as usize;
+        if idx < self.shared_len {
+            // SAFETY: `shared_len > 0` guarantees `shared.is_some()` and `idx < shared.strings.len()`.
+            unsafe { self.shared.as_ref().unwrap_unchecked().strings.get_unchecked(idx) }
+        } else {
+            &self.strings[idx - self.shared_len]
+        }
+    }
+
+    #[inline]
+    pub fn resolve_arc(&self, atom: Atom) -> &Arc<str> {
+        let idx = atom.0 as usize;
+        if idx < self.shared_len {
+            unsafe { self.shared.as_ref().unwrap_unchecked().strings.get_unchecked(idx) }
+        } else {
+            &self.strings[idx - self.shared_len]
+        }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.strings.len()
+        self.shared_len + self.strings.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.strings.is_empty()
+        self.len() == 0
     }
 
-    /// Approximate heap bytes retained by interned atom storage (for sandbox memory accounting).
+    /// Approximate PRIVATE heap bytes retained by this interner (excluding shared `Arc<FrozenInterner>`).
     #[inline]
     pub fn approx_bytes(&self) -> usize {
         self.approx_bytes
     }
 
-    /// Read-only slice of all interned strings indexed by `Atom::0`.
-    #[inline]
-    pub fn strings_slice(&self) -> &[Arc<str>] {
-        &self.strings
+    /// Attach a canonical frozen snapshot (`0..req_len`) originating from the same `base_len`
+    /// base image in O(1) with **0 private heap allocations** whenever `self` has not diverged.
+    ///
+    /// Returns `true` iff every `Atom(0..req_len)` now resolves identically to `frozen[..req_len]`.
+    /// Returns `false` (leaving `self` untouched) if `self` diverged from `frozen`.
+    pub fn attach_frozen_after(
+        &mut self,
+        base_len: usize,
+        frozen: &Arc<FrozenInterner>,
+        req_len: usize,
+    ) -> bool {
+        let canonical = &frozen.strings;
+        if self.len() < base_len || req_len < base_len || req_len > canonical.len() {
+            return false;
+        }
+        // O(1) fast path: already backed by the exact same `Arc<FrozenInterner>` with no private atoms!
+        if self.strings.is_empty()
+            && self.shared.as_ref().is_some_and(|sh| Arc::ptr_eq(sh, frozen))
+        {
+            if self.shared_len < req_len {
+                self.shared_len = req_len;
+            }
+            return true;
+        }
+        if base_len > 0 {
+            let last = base_len - 1;
+            let cur_last = self.resolve_arc(Atom(last as u32));
+            if !Arc::ptr_eq(cur_last, &canonical[last]) && **cur_last != *canonical[last] {
+                return false;
+            }
+        }
+        let my_len = self.len();
+        let common = my_len.min(req_len);
+        for i in base_len..common {
+            let cur = self.resolve_arc(Atom(i as u32));
+            if !Arc::ptr_eq(cur, &canonical[i]) && **cur != *canonical[i] {
+                return false;
+            }
+        }
+        if my_len > req_len {
+            return true;
+        }
+        // `self[0..my_len]` matches `frozen[0..my_len]` and `my_len <= req_len`:
+        // replace `self` with the frozen prefix (`0..req_len`) zero-copy!
+        self.shared = Some(Arc::clone(frozen));
+        self.shared_len = req_len;
+        self.strings.clear();
+        self.strings.shrink_to_fit();
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.approx_bytes = 0;
+        true
     }
 
-    /// Synchronize this interner with a canonical prefix `canonical` originating from the same
-    /// `base_len` base image, sharing `Arc<str>` allocations zero-copy.
-    ///
-    /// Returns `true` iff every `Atom(0..canonical.len())` now resolves identically to `canonical`.
-    /// Returns `false` (leaving `self` untouched) if this interner diverged from `canonical`.
-    pub fn sync_from_canonical_after(&mut self, base_len: usize, canonical: &[Arc<str>]) -> bool {
-        if self.strings.len() < base_len || canonical.len() < base_len {
+    /// Incrementally append atoms `self.len()..req_len` from a mutable canonical `Interner`
+    /// (used during cold batch compilation before freezing the bundle's `FrozenInterner` once).
+    pub fn sync_from_interner_after(
+        &mut self,
+        base_len: usize,
+        canonical: &Interner,
+        req_len: usize,
+    ) -> bool {
+        if self.len() < base_len || req_len < base_len || req_len > canonical.len() {
             return false;
         }
         if base_len > 0 {
             let last = base_len - 1;
-            if !Arc::ptr_eq(&self.strings[last], &canonical[last])
-                && *self.strings[last] != *canonical[last]
-            {
+            let cur_last = self.resolve_arc(Atom(last as u32));
+            let can_last = canonical.resolve_arc(Atom(last as u32));
+            if !Arc::ptr_eq(cur_last, can_last) && **cur_last != **can_last {
                 return false;
             }
         }
-        let common = self.strings.len().min(canonical.len());
+        let my_len = self.len();
+        let common = my_len.min(req_len);
         for i in base_len..common {
-            if !Arc::ptr_eq(&self.strings[i], &canonical[i])
-                && *self.strings[i] != *canonical[i]
-            {
+            let cur = self.resolve_arc(Atom(i as u32));
+            let can = canonical.resolve_arc(Atom(i as u32));
+            if !Arc::ptr_eq(cur, can) && **cur != **can {
                 return false;
             }
         }
-        if self.strings.len() >= canonical.len() {
+        if my_len >= req_len {
             return true;
         }
-        let suffix = &canonical[self.strings.len()..];
-        // Verify none of the suffix strings already lives at an earlier index in `self`.
-        for s in suffix {
-            if self.map.contains_key(s.as_ref()) {
-                return false;
-            }
-        }
-        self.strings.reserve(suffix.len());
-        self.map.reserve(suffix.len());
-        for s in suffix {
-            let id = self.strings.len() as u32;
-            let shared = Arc::clone(s);
-            let atom = Atom(id);
-            self.approx_bytes = self
-                .approx_bytes
-                .saturating_add(64usize.saturating_add(shared.len()));
-            self.strings.push(Arc::clone(&shared));
-            self.map.insert(shared, atom);
+        let delta = req_len - my_len;
+        self.strings.reserve(delta);
+        self.map.reserve(delta);
+        for i in my_len..req_len {
+            let s = Arc::clone(canonical.resolve_arc(Atom(i as u32)));
+            let atom = Atom(i as u32);
+            self.approx_bytes = self.approx_bytes.saturating_add(48);
+            self.strings.push(Arc::clone(&s));
+            self.map.insert(s, atom);
         }
         true
     }

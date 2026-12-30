@@ -729,7 +729,7 @@ pub struct Vm {
     /// Chunk indices written to `const_cache` since last GC (`>= 1024` triggers full scan fallback).
     pub(crate) recent_const_cache_chunks: Vec<u32>,
     /// Per-chunk `Op::Mul`+`Op::Mod` dead-temp fusion map (1 iff `code[i]` Mul + `code[i+1]` Mod can fuse safely).
-    mul_mod_fuse: Vec<Option<Vec<u8>>>,
+    mul_mod_fuse: FxHashMap<u32, Box<[u8]>>,
 
     // ES Module graph state (loader, cache, import.meta, active module stack)
     pub module_state: crate::modules::ModuleState,
@@ -1597,7 +1597,7 @@ impl Vm {
             const_cache: Vec::new(),
             recent_atom_str_slots: Vec::new(),
             recent_const_cache_chunks: Vec::new(),
-            mul_mod_fuse: Vec::new(),
+            mul_mod_fuse: FxHashMap::default(),
             module_state: crate::modules::ModuleState::default(),
             sources: SourceTable::new(),
             max_stack_frames: 64,
@@ -2852,7 +2852,7 @@ impl Vm {
 
     #[inline]
     pub(crate) fn set_jit_gen_entry(&mut self, chunk_idx: usize, entry: (GenJitFn, u16)) {
-        let req = self.program.chunks.len().max(chunk_idx + 1);
+        let req = chunk_idx + 1;
         if self.jit_gen_entries.len() < req {
             self.jit_gen_entries.resize(req, None);
         }
@@ -2863,6 +2863,36 @@ impl Vm {
         self.jit_gen_raw_ptrs[chunk_idx] = entry.0 as usize;
         self.jit_gen_entries_ptr = self.jit_gen_raw_ptrs.as_ptr();
         self.jit_gen_entries_len = self.jit_gen_raw_ptrs.len();
+    }
+
+    #[inline]
+    pub fn set_jit_fn1_entry(&mut self, chunk_idx: usize, entry: Option<JitFn1>) {
+        if entry.is_some() && chunk_idx >= self.jit_fn1_entries.len() {
+            self.jit_fn1_entries.resize(chunk_idx + 1, None);
+        }
+        if chunk_idx < self.jit_fn1_entries.len() {
+            self.jit_fn1_entries[chunk_idx] = entry;
+        }
+    }
+
+    #[inline]
+    pub fn set_jit_cmp2_entry(&mut self, chunk_idx: usize, entry: Option<JitCmp2Fn>) {
+        if entry.is_some() && chunk_idx >= self.jit_cmp2_entries.len() {
+            self.jit_cmp2_entries.resize(chunk_idx + 1, None);
+        }
+        if chunk_idx < self.jit_cmp2_entries.len() {
+            self.jit_cmp2_entries[chunk_idx] = entry;
+        }
+    }
+
+    #[inline]
+    pub fn set_jit_osr_entry(&mut self, chunk_idx: usize, entry: Option<(usize, JitOsrFn)>) {
+        if entry.is_some() && chunk_idx >= self.jit_osr_entries.len() {
+            self.jit_osr_entries.resize(chunk_idx + 1, None);
+        }
+        if chunk_idx < self.jit_osr_entries.len() {
+            self.jit_osr_entries[chunk_idx] = entry;
+        }
     }
 
     #[inline(always)]
@@ -3226,16 +3256,14 @@ impl Vm {
                 if chunk_idx < self.jit_entry_flags.len() {
                     self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
                 }
-                if chunk_idx < self.jit_fn1_entries.len() && fast1.is_some() {
-                    self.jit_fn1_entries[chunk_idx] = fast1;
+                if fast1.is_some() {
+                    self.set_jit_fn1_entry(chunk_idx, fast1);
                 }
-                if chunk_idx < self.jit_cmp2_entries.len() && cmp2.is_some() {
-                    self.jit_cmp2_entries[chunk_idx] = cmp2;
+                if cmp2.is_some() {
+                    self.set_jit_cmp2_entry(chunk_idx, cmp2);
                 }
                 if let Some(osr_fn) = opt_osr {
-                    if chunk_idx < self.jit_osr_entries.len() {
-                        self.jit_osr_entries[chunk_idx] = Some((0, osr_fn));
-                    }
+                    self.set_jit_osr_entry(chunk_idx, Some((0, osr_fn)));
                 }
                 Some(func)
             }
@@ -3875,7 +3903,7 @@ impl Vm {
         if sh.has_own_accessor {
             return false;
         }
-        for &atom in &sh.prop_order {
+        for &atom in sh.prop_order.iter() {
             let s = self.interner.resolve(atom);
             if s.starts_with('\x01')
                 || s.starts_with("__kodra_priv_")
@@ -3884,7 +3912,7 @@ impl Vm {
                 return false;
             }
         }
-        let atoms_vec = sh.prop_order.clone();
+        let atoms_vec = sh.prop_order.to_vec();
         let mut sids = Vec::with_capacity(atoms_vec.len());
         for &atom in &atoms_vec {
             let v = self.atom_to_str_val(atom);
@@ -3918,7 +3946,7 @@ impl Vm {
         if sh.has_own_accessor {
             return false;
         }
-        for &atom in &sh.prop_order {
+        for &atom in sh.prop_order.iter() {
             let s = self.interner.resolve(atom);
             if s.starts_with('\x01')
                 || s.starts_with("__kodra_priv_")
@@ -4164,7 +4192,7 @@ impl Vm {
         };
         if cacheable {
             if chunk_idx >= self.const_cache.len() {
-                self.const_cache.resize(self.program.chunks.len(), Vec::new());
+                self.const_cache.resize(chunk_idx + 1, Vec::new());
             }
             let slot_vec = &mut self.const_cache[chunk_idx];
             if ci >= slot_vec.len() {
@@ -4812,22 +4840,12 @@ impl Vm {
         self.program.chunks.extend(chunks);
         let new_len = self.program.chunks.len();
         self.jit_entries.resize(new_len, None);
-        self.jit_fn1_entries.resize(new_len, None);
-        self.jit_cmp2_entries.resize(new_len, None);
-        self.jit_osr_entries.resize(new_len, None);
         self.jit_attempted.resize(new_len, false);
         self.jit_osr_attempted.resize(new_len, false);
         self.chunk_jit_profile.resize(new_len, JIT_PROF_UNKNOWN);
-        self.const_cache.resize(new_len, Vec::new());
-        self.mul_mod_fuse.resize(new_len, None);
         self.jit_tiers.resize(new_len, JIT_TIER_NONE);
         self.jit_tier_counters.resize(new_len, JIT_TIER_COUNTER_INIT);
         self.jit_tier_counter_inits.resize(new_len, 0);
-        if self.jit_gen_entries.len() < new_len {
-            self.jit_gen_entries.resize(new_len, None);
-            self.jit_gen_attempted.resize(new_len, false);
-            self.jit_gen_raw_ptrs.resize(new_len, 0);
-        }
         if self.jit_entry_flags.len() < new_len {
             self.jit_entry_flags.reserve(new_len - self.jit_entry_flags.len());
             for i in self.jit_entry_flags.len()..new_len {
@@ -8260,7 +8278,7 @@ impl Vm {
     /// returns a non-null pointer iff at least one instruction in `chunk_idx` can safely fuse `(a * b) % m`.
     #[inline(always)]
     fn get_or_compute_mul_mod_fuse(&mut self, chunk_idx: usize) -> *const u8 {
-        if let Some(Some(v)) = self.mul_mod_fuse.get(chunk_idx) {
+        if let Some(v) = self.mul_mod_fuse.get(&(chunk_idx as u32)) {
             return if v.is_empty() { std::ptr::null() } else { v.as_ptr() };
         }
         self.compute_mul_mod_fuse_cold(chunk_idx)
@@ -8269,10 +8287,8 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn compute_mul_mod_fuse_cold(&mut self, chunk_idx: usize) -> *const u8 {
-        if chunk_idx >= self.mul_mod_fuse.len() {
-            self.mul_mod_fuse.resize(self.program.chunks.len(), None);
-        }
-        if let Some(ref v) = self.mul_mod_fuse[chunk_idx] {
+        let key = chunk_idx as u32;
+        if let Some(v) = self.mul_mod_fuse.get(&key) {
             return if v.is_empty() { std::ptr::null() } else { v.as_ptr() };
         }
         let code = &self.program.chunks[chunk_idx].code;
@@ -8288,7 +8304,7 @@ impl Vm {
                     && code[i + 1].b != code[i].dst
             });
         if !has_candidate {
-            self.mul_mod_fuse[chunk_idx] = Some(Vec::new());
+            self.mul_mod_fuse.insert(key, Box::new([]));
             return std::ptr::null();
         }
         // Mark all jump targets so we never fuse across a branch landing directly on `Op::Mod`.
@@ -8327,11 +8343,12 @@ impl Vm {
             }
         }
         if !any {
-            self.mul_mod_fuse[chunk_idx] = Some(Vec::new());
+            self.mul_mod_fuse.insert(key, Box::new([]));
             return std::ptr::null();
         }
-        let ptr = flags.as_ptr();
-        self.mul_mod_fuse[chunk_idx] = Some(flags);
+        let boxed = flags.into_boxed_slice();
+        let ptr = boxed.as_ptr();
+        self.mul_mod_fuse.insert(key, boxed);
         ptr
     }
 
@@ -8705,13 +8722,13 @@ impl Vm {
                 }
             }
             if args.len() == 1 {
-                if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
+                if let Some(fn1) = self.jit_fn1_entries.get(chunk_idx).copied().flatten() {
                     let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
                     self.current_new_target = prev_nt;
                     return r;
                 }
             } else if args.len() == 2 {
-                if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
+                if let Some(cmp2) = self.jit_cmp2_entries.get(chunk_idx).copied().flatten() {
                     let r = self.invoke_jit_cmp2(
                         cmp2,
                         closure_obj,
@@ -8730,7 +8747,7 @@ impl Vm {
                 self.current_new_target = prev_nt;
                 return r;
             }
-            if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
+            if let Some((_, osr_fn)) = self.jit_osr_entries.get(chunk_idx).copied().flatten() {
                 if let Some(res) =
                     self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
                 {
@@ -9024,13 +9041,13 @@ impl Vm {
                 }
             }
             if args.len() == 1 {
-                if let Some(fn1) = self.jit_fn1_entries[chunk_idx] {
+                if let Some(fn1) = self.jit_fn1_entries.get(chunk_idx).copied().flatten() {
                     let r = self.invoke_jit_fn1(fn1, closure_obj, cid, chunk_idx, this_val, args[0]);
                     if !is_construct { self.current_new_target = prev_nt; }
                     return r;
                 }
             } else if args.len() == 2 {
-                if let Some(cmp2) = self.jit_cmp2_entries[chunk_idx] {
+                if let Some(cmp2) = self.jit_cmp2_entries.get(chunk_idx).copied().flatten() {
                     let r = self.invoke_jit_cmp2(
                         cmp2,
                         closure_obj,
@@ -9049,7 +9066,7 @@ impl Vm {
                 if !is_construct { self.current_new_target = prev_nt; }
                 return r;
             }
-            if let Some((_, osr_fn)) = self.jit_osr_entries[chunk_idx] {
+            if let Some((_, osr_fn)) = self.jit_osr_entries.get(chunk_idx).copied().flatten() {
                 if let Some(res) =
                     self.invoke_jit_osr_entry0(osr_fn, closure_obj, cid, chunk_idx, this_val, args)
                 {
@@ -9200,12 +9217,8 @@ impl Vm {
                         self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
                     }
                 }
-                if chunk_idx < self.jit_fn1_entries.len() {
-                    self.jit_fn1_entries[chunk_idx] = fast1;
-                }
-                if chunk_idx < self.jit_cmp2_entries.len() {
-                    self.jit_cmp2_entries[chunk_idx] = cmp2;
-                }
+                self.set_jit_fn1_entry(chunk_idx, fast1);
+                self.set_jit_cmp2_entry(chunk_idx, cmp2);
                 Some(jit_fn)
             }
             JitCompileOutcome::Ineligible(reason) => {
@@ -9816,7 +9829,7 @@ impl Vm {
             && prof != JIT_PROF_IMMEDIATE_LOOP
             && !(fast_t2 && prof == JIT_PROF_DEFERRED_LOOP)
             && self.jit_entries[chunk_idx].is_none()
-            && self.jit_osr_entries[chunk_idx].is_none()
+            && self.jit_osr_entries.get(chunk_idx).copied().flatten().is_none()
         {
             return None;
         }
@@ -9824,7 +9837,7 @@ impl Vm {
             self.jit_osr_attempted
                 .resize(self.program.chunks.len(), false);
         }
-        let osr_fn = if let Some((_, f)) = self.jit_osr_entries[chunk_idx] {
+        let osr_fn = if let Some((_, f)) = self.jit_osr_entries.get(chunk_idx).copied().flatten() {
             f
         } else {
             if self.jit_osr_attempted[chunk_idx] {
@@ -9858,7 +9871,7 @@ impl Vm {
             self.jit_stats.compile_attempts += 1;
             self.jit_stats.compiled_chunks += 1;
             self.jit_stats.compile_time_us += elapsed_us;
-            self.jit_osr_entries[chunk_idx] = Some((target_pc, f));
+            self.set_jit_osr_entry(chunk_idx, Some((target_pc, f)));
             self.jit_attempted[chunk_idx] = true;
             let mut trace_tier = JitTier::BoxedFast;
             if let Some((func, fn1, cmp2)) = osr_full_entry {
@@ -9866,14 +9879,10 @@ impl Vm {
                     self.jit_entries[chunk_idx] = Some(func);
                 }
                 if let Some(f1) = fn1 {
-                    if chunk_idx < self.jit_fn1_entries.len() {
-                        self.jit_fn1_entries[chunk_idx] = Some(f1);
-                    }
+                    self.set_jit_fn1_entry(chunk_idx, Some(f1));
                 }
                 if let Some(c2) = cmp2 {
-                    if chunk_idx < self.jit_cmp2_entries.len() {
-                        self.jit_cmp2_entries[chunk_idx] = Some(c2);
-                    }
+                    self.set_jit_cmp2_entry(chunk_idx, Some(c2));
                 }
                 if chunk_idx < self.jit_tiers.len() {
                     self.jit_tiers[chunk_idx] = if osr_was_turbo {
@@ -10220,7 +10229,11 @@ impl Vm {
         // SAFETY: `Chunk.code` is immutable and append-only in `self.program.chunks`; its
         // heap buffer never moves or frees for the lifetime of `Vm`, even if `eval()` appends new chunks.
         let code_ptr: *const Instr = self.program.chunks[chunk_idx].code.as_ptr();
-        let fuse_ptr: *const u8 = self.get_or_compute_mul_mod_fuse(chunk_idx);
+        let fuse_ptr: *const u8 = if self.program.chunks[chunk_idx].shared.has_mul_mod {
+            self.get_or_compute_mul_mod_fuse(chunk_idx)
+        } else {
+            std::ptr::null()
+        };
         #[cfg(debug_assertions)]
         let code_len: usize = self.program.chunks[chunk_idx].code.len();
 
@@ -11631,7 +11644,7 @@ impl Vm {
                         backedges = backedges.wrapping_add(1);
                         if self.jit_enabled && gen_oid.is_none() {
                             let want_osr = if osr_reenter_pending {
-                                if self.jit_osr_entries[chunk_idx].is_some() {
+                                if self.jit_osr_entries.get(chunk_idx).copied().flatten().is_some() {
                                     true
                                 } else {
                                     backedges == 4
@@ -12963,7 +12976,7 @@ impl Vm {
         {
             return false;
         }
-        for &atom in &sh.prop_order {
+        for &atom in sh.prop_order.iter() {
             let resolved = self.interner.resolve(atom);
             if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
                 return false;
@@ -16420,10 +16433,11 @@ impl Vm {
         if chunk_idx >= self.program.chunks.len() {
             return None;
         }
-        if self.jit_gen_entries.len() < self.program.chunks.len() {
-            self.jit_gen_entries.resize(self.program.chunks.len(), None);
-            self.jit_gen_attempted
-                .resize(self.program.chunks.len(), false);
+        if self.jit_gen_entries.len() <= chunk_idx {
+            self.jit_gen_entries.resize(chunk_idx + 1, None);
+        }
+        if self.jit_gen_attempted.len() <= chunk_idx {
+            self.jit_gen_attempted.resize(chunk_idx + 1, false);
         }
         let entry = match self.jit_gen_entries[chunk_idx] {
             Some(e) => e,
@@ -16799,10 +16813,11 @@ impl Vm {
         if is_async && self.program.chunks[chunk_idx].is_generator {
             return None;
         }
-        if self.jit_gen_entries.len() < self.program.chunks.len() {
-            self.jit_gen_entries.resize(self.program.chunks.len(), None);
-            self.jit_gen_attempted
-                .resize(self.program.chunks.len(), false);
+        if self.jit_gen_entries.len() <= chunk_idx {
+            self.jit_gen_entries.resize(chunk_idx + 1, None);
+        }
+        if self.jit_gen_attempted.len() <= chunk_idx {
+            self.jit_gen_attempted.resize(chunk_idx + 1, false);
         }
         let entry = match self.jit_gen_entries[chunk_idx] {
             Some(e) => e,
@@ -23673,7 +23688,7 @@ impl BaseRuntimeImage {
 pub struct RequestCheckpoint {
     /// Process-unique; compared against `Vm::ckpt_id`.
     id: u64,
-    objects: Box<[JsObject]>,
+    objects: crate::heap::PackedObjects,
     overflow_slots: Box<[Vec<Value>]>,
     strings: Box<[crate::heap::JsStr]>,
     str_intern_len: usize,
@@ -23767,7 +23782,7 @@ pub struct RequestCheckpoint {
 impl RequestCheckpoint {
     /// Approximate heap bytes retained by this checkpoint (for process-wide pool byte capping).
     pub fn approx_bytes(&self) -> usize {
-        let mut total = self.objects.len() * std::mem::size_of::<JsObject>()
+        let mut total = self.objects.approx_bytes()
             + self.overflow_slots.len() * std::mem::size_of::<Vec<Value>>()
             + self.strings.len() * std::mem::size_of::<crate::heap::JsStr>()
             + self.arrays.len() * std::mem::size_of::<Vec<Value>>()
@@ -24095,7 +24110,7 @@ impl Vm {
 
         BaseRuntimeImage {
             heap,
-            interner: self.interner.clone(),
+            interner: Interner::from_frozen(self.interner.freeze()),
             program: self.program.clone(),
             global_slots: self.global_slots.clone(),
             global_lex_flags: self.global_lex_flags.clone(),
@@ -24519,10 +24534,10 @@ impl Vm {
             str_atom_cache: Vec::new(),
             proxy_depth: 0,
             bigint_div_cache: crate::bigint::BigIntDivCache::default(),
-            const_cache: vec![Vec::new(); n_chunks],
+            const_cache: Vec::new(),
             recent_atom_str_slots: Vec::new(),
             recent_const_cache_chunks: Vec::new(),
-            mul_mod_fuse: vec![None; n_chunks],
+            mul_mod_fuse: FxHashMap::default(),
             module_state,
             sources,
             max_stack_frames: 64,
@@ -24555,9 +24570,9 @@ impl Vm {
             orig_reflect_set_oid: img.orig_reflect_set_oid,
             reflect_slot_cache: alloc_reflect_slot_cache(),
             proxy_handler_cache: [(u32::MAX, u16::MAX, u16::MAX, false, 0); 4],
-            jit_fn1_entries: vec![None; n_chunks],
-            jit_cmp2_entries: vec![None; n_chunks],
-            jit_osr_entries: vec![None; n_chunks],
+            jit_fn1_entries: Vec::new(),
+            jit_cmp2_entries: Vec::new(),
+            jit_osr_entries: Vec::new(),
             jit_free_buf_ptr: std::ptr::null_mut(),
             jit_free_buf_len: 0,
             jit_free_buf: Box::new([0u32; 256]),
@@ -24632,8 +24647,8 @@ impl Vm {
             callsite_proto: img.callsite_proto,
             in_prepare_stack_trace: false,
             utf16_cache: crate::utf16_cache::Utf16StrCache::new(),
-            jit_gen_entries: vec![None; n_chunks],
-            jit_gen_attempted: vec![false; n_chunks],
+            jit_gen_entries: Vec::new(),
+            jit_gen_attempted: Vec::new(),
             objects_ptr_fixed,
             internal_store_atoms: img.internal_store_atoms,
             cached_atoms: img.cached_atoms,
@@ -24684,7 +24699,7 @@ impl Vm {
             data_view_headers_len: 0,
             jit_gen_entries_ptr: std::ptr::null(),
             jit_gen_entries_len: 0,
-            jit_gen_raw_ptrs: vec![0; n_chunks],
+            jit_gen_raw_ptrs: Vec::new(),
             orig_fn_call_oid: img.orig_fn_call_oid,
             orig_num_is_integer_oid: img.orig_num_is_integer_oid,
             orig_num_is_safe_integer_oid: img.orig_num_is_safe_integer_oid,
@@ -24842,9 +24857,34 @@ impl Vm {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         debug_assert!(self.can_collect_garbage());
         self.hide_free_ids();
+        // Drop one-shot module bootstrap ICs & constant caches (ModuleFactory / ModuleBody chunks
+        // execute strictly once during module load and never run again across warm requests).
+        for (i, ch) in self.program.chunks.iter_mut().enumerate() {
+            if matches!(ch.kind, ChunkKind::ModuleFactory | ChunkKind::ModuleBody) {
+                if !ch.prop_ics.is_empty() {
+                    ch.prop_ics = Box::new([]);
+                }
+                if !ch.obj_sites.is_empty() {
+                    ch.obj_sites = Box::new([]);
+                }
+                if i < self.const_cache.len() && !self.const_cache[i].is_empty() {
+                    self.const_cache[i] = Vec::new();
+                }
+            }
+        }
+        while self.const_cache.last().is_some_and(|v| v.is_empty()) {
+            self.const_cache.pop();
+        }
+        if self.const_cache.capacity() > self.const_cache.len().saturating_add(64) {
+            self.const_cache.shrink_to_fit();
+        }
         // Release physical mmap tail pages & spike Vec/HashMap capacities from module bootstrap
         // immediately before entering a warm standby pool (major multi-VM RSS savings!).
         self.heap.shrink_after_checkpoint_restore();
+        self.heap.objects.release_tail_pages_tight();
+        if self.heap.str_intern.capacity() > self.heap.str_intern.len().saturating_mul(5) / 4 + 64 {
+            self.heap.str_intern.shrink_to_fit();
+        }
         if self.program.chunks.capacity() > self.program.chunks.len().saturating_add(64) {
             self.program.chunks.shrink_to_fit();
         }
@@ -24898,7 +24938,7 @@ impl Vm {
         }
         RequestCheckpoint {
             id,
-            objects: self.heap.objects.as_slice().to_vec().into_boxed_slice(),
+            objects: crate::heap::PackedObjects::pack(self.heap.objects.as_slice()),
             overflow_slots: self.heap.overflow_slots.clone().into_boxed_slice(),
             strings: self.heap.strings.clone().into_boxed_slice(),
             str_intern_len: self.heap.str_intern.len(),
@@ -25030,7 +25070,7 @@ impl Vm {
             self.jit_osr_attempted.truncate(n);
             self.chunk_jit_profile.truncate(n);
             self.const_cache.truncate(n);
-            self.mul_mod_fuse.truncate(n);
+            self.mul_mod_fuse.retain(|&k, _| (k as usize) < n);
             self.jit_tiers.truncate(n);
             self.jit_entry_flags.truncate(n);
             self.jit_tier_counters.truncate(n);
@@ -25078,7 +25118,7 @@ impl Vm {
 
         // 2. Restore objects & mutable arena prefixes (NOTE: `self.heap.shapes` is NEVER truncated!).
         self.jit_free_buf_len = 0;
-        self.heap.objects.reset_from_slice(&ckpt.objects);
+        self.heap.objects.reset_from_packed(&ckpt.objects);
         self.heap.proto_oids.clear(); // rebuilt from the flags by the next (major) GC
         if same_lineage {
             for &oid in &self.ckpt_promoted_protos {
@@ -25880,7 +25920,7 @@ impl Vm {
             + self.jit_cmp2_entries.capacity() * std::mem::size_of::<Option<JitCmp2Fn>>()
             + self.jit_osr_entries.capacity() * std::mem::size_of::<Option<(usize, JitOsrFn)>>()
             + self.const_cache.capacity() * std::mem::size_of::<Vec<Value>>()
-            + self.mul_mod_fuse.capacity() * std::mem::size_of::<Option<Vec<u8>>>();
+            + self.mul_mod_fuse.capacity() * 32;
         for ch in &self.program.chunks {
             total = total.saturating_add(ch.approx_private_bytes());
         }
@@ -25888,6 +25928,97 @@ impl Vm {
             total = total.saturating_add(cc.capacity() * std::mem::size_of::<Value>());
         }
         total
+    }
+
+    /// Detailed human-readable memory breakdown of `Vm`, `Heap`, and optional `RequestCheckpoint`.
+    pub fn debug_memory_anatomy(&self, ckpt: Option<&RequestCheckpoint>) -> String {
+        use std::fmt::Write;
+        let h = &self.heap;
+        let mut s = String::new();
+        let ov_inner: usize = h.overflow_slots.iter().map(|v| v.capacity() * 8).sum();
+        let arr_inner: usize = h.arrays.iter().map(|v| v.capacity() * 8).sum();
+        let str_inner: usize = h.strings.iter().map(|x| x.heap_bytes()).sum();
+        let cl_inner: usize = h.closures.iter().map(|c| c.upvalues.capacity() * 4).sum();
+        let ns_inner: usize = h.module_namespaces.iter().map(|n| n.live_bindings.capacity() * 12).sum();
+        let chunks_priv: usize = self.program.chunks.iter().map(|c| c.approx_private_bytes()).sum();
+        let chunks_shared: usize = self.program.chunks.iter().map(|c| {
+            c.shared.code.len() * 8
+                + c.shared.consts.len() * 16
+                + c.shared.prop_ic_atoms.len() * 4
+                + c.shared.obj_site_keys.len() * 24
+                + c.shared.local_names.len() * 4
+        }).sum();
+        let cc_inner: usize = self.const_cache.iter().map(|v| v.capacity() * 8).sum();
+        let jit_vecs = self.jit_entries.capacity() * std::mem::size_of::<Option<JitFn>>()
+            + self.jit_fn1_entries.capacity() * std::mem::size_of::<Option<JitFn1>>()
+            + self.jit_cmp2_entries.capacity() * std::mem::size_of::<Option<JitCmp2Fn>>()
+            + self.jit_osr_entries.capacity() * std::mem::size_of::<Option<(usize, JitOsrFn)>>()
+            + self.jit_tiers.capacity()
+            + self.jit_attempted.capacity()
+            + self.jit_osr_attempted.capacity()
+            + self.jit_entry_flags.capacity()
+            + self.jit_tier_counters.capacity() * 4
+            + self.jit_tier_counter_inits.capacity() * 4
+            + self.const_cache.capacity() * std::mem::size_of::<Vec<Value>>()
+            + cc_inner
+            + self.mul_mod_fuse.capacity() * 32;
+        let _ = writeln!(s, "=== VM MEMORY ANATOMY ===");
+        let _ = writeln!(s, "  heap.objects:          {:7.1} KiB (len={} free={} hw={} mmap={})", h.objects.len() as f64 * 64.0 / 1024.0, h.objects.len(), h.total_free_objects(), h.objects.high_water_len(), h.objects.is_fixed_mmap());
+        let _ = writeln!(s, "  heap.shapes:           {:7.1} KiB (count={})", h.shapes.total_bytes() as f64 / 1024.0, h.shapes.shapes.len());
+        let _ = writeln!(s, "  heap.overflow_slots:   {:7.1} KiB (len={} cap={} inner={:.1}K)", (h.overflow_slots.capacity() * 24 + ov_inner) as f64 / 1024.0, h.overflow_slots.len(), h.overflow_slots.capacity(), ov_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.arrays:           {:7.1} KiB (len={} inner={:.1}K)", (h.arrays.capacity() * 24 + arr_inner) as f64 / 1024.0, h.arrays.len(), arr_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.strings:          {:7.1} KiB (len={} inner={:.1}K)", (h.strings.capacity() * std::mem::size_of::<crate::heap::JsStr>() + str_inner) as f64 / 1024.0, h.strings.len(), str_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.str_intern:       {:7.1} KiB (len={} cap={})", (h.str_intern.capacity() * 48) as f64 / 1024.0, h.str_intern.len(), h.str_intern.capacity());
+        let _ = writeln!(s, "  heap.closures:         {:7.1} KiB (len={} inner={:.1}K)", (h.closures.capacity() * std::mem::size_of::<crate::heap::ClosureData>() + cl_inner) as f64 / 1024.0, h.closures.len(), cl_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.upvalues:         {:7.1} KiB (len={})", (h.upvalues.capacity() * std::mem::size_of::<UpvalueState>()) as f64 / 1024.0, h.upvalues.len());
+        let _ = writeln!(s, "  heap.maps+sets:        {:7.1} KiB (maps={} sets={})", h.count_strong_collection_bytes() as f64 / 1024.0, h.maps.len(), h.sets.len());
+        let _ = writeln!(s, "  heap.bound_fns:        {:7.1} KiB (len={} free={})", (h.bound_fns.capacity() * std::mem::size_of::<crate::heap::BoundFnData>()) as f64 / 1024.0, h.bound_fns.len(), h.free_bound_fns.len());
+        let _ = writeln!(s, "  heap.native_fns:       {:7.1} KiB (len={})", (h.native_fns.capacity() * std::mem::size_of::<crate::heap::NativeFnData>()) as f64 / 1024.0, h.native_fns.len());
+        let _ = writeln!(s, "  heap.accessors:        {:7.1} KiB (len={} cap={})", (h.accessors.capacity() * 32) as f64 / 1024.0, h.accessors.len(), h.accessors.capacity());
+        let _ = writeln!(s, "  heap.mod_namespaces:   {:7.1} KiB (len={} inner={:.1}K)", (h.module_namespaces.capacity() * std::mem::size_of::<crate::heap::ModuleNamespaceData>() + ns_inner) as f64 / 1024.0, h.module_namespaces.len(), ns_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.str_l1:           {:7.1} KiB", (h.str_l1.len() * 32) as f64 / 1024.0);
+        let bump_bytes: usize = h.string_arena_stats().2;
+        let headers_bytes = h.array_headers.capacity() * std::mem::size_of::<ArrayHeader>()
+            + h.overflow_headers.capacity() * std::mem::size_of::<ArrayHeader>()
+            + h.closure_headers.capacity() * std::mem::size_of::<ClosureHeader>();
+        let _ = writeln!(s, "  heap.bump+headers:     {:7.1} KiB (bump={:.1}K hdrs={:.1}K)", (bump_bytes + headers_bytes) as f64 / 1024.0, bump_bytes as f64 / 1024.0, headers_bytes as f64 / 1024.0);
+        let _ = writeln!(s, "  heap.free_vecs:        {:7.1} KiB (free_obj={} free_str={})", ((h.free_objects.capacity() + h.free_strings.capacity()) * 4) as f64 / 1024.0, h.free_objects.capacity(), h.free_strings.capacity());
+        let _ = writeln!(s, "  vm.other_caches:       {:7.1} KiB (atom_str={} str_atom={} clean_sp={} shape_keys={})", (self.atom_str_cache.capacity() * 4 + self.str_atom_cache.capacity() * 4 + h.shape_keys_cache.capacity() * 48 + h.shape_own_keys_cache.capacity() * 64 + h.shape_enum_keys_cache.capacity() * 80) as f64 / 1024.0, self.atom_str_cache.capacity(), self.str_atom_cache.capacity(), h.clean_spread_shapes.capacity(), h.shape_keys_cache.len());
+        let _ = writeln!(s, "  interner:              {:7.1} KiB (len={})", self.interner.approx_bytes() as f64 / 1024.0, self.interner.len());
+        let mut warm_chunks = 0usize;
+        let mut mod_body_priv = 0usize;
+        let mut other_priv = 0usize;
+        for ch in &self.program.chunks {
+            let pb = ch.approx_private_bytes();
+            if pb > 0 {
+                warm_chunks += 1;
+                if matches!(ch.kind, kodra_bytecode::ChunkKind::ModuleBody | kodra_bytecode::ChunkKind::ModuleFactory) {
+                    mod_body_priv += pb;
+                } else {
+                    other_priv += pb;
+                }
+            }
+        }
+        let _ = writeln!(s, "  program.chunks_vec:    {:7.1} KiB (len={} warm={} mod_body_priv={:.1}K other_priv={:.1}K shared_ref={:.1}K)", (self.program.chunks.capacity() * std::mem::size_of::<kodra_bytecode::Chunk>() + chunks_priv) as f64 / 1024.0, self.program.chunks.len(), warm_chunks, mod_body_priv as f64 / 1024.0, other_priv as f64 / 1024.0, chunks_shared as f64 / 1024.0);
+        let _ = writeln!(s, "  vm.jit_per_chunk_vecs: {:7.1} KiB (cc_inner={:.1}K)", jit_vecs as f64 / 1024.0, cc_inner as f64 / 1024.0);
+        let _ = writeln!(s, "  vm.module_state:       cells={} records={} env_roots={}", self.module_state.cells.len(), self.module_state.records.len(), self.module_state.env_roots.len());
+        let _ = writeln!(s, "  vm.approx_total:       {:7.1} KiB", self.approx_memory_bytes() as f64 / 1024.0);
+        if let Some(c) = ckpt {
+            let cov: usize = c.overflow_slots.iter().map(|v| v.capacity() * 8).sum();
+            let cstr: usize = c.strings.iter().map(|x| x.heap_bytes()).sum();
+            let ccl: usize = c.closures.iter().map(|x| x.upvalues.capacity() * 4).sum();
+            let cmap: usize = c.maps.iter().map(|m| m.backing_bytes()).sum();
+            let _ = writeln!(s, "=== CHECKPOINT ANATOMY ({:.1} KiB total) ===", c.approx_bytes() as f64 / 1024.0);
+            let _ = writeln!(s, "  ckpt.objects:          {:7.1} KiB (len={} packed)", c.objects.approx_bytes() as f64 / 1024.0, c.objects.len());
+            let _ = writeln!(s, "  ckpt.overflow_slots:   {:7.1} KiB (len={} inner={:.1}K)", (c.overflow_slots.len() * 24 + cov) as f64 / 1024.0, c.overflow_slots.len(), cov as f64 / 1024.0);
+            let _ = writeln!(s, "  ckpt.strings:          {:7.1} KiB (len={} inner={:.1}K)", (c.strings.len() * std::mem::size_of::<crate::heap::JsStr>() + cstr) as f64 / 1024.0, c.strings.len(), cstr as f64 / 1024.0);
+            let _ = writeln!(s, "  ckpt.closures:         {:7.1} KiB (len={} inner={:.1}K)", (c.closures.len() * std::mem::size_of::<crate::heap::ClosureData>() + ccl) as f64 / 1024.0, c.closures.len(), ccl as f64 / 1024.0);
+            let _ = writeln!(s, "  ckpt.upvalues:         {:7.1} KiB (len={})", (c.upvalues.len() * std::mem::size_of::<UpvalueState>()) as f64 / 1024.0, c.upvalues.len());
+            let _ = writeln!(s, "  ckpt.maps:             {:7.1} KiB (len={})", cmap as f64 / 1024.0, c.maps.len());
+            let _ = writeln!(s, "  ckpt.module_state:     {:7.1} KiB", c.module_state.approx_bytes() as f64 / 1024.0);
+            let _ = writeln!(s, "  ckpt.mod_namespaces:   {:7.1} KiB", (c.module_namespaces.len() * std::mem::size_of::<crate::heap::ModuleNamespaceData>()) as f64 / 1024.0);
+        }
+        s
     }
 
     /// Clear compiled JIT entries & reset tier state for chunks evicted by the backend on
@@ -26088,10 +26219,11 @@ impl Vm {
             };
         }
 
+        let ckpt_objects = ckpt.objects.unpack_to_vec();
         check!(first_diff(
             "objects",
             &self.heap.objects,
-            &ckpt.objects,
+            &ckpt_objects,
             |o| {
                 // A promotion to prototype survives the restore on purpose (`ckpt_proto_journal`).
                 format!(

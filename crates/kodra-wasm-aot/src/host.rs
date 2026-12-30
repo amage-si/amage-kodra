@@ -1593,7 +1593,7 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                 }
                 let shape_id = vm.heap.objects[soid as usize].shape;
                 let keys = vm.heap.shapes.get(shape_id).prop_order.clone();
-                for (slot, k) in keys.into_iter().enumerate() {
+                for (slot, &k) in keys.iter().enumerate() {
                     let resolved = vm.interner.resolve(k);
                     if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
                         continue;
@@ -1783,7 +1783,7 @@ pub fn link_kodra_host_for<T: HasVm>(linker: &mut Linker<T>) -> wasmtime::Result
                     }
                     let shape = vm.heap.objects[cur as usize].shape;
                     let prop_order = vm.heap.shapes.get(shape).prop_order.clone();
-                    for atom in prop_order {
+                    for &atom in &*prop_order {
                         if seen.insert(atom) {
                             let resolved = vm.interner.resolve(atom);
                             if resolved.starts_with('\x01') {

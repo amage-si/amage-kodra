@@ -296,3 +296,227 @@ fn compact_request_checkpoint_preserves_str_intern_across_delta_and_gc_restores(
         .expect("post-gc restore check");
     assert_eq!(check, Value::TRUE);
 }
+
+#[test]
+fn frozen_interner_zero_private_bytes_on_cache_hit() {
+    let base_vm = Vm::new();
+    let base_img = base_vm.capture_base_image();
+    let cache = CompiledModuleCache::from_base_image(&base_img);
+
+    let make_loader = || {
+        let mut loader = InMemoryModuleLoader::new();
+        loader.insert(
+            "dep.js",
+            "export const ALPHA_KEY = 42;\nexport function computeAlpha(x) { return x + ALPHA_KEY; }\n",
+        );
+        loader.insert(
+            "entry.js",
+            "import { computeAlpha, ALPHA_KEY } from './dep.js';\nexport const OUT = computeAlpha(ALPHA_KEY);\n",
+        );
+        loader
+    };
+
+    // Cold VM #0 populates cache and swaps onto the shared `Arc<FrozenInterner>`.
+    let mut vm0 = Vm::from_base_image(&base_img);
+    assert_eq!(vm0.interner.approx_bytes(), 0);
+    vm0.module_state.loader = Some(Box::new(make_loader()));
+    eval_module_with_cache(&mut vm0, "entry.js", &cache).expect("vm0 eval");
+    assert_eq!(
+        vm0.interner.approx_bytes(),
+        0,
+        "VM #0 should swap onto the single frozen bundle interner after DFS"
+    );
+
+    // Warm VMs #1..#3 hit the cache with 0 private interner bytes and identical results.
+    for _ in 0..3 {
+        let mut vm = Vm::from_base_image(&base_img);
+        assert_eq!(vm.interner.approx_bytes(), 0);
+        vm.module_state.loader = Some(Box::new(make_loader()));
+        let ns = eval_module_with_cache(&mut vm, "entry.js", &cache).expect("warm eval");
+        assert_eq!(vm.interner.approx_bytes(), 0);
+        let a_out = vm.interner.lookup("OUT").expect("OUT atom");
+        assert_eq!(vm.heap.get_own_prop(ns.as_obj_id().unwrap(), a_out), Some(Value::from_int(84)));
+    }
+
+    // Diverging VM transparently falls back to local compilation without corrupting atoms.
+    let mut div = Vm::from_base_image(&base_img);
+    let _ = div.interner.intern("__unique_diverged_ident__");
+    div.module_state.loader = Some(Box::new(make_loader()));
+    let ns = eval_module_with_cache(&mut div, "entry.js", &cache).expect("diverged eval");
+    let a_out = div.interner.intern("OUT");
+    assert_eq!(div.heap.get_own_prop(ns.as_obj_id().unwrap(), a_out), Some(Value::from_int(84)));
+}
+
+#[test]
+fn packed_objects_lossless_roundtrip_and_compression() {
+    use kodra_vm::heap::{JsObject, ObjKind, PackedObjects, FLAG_GC_FREE, INLINE_SLOTS, NO_EXTRA, NO_OVERFLOW};
+    let mut objs = Vec::with_capacity(200);
+    for i in 0..200u32 {
+        let mut obj = JsObject {
+            shape: i % 17,
+            kind: if i % 5 == 0 { ObjKind::Closure } else { ObjKind::Plain },
+            flags: if i % 2 == 0 { FLAG_GC_FREE } else { 0 },
+            slot_len: (i % 7) as u16,
+            extra: if i % 5 == 0 { i * 3 } else { NO_EXTRA },
+            overflow: if i % 11 == 0 { i } else { NO_OVERFLOW },
+            inline_slots: [Value::UNDEFINED; INLINE_SLOTS],
+        };
+        if (obj.flags & FLAG_GC_FREE) == 0 {
+            let n = (i % 4) as usize;
+            for s in 0..n {
+                obj.inline_slots[s] = Value::from_int((i as i32) * 10 + s as i32);
+            }
+            if i % 13 == 0 {
+                obj.inline_slots[INLINE_SLOTS - 1] = Value::from_f64(3.14159);
+            }
+            if i % 17 == 0 {
+                obj.inline_slots[INLINE_SLOTS - 2] = Value::EMPTY;
+            }
+        }
+        objs.push(obj);
+    }
+
+    let packed = PackedObjects::pack(&objs);
+    assert_eq!(packed.len(), objs.len());
+    assert!(
+        packed.approx_bytes() * 2 < objs.len() * std::mem::size_of::<JsObject>(),
+        "expected >2x compression on realistic sparse/free object slice, got {} vs {}",
+        packed.approx_bytes(),
+        objs.len() * std::mem::size_of::<JsObject>(),
+    );
+    let unpacked = packed.unpack_to_vec();
+    assert_eq!(unpacked.len(), objs.len());
+    for (idx, (orig, got)) in objs.iter().zip(unpacked.iter()).enumerate() {
+        assert_eq!(orig.shape, got.shape, "shape mismatch at {idx}");
+        assert_eq!(orig.kind, got.kind, "kind mismatch at {idx}");
+        assert_eq!(orig.flags, got.flags, "flags mismatch at {idx}");
+        assert_eq!(orig.slot_len, got.slot_len, "slot_len mismatch at {idx}");
+        assert_eq!(orig.extra, got.extra, "extra mismatch at {idx}");
+        assert_eq!(orig.overflow, got.overflow, "overflow mismatch at {idx}");
+        assert_eq!(orig.inline_slots, got.inline_slots, "inline_slots mismatch at {idx}");
+    }
+}
+
+#[test]
+fn capture_checkpoint_drops_module_body_ics_and_preserves_export_fn_mutations() {
+    let mut loader = InMemoryModuleLoader::new();
+    loader.insert(
+        "lib.js",
+        r#"
+        export function stableFn(x) { return x + 1; }
+        export function mutatedFn(x) { return x + 10; }
+        export function mutateNow() { mutatedFn = function(x) { return x + 100; }; }
+        mutatedFn = function(x) { return x + 20; };
+        "#,
+    );
+    loader.insert(
+        "main.js",
+        r#"
+        import { stableFn, mutatedFn, mutateNow } from './lib.js';
+        export function checkBefore() { return stableFn(1) * 1000 + mutatedFn(1); }
+        export function checkAfter() { mutateNow(); return stableFn(1) * 1000 + mutatedFn(1); }
+        "#,
+    );
+
+    let mut vm = Vm::new();
+    vm.module_state.loader = Some(Box::new(loader));
+    let ns = kodra_vm::modules::eval_module(&mut vm, "main.js").expect("eval main");
+    vm.push_host_root(ns);
+    let ckpt = vm.capture_request_checkpoint();
+
+    // Every one-shot ModuleFactory / ModuleBody chunk must have 0 private IC bytes after checkpoint!
+    for ch in &vm.program.chunks {
+        if matches!(ch.kind, kodra_bytecode::ChunkKind::ModuleFactory | kodra_bytecode::ChunkKind::ModuleBody) {
+            assert_eq!(ch.approx_private_bytes(), 0, "ModuleBody/ModuleFactory must release ICs on checkpoint");
+        }
+    }
+
+    // Exported function that IS mutated at top-level and in deferred code must stay live across importers!
+    let a_before = vm.interner.intern("checkBefore");
+    let a_after = vm.interner.intern("checkAfter");
+    let f_before = vm.heap.get_own_prop(ns.as_obj_id().unwrap(), a_before).unwrap();
+    let f_after = vm.heap.get_own_prop(ns.as_obj_id().unwrap(), a_after).unwrap();
+    assert_eq!(vm.call_value(f_before, Value::UNDEFINED, &[]).unwrap(), Value::from_int(2021));
+    assert_eq!(vm.call_value(f_after, Value::UNDEFINED, &[]).unwrap(), Value::from_int(2101));
+
+    // Checkpoint restore rolls back the deferred mutation cleanly!
+    vm.restore_request_checkpoint(&ckpt);
+    assert_eq!(vm.call_value(f_before, Value::UNDEFINED, &[]).unwrap(), Value::from_int(2021));
+}
+
+#[test]
+#[ignore]
+fn anatomy_l100_memory_breakdown() {
+    let mut loader = InMemoryModuleLoader::new();
+    for c in 0..8usize {
+        let mut src = format!(
+            "export const CHUNK_ID_{c} = 'chunk_{c}';\nexport const REGISTRY_{c} = new Map();\n"
+        );
+        let mut fn_i = 0usize;
+        while src.len() < 240_000 {
+            src.push_str(&format!(
+                r#"
+export function validateEntity_{c}_{fn_i}(doc, opts) {{
+  if (!doc || typeof doc !== "object") return {{ ok: false, code: "ERR_{c}_{fn_i}" }};
+  const id = doc._id ?? "anon_{c}_{fn_i}";
+  const status = doc.status ?? "draft";
+  const amount = (doc.amountCents ?? 0) + (doc.taxCents ?? 0) - (doc.discountCents ?? 0);
+  const customer = doc.customer ?? {{ name: "unknown", tier: "std", region: "SP" }};
+  const items = Array.isArray(doc.items) ? doc.items : [];
+  let sum = 0;
+  for (let i = 0; i < items.length; i++) {{
+    const it = items[i];
+    sum += (it.qty ?? 1) * (it.unitPrice ?? 100);
+  }}
+  const tag = status + ":" + customer.tier + ":" + customer.region;
+  const re = /^ORD-{c}-{fn_i}-(\d+)$/;
+  const matched = re.test(String(id));
+  return {{
+    ok: amount >= 0 && sum >= 0,
+    id, tag, amount, sum, matched,
+    meta: {{ chunk: {c}, fn: {fn_i}, flag: opts ? !!opts.strict : false }},
+  }};
+}}
+REGISTRY_{c}.set("k_{fn_i}", {{ chunk: {c}, idx: {fn_i}, label: "schema_{c}_{fn_i}" }});
+"#
+            ));
+            fn_i += 1;
+        }
+        loader.insert(format!("_chunks/shared_{c:02}.js"), src);
+    }
+    let mut entry = String::new();
+    for c in 0..8usize {
+        entry.push_str(&format!(
+            "import {{ validateEntity_{c}_0, REGISTRY_{c}, CHUNK_ID_{c} }} from './_chunks/shared_{c:02}.js';\n"
+        ));
+    }
+    let mut fn_i = 0usize;
+    while entry.len() < 38_000 {
+        entry.push_str(&format!(
+            r#"
+function helper_0_{fn_i}(row, ctx) {{
+  const base = (row.priceCents ?? 0) * (row.qty ?? 1);
+  const fee = Math.round(base * 0.05);
+  return {{ code: "M0_H{fn_i}", net: base - fee, gross: base + fee, region: ctx.region ?? "BR", active: row.status !== "archived" }};
+}}
+"#
+        ));
+        fn_i += 1;
+    }
+    entry.push_str("export function run() { return validateEntity_0_0({ amountCents: 100 }, { strict: true }).amount + REGISTRY_0.size + helper_0_0({ priceCents: 1000, qty: 2 }, { region: 'SP' }).net; }\n");
+    loader.insert("mod_000.js", entry);
+
+    let base_vm = Vm::new();
+    let base_img = base_vm.capture_base_image();
+    let cache = CompiledModuleCache::from_base_image(&base_img);
+
+    let mut vm = Vm::from_base_image(&base_img);
+    vm.module_state.loader = Some(Box::new(loader));
+    let ns = eval_module_with_cache(&mut vm, "mod_000.js", &cache).expect("eval L100");
+    vm.push_host_root(ns);
+    vm.collect_garbage();
+    let ckpt = vm.capture_request_checkpoint();
+    let mut scratch = WorkerVmScratch::new();
+    vm.park_into_scratch(&mut scratch);
+    eprintln!("{}", vm.debug_memory_anatomy(Some(&ckpt)));
+}

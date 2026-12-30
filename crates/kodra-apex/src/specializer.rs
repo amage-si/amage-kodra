@@ -6568,13 +6568,13 @@ fn verify_clean_spreadable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'
     {
         return Err("unclean_shape_for_spread");
     }
-    for &atom in &shape.prop_order {
+    for &atom in shape.prop_order.iter() {
         let s = vm.interner.resolve(atom);
         if s == "__proto__" || s.starts_with('\x01') || parse_canonical_array_index(s).is_some() {
             return Err("shape_has_special_or_index_key");
         }
     }
-    Ok(shape.prop_order.clone())
+    Ok(shape.prop_order.to_vec())
 }
 
 fn verify_clean_enumerable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'static str> {
@@ -6591,13 +6591,13 @@ fn verify_clean_enumerable_shape(vm: &Vm, shape_id: u32) -> Result<Vec<Atom>, &'
     {
         return Err("unclean_shape_for_enum");
     }
-    for &atom in &shape.prop_order {
+    for &atom in shape.prop_order.iter() {
         let s = vm.interner.resolve(atom);
         if s.starts_with('\x01') || parse_canonical_array_index(s).is_some() {
             return Err("shape_has_special_or_index_key");
         }
     }
-    Ok(shape.prop_order.clone())
+    Ok(shape.prop_order.to_vec())
 }
 
 fn object_proto_has_no_enumerable_props(vm: &Vm) -> bool {

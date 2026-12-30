@@ -2,6 +2,13 @@ use kodra_ast::Atom;
 use rustc_hash::FxHashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn empty_prop_order() -> Arc<[Atom]> {
+    static EMPTY: OnceLock<Arc<[Atom]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [Atom; 0])))
+}
 
 const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
@@ -85,15 +92,15 @@ pub struct Shape {
     /// `0` means every property has default `{ writable: true, enumerable: true, configurable: true }`
     /// and `rare.prop_attrs` is `None` (ZERO overhead on normal objects!).
     attr_flags: u8,
-    pub prop_order: Vec<Atom>,
+    pub prop_order: Arc<[Atom]>,
     fast_transitions: [(Atom, ShapeId); 4],
     /// L2-TDM: Cache-friendly single-allocation flat open-addressing property lookup table
     /// (`[header: (cap_mask | (count << 32)), entry_i: (atom.0 | ((slot + 1) << 32))]`).
     /// Built lazily after `LAZY_INDEX_MIN_LOOKUPS` lookups on shapes with `> SMALL_SHAPE_THRESHOLD` keys.
     prop_index: AtomicPtr<u64>,
-    transitions: Option<Box<FxHashMap<Atom, ShapeId>>>,
+    transitions: Option<Arc<FxHashMap<Atom, ShapeId>>>,
     /// Rare side-data (`proto_transitions` & per-slot 3-bit `prop_attrs`), allocated ONLY when used.
-    rare: Option<Box<ShapeRare>>,
+    rare: Option<Arc<ShapeRare>>,
 }
 
 const _: () = assert!(std::mem::size_of::<Shape>() <= 96);
@@ -153,7 +160,7 @@ impl Shape {
             lookup_hits: AtomicU8::new(0),
             has_own_accessor: false,
             attr_flags: 0,
-            prop_order: Vec::new(),
+            prop_order: empty_prop_order(),
             fast_transitions: [(Atom(u32::MAX), u32::MAX); 4],
             prop_index: AtomicPtr::new(std::ptr::null_mut()),
             transitions: None,
@@ -170,11 +177,11 @@ impl Shape {
     fn rare_with_attrs_and_bloom(
         attrs: Option<Vec<u8>>,
         own_accessor_bloom: u64,
-    ) -> Option<Box<ShapeRare>> {
+    ) -> Option<Arc<ShapeRare>> {
         if attrs.is_none() && own_accessor_bloom == 0 {
             return None;
         }
-        Some(Box::new(ShapeRare {
+        Some(Arc::new(ShapeRare {
             proto_transitions: None,
             prop_attrs: attrs,
             own_accessor_bloom,
@@ -269,9 +276,10 @@ impl Shape {
             self.fast_len = (len + 1) as u8;
             0
         } else {
-            let map = self
-                .transitions
-                .get_or_insert_with(|| Box::new(FxHashMap::default()));
+            let map = Arc::make_mut(
+                self.transitions
+                    .get_or_insert_with(|| Arc::new(FxHashMap::default())),
+            );
             let prev_cap = map.capacity();
             map.insert(key, next);
             let new_cap = map.capacity();
@@ -298,7 +306,7 @@ impl Shape {
     /// Release all heap-allocated side buffers owned by an unreachable dead shape without
     /// reusing its `ShapeId` (keeping all own-property ICs sound).
     fn release_dead_buffers(&mut self) {
-        self.prop_order = Vec::new();
+        self.prop_order = empty_prop_order();
         self.fast_len = 0;
         self.fast_transitions = [(Atom(u32::MAX), u32::MAX); 4];
         self.transitions = None;
@@ -447,7 +455,7 @@ impl Shape {
 
     #[inline(always)]
     fn lookup_linear(&self, key: Atom) -> Option<u16> {
-        let slice = self.prop_order.as_slice();
+        let slice: &[Atom] = &self.prop_order;
         let raw = key.0;
         let n = slice.len();
         #[cfg(target_arch = "x86_64")]
@@ -662,9 +670,14 @@ impl ShapeTable {
         }
         if had_local_link || !same_lineage || pruned_count > 0 {
             for sh in &mut self.shapes {
-                if let Some(ref mut rare) = sh.rare {
-                    if let Some(ref mut pt) = rare.proto_transitions {
-                        pt.retain(|&proto, _| proto < obj_wm || proto == INVALID_OBJ);
+                if let Some(ref mut rare_arc) = sh.rare {
+                    let needs_prune = rare_arc.proto_transitions.as_ref().is_some_and(|pt| {
+                        pt.keys().any(|&proto| proto >= obj_wm && proto != INVALID_OBJ)
+                    });
+                    if needs_prune {
+                        if let Some(ref mut pt) = Arc::make_mut(rare_arc).proto_transitions {
+                            pt.retain(|&proto, _| proto < obj_wm || proto == INVALID_OBJ);
+                        }
                     }
                 }
             }
@@ -774,7 +787,8 @@ impl ShapeTable {
         let mut prop_order = Vec::with_capacity(new_len);
         prop_order.extend_from_slice(&parent.prop_order);
         prop_order.push(key);
-        let prop_cap = prop_order.capacity();
+        let prop_cap = prop_order.len();
+        let prop_order: Arc<[Atom]> = Arc::from(prop_order);
         let proto = parent.proto;
         let has_own_accessor = parent.has_own_accessor;
         let own_acc_bloom = parent.own_accessor_bloom();
@@ -846,7 +860,8 @@ impl ShapeTable {
         let mut prop_order = Vec::with_capacity(new_len);
         prop_order.extend_from_slice(&parent.prop_order);
         prop_order.push(key);
-        let prop_cap = prop_order.capacity();
+        let prop_cap = prop_order.len();
+        let prop_order: Arc<[Atom]> = Arc::from(prop_order);
         let mut pa = Vec::with_capacity(new_len);
         match parent.prop_attrs_slice() {
             Some(existing) => pa.extend_from_slice(existing),
@@ -927,8 +942,8 @@ impl ShapeTable {
                 base
             }
         } else {
-            let prop_order = parent.prop_order.clone();
-            let prop_cap = prop_order.capacity();
+            let prop_order = Arc::clone(&parent.prop_order);
+            let prop_cap = 0usize;
             let prop_attrs_cap = pa.capacity();
             let id = self.shapes.len() as ShapeId;
             self.shapes.push(Shape {
@@ -1012,8 +1027,8 @@ impl ShapeTable {
                 }
             }
         }
-        prop_order.shrink_to_fit();
-        let prop_cap = prop_order.capacity();
+        let prop_cap = prop_order.len();
+        let prop_order: Arc<[Atom]> = Arc::from(prop_order);
         let (attr_flags, pa_final) = match pa_opt {
             Some(mut pa) => {
                 let flags = compute_attr_flags(&pa);
@@ -1070,7 +1085,8 @@ impl ShapeTable {
                     prop_order.push(k);
                 }
             }
-            let prop_cap = prop_order.capacity();
+            let prop_cap = prop_order.len();
+            let prop_order: Arc<[Atom]> = Arc::from(prop_order);
             let id = self.shapes.len() as ShapeId;
             self.shapes.push(Shape {
                 proto: base_proto,
@@ -1127,7 +1143,8 @@ impl ShapeTable {
                 }
             }
             let attr_flags = compute_attr_flags(&pa);
-            let prop_cap = prop_order.capacity();
+            let prop_cap = prop_order.len();
+            let prop_order: Arc<[Atom]> = Arc::from(prop_order);
             let (rare, pa_cap) = if attr_flags == 0 {
                 (None, 0)
             } else {
@@ -1209,8 +1226,8 @@ impl ShapeTable {
             return cached;
         }
         let proto = self.shapes[from as usize].proto;
-        let prop_order = self.shapes[from as usize].prop_order.clone();
-        let prop_cap = prop_order.capacity();
+        let prop_order = Arc::clone(&self.shapes[from as usize].prop_order);
+        let prop_cap = 0usize;
         let attr_flags = self.shapes[from as usize].attr_flags;
         let prop_attrs = self.shapes[from as usize]
             .prop_attrs_slice()
@@ -1297,12 +1314,14 @@ impl ShapeTable {
         } else {
             base_next
         };
-        self.shapes[from as usize]
-            .rare
-            .get_or_insert_with(|| Box::new(ShapeRare::default()))
-            .proto_transitions
-            .get_or_insert_with(FxHashMap::default)
-            .insert(new_proto, next);
+        Arc::make_mut(
+            self.shapes[from as usize]
+                .rare
+                .get_or_insert_with(|| Arc::new(ShapeRare::default())),
+        )
+        .proto_transitions
+        .get_or_insert_with(FxHashMap::default)
+        .insert(new_proto, next);
         next
     }
 
@@ -1415,7 +1434,7 @@ mod tests {
         // with_proto preserves key layout
         let re_proto = table.with_proto(small, 99);
         assert_eq!(table.get(re_proto).proto, 99);
-        assert_eq!(table.get(re_proto).prop_order, vec![Atom(1), Atom(2), Atom(3)]);
+        assert_eq!(&*table.get(re_proto).prop_order, &[Atom(1), Atom(2), Atom(3)]);
 
         // Polymorphic fan-out > 4 children from the same root shape (inline 4 + map spill)
         let mut children = Vec::new();

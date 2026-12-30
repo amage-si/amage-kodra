@@ -666,7 +666,7 @@ fn clone_own_enumerable_props(
     vm: &mut Vm,
     src_oid: u32,
     dst_oid: u32,
-    prop_order: Vec<kodra_ast::Atom>,
+    prop_order: std::sync::Arc<[kodra_ast::Atom]>,
     seen: &mut FxHashMap<u32, Value>,
     transfer_set: &FxHashSet<u32>,
     depth: usize,
@@ -674,7 +674,7 @@ fn clone_own_enumerable_props(
     let mut visited_atoms: FxHashSet<kodra_ast::Atom> = FxHashSet::default();
     let src_val = Value::from_obj_id(src_oid);
 
-    for (slot, atom) in prop_order.into_iter().enumerate() {
+    for (slot, &atom) in prop_order.iter().enumerate() {
         let key_str = vm.interner.resolve(atom);
         if key_str.starts_with('\x01') {
             continue;

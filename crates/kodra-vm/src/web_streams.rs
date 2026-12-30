@@ -1681,8 +1681,8 @@ fn fill_headers_from_init(vm: &mut Vm, hid: usize, init: Value) -> Result<(), Va
     }
     // 3. Plain record object `{ "Content-Type": "application/json", ... }`
     let shape = vm.heap.objects[init_oid as usize].shape;
-    let keys: Vec<kodra_ast::Atom> = vm.heap.shapes.get(shape).prop_order.clone();
-    for atom in keys {
+    let keys = vm.heap.shapes.get(shape).prop_order.clone();
+    for &atom in &*keys {
         let name = vm.interner.resolve(atom).to_owned();
         if name.starts_with('\x01') {
             continue;

@@ -1289,6 +1289,24 @@ struct CompiledModuleArtifact {
     required_interner_len: usize,
 }
 
+struct CanonicalInternerState {
+    interner: Interner,
+    frozen: Option<Arc<FrozenInterner>>,
+}
+
+impl CanonicalInternerState {
+    fn get_or_freeze(&mut self) -> Arc<FrozenInterner> {
+        if let Some(ref f) = self.frozen {
+            if f.len() == self.interner.len() {
+                return Arc::clone(f);
+            }
+        }
+        let f = self.interner.freeze();
+        self.frozen = Some(Arc::clone(&f));
+        f
+    }
+}
+
 /// Thread-safe per-bundle cache of compiled ES modules (`Arc<ChunkCode>` + `Arc<SourceFile>` +
 /// static link metadata) anchored to a `BaseRuntimeImage`'s canonical `Interner` prefix.
 ///
@@ -1298,7 +1316,7 @@ struct CompiledModuleArtifact {
 /// transparently falls back to local per-VM compilation.
 pub struct CompiledModuleCache {
     base_len: usize,
-    canonical_interner: std::sync::Mutex<Interner>,
+    canonical_interner: std::sync::Mutex<CanonicalInternerState>,
     entries: std::sync::RwLock<FxHashMap<String, Arc<CompiledModuleArtifact>>>,
 }
 
@@ -1319,9 +1337,30 @@ impl CompiledModuleCache {
         let base_len = cloned.len();
         Self {
             base_len,
-            canonical_interner: std::sync::Mutex::new(cloned),
+            canonical_interner: std::sync::Mutex::new(CanonicalInternerState {
+                interner: cloned,
+                frozen: None,
+            }),
             entries: std::sync::RwLock::new(FxHashMap::default()),
         }
+    }
+
+    /// Swap `vm.interner` onto the shared `Arc<FrozenInterner>` (0 private bytes) if aligned.
+    pub(crate) fn attach_vm_frozen(&self, vm: &mut Vm) {
+        let target_len = vm.interner.len();
+        if target_len < self.base_len {
+            return;
+        }
+        let frozen = {
+            let mut state = self.canonical_interner.lock().unwrap();
+            if target_len > state.interner.len() {
+                return;
+            }
+            state.get_or_freeze()
+        };
+        let _ = vm
+            .interner
+            .attach_frozen_after(self.base_len, &frozen, target_len);
     }
 
     /// Number of compiled modules currently cached.
@@ -1626,6 +1665,13 @@ fn load_link_eval_entry_cached(
     let mut batch: Vec<CompiledModuleEntry> = Vec::new();
     let mut batch_index: FxHashMap<String, usize> = FxHashMap::default();
     load_graph_dfs_cached(vm, entry_id, entry_source, cache, &mut batch, &mut batch_index)?;
+    // If this cold VM compiled cache misses incrementally, swap it onto the single frozen
+    // bundle `Arc<FrozenInterner>` now so even VM #0 retains 0 private interner bytes.
+    if let Some(c) = cache {
+        if vm.interner.approx_bytes() > 0 {
+            c.attach_vm_frozen(vm);
+        }
+    }
 
     // Phase 2: Link, validate exports & imports, build live namespace objects (batch shapes!)
     let helpers = ensure_native_helpers(vm);
@@ -1825,6 +1871,7 @@ fn extract_module_static_meta_with_interner(
                 }
                 StmtKind::FnDecl(func) => {
                     if let Some(name) = func.name {
+                        hoisted_fn_set.insert(name);
                         record_local(name, false);
                         direct_export_specs.push((name, name));
                     }
@@ -1839,7 +1886,12 @@ fn extract_module_static_meta_with_interner(
             },
             StmtKind::ExportDefault(kind) => {
                 let slot_atom = match kind {
-                    ExportDefaultKind::FnDecl(func) => func.name.unwrap_or(default_slot_atom),
+                    ExportDefaultKind::FnDecl(func) => {
+                        if let Some(name) = func.name {
+                            hoisted_fn_set.insert(name);
+                        }
+                        func.name.unwrap_or(default_slot_atom)
+                    }
                     ExportDefaultKind::ClassDecl(cls) => cls.name.unwrap_or(default_slot_atom),
                     ExportDefaultKind::Expr(_) => default_slot_atom,
                 };
@@ -1985,12 +2037,14 @@ fn try_load_from_compiled_cache(
         .ok()
         .and_then(|e| e.get(mod_id).cloned())
     {
-        let synced = {
-            let canon = cache.canonical_interner.lock().unwrap();
-            let req = artifact.required_interner_len.min(canon.len());
-            vm.interner
-                .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req])
+        let frozen = {
+            let mut state = cache.canonical_interner.lock().unwrap();
+            state.get_or_freeze()
         };
+        let req = artifact.required_interner_len.min(frozen.len());
+        let synced = vm
+            .interner
+            .attach_frozen_after(cache.base_len, &frozen, req);
         if !synced {
             return Ok(None);
         }
@@ -2032,19 +2086,22 @@ fn try_load_from_compiled_cache(
     ));
 
     let compile_res: Result<(Arc<CompiledModuleArtifact>, bool), CacheCompileErr> = {
-        let mut canon = cache.canonical_interner.lock().unwrap();
+        let mut state = cache.canonical_interner.lock().unwrap();
         if let Some(existing) = cache
             .entries
             .read()
             .ok()
             .and_then(|e| e.get(mod_id).cloned())
         {
-            let req = existing.required_interner_len.min(canon.len());
+            let frozen = state.get_or_freeze();
+            let req = existing.required_interner_len.min(frozen.len());
             let synced = vm
                 .interner
-                .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req]);
+                .attach_frozen_after(cache.base_len, &frozen, req);
             Ok((existing, synced))
         } else {
+            state.frozen = None;
+            let mut canon = &mut state.interner;
             let mut compile_inner = || -> Result<Arc<CompiledModuleArtifact>, CacheCompileErr> {
                 let program = kodra_parser::parse_module(loaded.executable_str(), &mut canon)
                     .map_err(|e| CacheCompileErr::SyntaxErr {
@@ -2151,10 +2208,12 @@ fn try_load_from_compiled_cache(
             };
             match compile_inner() {
                 Ok(artifact) => {
-                    let req = artifact.required_interner_len.min(canon.len());
-                    let synced = vm
-                        .interner
-                        .sync_from_canonical_after(cache.base_len, &canon.strings_slice()[..req]);
+                    let req = artifact.required_interner_len.min(state.interner.len());
+                    let synced = vm.interner.sync_from_interner_after(
+                        cache.base_len,
+                        &state.interner,
+                        req,
+                    );
                     if let Ok(mut w) = cache.entries.write() {
                         w.insert(mod_id.to_owned(), Arc::clone(&artifact));
                     }
@@ -2474,6 +2533,9 @@ fn link_batch(
                 && ((mode == BindingMaterializeMode::PrivateOnInit
                     && (meta.hoisted_var_set.contains(&name)
                         || meta.hoisted_fn_set.contains(&name)))
+                    || (mode == BindingMaterializeMode::ExportedOnEval
+                        && meta.hoisted_fn_set.contains(&name)
+                        && !meta.mut_info.mutated_anywhere.contains(&name))
                     || (meta.top_lex_decl_idx.contains_key(&name)
                         && !meta.mut_info.tdz_observable.contains(&name)));
 
@@ -3552,6 +3614,7 @@ fn inner_evaluate_module(
 struct ModuleMutationInfo {
     has_direct_eval: bool,
     mutated_in_deferred: FxHashSet<Atom>,
+    mutated_anywhere: FxHashSet<Atom>,
     tdz_observable: FxHashSet<Atom>,
 }
 
@@ -3565,6 +3628,7 @@ struct MutationScanner<'a> {
     in_hoisted_top_fn: bool,
     has_direct_eval: bool,
     mutated_in_deferred: FxHashSet<Atom>,
+    mutated_anywhere: FxHashSet<Atom>,
     tdz_observable: FxHashSet<Atom>,
 }
 
@@ -3584,6 +3648,7 @@ fn scan_module_mutations(
         in_hoisted_top_fn: false,
         has_direct_eval: false,
         mutated_in_deferred: FxHashSet::default(),
+        mutated_anywhere: FxHashSet::default(),
         tdz_observable: FxHashSet::default(),
     };
     for (stmt_idx, stmt) in program.body.iter().enumerate() {
@@ -3593,6 +3658,7 @@ fn scan_module_mutations(
     ModuleMutationInfo {
         has_direct_eval: scanner.has_direct_eval,
         mutated_in_deferred: scanner.mutated_in_deferred,
+        mutated_anywhere: scanner.mutated_anywhere,
         tdz_observable: scanner.tdz_observable,
     }
 }
@@ -3617,8 +3683,11 @@ impl<'a> MutationScanner<'a> {
     #[inline]
     fn record_write(&mut self, atom: Atom) {
         self.record_ref(atom);
-        if self.in_deferred && !self.is_shadowed(atom) && self.local_env_names.contains(&atom) {
-            self.mutated_in_deferred.insert(atom);
+        if !self.is_shadowed(atom) && self.local_env_names.contains(&atom) {
+            self.mutated_anywhere.insert(atom);
+            if self.in_deferred {
+                self.mutated_in_deferred.insert(atom);
+            }
         }
     }
 

@@ -2940,7 +2940,8 @@ mod tests {
         // Verify OSR chunk actually compiled & cached!
         let sum_idx = find_chunk(&vm, "sumLoop");
         assert!(
-            vm.jit_osr_entries[sum_idx].is_some() || vm.jit_entries[sum_idx].is_some(),
+            vm.jit_osr_entries.get(sum_idx).copied().flatten().is_some()
+                || vm.jit_entries[sum_idx].is_some(),
             "sumLoop must OSR or JIT-compile under ApexBackend"
         );
 

@@ -2944,7 +2944,7 @@ fn is_clean_spread_shape(vm: &mut Vm, shape_id: crate::shape::ShapeId) -> bool {
     if shape.has_own_accessor || shape.has_non_default_attrs() || shape.proto != vm.heap.object_proto {
         return false;
     }
-    for &atom in &shape.prop_order {
+    for &atom in shape.prop_order.iter() {
         let resolved = vm.interner.resolve(atom);
         if resolved.starts_with('\x01') && !resolved.starts_with("\x01sym:") {
             return false;
@@ -3092,7 +3092,7 @@ pub extern "C" fn jit_object_spread_fast(vm: *mut Vm, dst_bits: u64, src_bits: u
             // ECMA-262 `CopyDataProperties` on `arguments`: skip non-enumerable `length`, `callee`, and `[Symbol.iterator]`.
             let sym_iter_id = vm_ref.well_known_symbol_id("iterator");
             let keys = vm_ref.heap.shapes.get(sobj.shape).prop_order.clone();
-            for (slot, k) in keys.into_iter().enumerate() {
+            for (slot, &k) in keys.iter().enumerate() {
                 if k == kodra_ast::atoms::LENGTH {
                     continue;
                 }
