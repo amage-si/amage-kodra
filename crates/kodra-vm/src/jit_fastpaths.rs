@@ -1245,6 +1245,12 @@ pub extern "C" fn jit_str_char_at_fast(vm: *mut Vm, str_bits: u64, idx_bits: u64
     if b0 >= 0xF0 {
         return Value::EMPTY.bits();
     }
+    if b0 == 0xEF {
+        let s = unsafe { vm_ref.heap.strings.get_unchecked(sid as usize) }.as_str();
+        if let Some((_, next)) = kodra_ast::wtf16::next_code_point_slice(s, b_start) {
+            return alloc_str_slice_fast(vm_ref, sid, b_start, next);
+        }
+    }
     let clen = if b0 < 0xE0 { 2 } else { 3 };
     alloc_str_slice_fast(vm_ref, sid, b_start, b_start + clen)
 }
@@ -5567,6 +5573,9 @@ pub extern "C" fn jit_str_repeat_fast(vm: *mut Vm, str_bits: u64, count_bits: u6
         return Value::EMPTY.bits();
     };
     if total > 64 * 1024 * 1024 {
+        return Value::EMPTY.bits();
+    }
+    if count > 1 && kodra_ast::wtf16::can_fuse_boundary(bytes, bytes) {
         return Value::EMPTY.bits();
     }
     let out_sid = if total <= STR_INTERN_MAX_LEN {

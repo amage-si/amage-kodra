@@ -6989,7 +6989,7 @@ fn const_str_index_of(vm: &Vm, sid: u32, nid: u32, from_f: f64) -> i32 {
 
 fn append_const_to_string(vm: &Vm, v: Value, out: &mut String) -> Result<(), &'static str> {
     if let Some(sid) = v.as_str_id() {
-        out.push_str(vm.heap.str_ref(sid));
+        kodra_ast::wtf16::push_str_fused(out, vm.heap.str_ref(sid));
     } else if let Some(i) = v.as_int() {
         out.push_str(&i.to_string());
     } else if let Some(f) = v.as_f64() {

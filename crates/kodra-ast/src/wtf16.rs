@@ -634,6 +634,26 @@ pub fn next_code_point_slice(s: &str, byte_idx: usize) -> Option<(&str, usize)> 
     Some((&s[byte_idx..next], next))
 }
 
+/// Exact ECMA-262 code point count for `String.prototype[Symbol.iterator]` (e.g. `[...s].length`).
+/// Each supplementary astral scalar counts as 1, each lone surrogate (7-byte sentinel) counts as 1,
+/// and each escaped `U+FDD0` (6-byte sentinel) counts as 1.
+#[inline]
+pub fn code_point_count(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
+    if !has_sentinel(s.as_bytes()) {
+        return s.chars().count();
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while let Some((_, next)) = next_code_point_slice(s, pos) {
+        count += 1;
+        pos = next;
+    }
+    count
+}
+
 /// Fuse any adjacent high+low lone surrogate escape sequences inside a concatenated `wtf16` string.
 /// Zero-copy fast path whenever no sentinel byte `0xEF 0xB7 0x90` is present.
 #[inline]

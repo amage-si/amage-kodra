@@ -8883,7 +8883,12 @@ fn regex_pattern_requires_non_ascii(pattern: &str, flags: &str) -> bool {
         return false;
     }
     let bytes = pattern.as_bytes();
-    if bytes.len() < 3 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' || bytes[1] == b'^' {
+    if bytes.len() < 3
+        || bytes[0] != b'['
+        || bytes[bytes.len() - 1] != b']'
+        || bytes[1] == b'^'
+        || kodra_ast::wtf16::has_sentinel(bytes)
+    {
         return false;
     }
     let inner = &pattern[1..pattern.len() - 1];

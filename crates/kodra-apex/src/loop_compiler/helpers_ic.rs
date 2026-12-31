@@ -4605,9 +4605,10 @@
         clean
     }
 
-    /// Zero-allocation `[...str].length` fast path: returns exact Unicode codepoint count
-    /// (`O(1)` for ASCII, `s.chars().count()` for UTF-8) when `String.prototype[Symbol.iterator]`
-    /// is clean; returns `Value::EMPTY` on non-string or monkey-patched iterator.
+    /// Zero-allocation `[...str].length` fast path: returns exact ECMA-262 code point count
+    /// (`O(1)` for ASCII, `wtf16::code_point_count` for UTF-8/WTF-16) when
+    /// `String.prototype[Symbol.iterator]` is clean; returns `Value::EMPTY` on non-string
+    /// or monkey-patched iterator.
     extern "C" fn loop_spread_str_length(vm: *mut Vm, src_bits: u64) -> u64 {
         let Some(sid) = Value::from_bits(src_bits).as_str_id() else {
             return Value::EMPTY.bits();
@@ -4620,7 +4621,7 @@
         let count = if js.is_ascii_fast() {
             js.len()
         } else {
-            js.as_str().chars().count()
+            kodra_ast::wtf16::code_point_count(js.as_str())
         };
         if count <= i32::MAX as usize {
             Value::from_int(count as i32).bits()

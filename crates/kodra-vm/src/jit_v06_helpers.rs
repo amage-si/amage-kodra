@@ -260,14 +260,30 @@ pub extern "C" fn jit_array_spread(vm: *mut Vm, arr_bits: u64, src_bits: u64) ->
                             .heap
                             .ensure_owned_array_id_with_cap(arr_oid, s_owned.len().min(64))
                             as usize;
-                        let mut buf = [0u8; 4];
-                        for ch in s_owned.chars() {
-                            let csid = if (ch as u32) < 0x80 {
-                                vm.heap.ascii_char_sids[ch as usize]
-                            } else {
-                                vm.heap.alloc_str(ch.encode_utf8(&mut buf))
-                            };
-                            vm.heap.arrays[dst_extra].push(Value::from_str_id(csid));
+                        if kodra_ast::wtf16::has_sentinel(s_owned.as_bytes()) {
+                            let mut pos = 0usize;
+                            while let Some((piece, next)) =
+                                kodra_ast::wtf16::next_code_point_slice(&s_owned, pos)
+                            {
+                                let pb = piece.as_bytes();
+                                let csid = if pb.len() == 1 && pb[0] < 0x80 {
+                                    vm.heap.ascii_char_sids[pb[0] as usize]
+                                } else {
+                                    vm.heap.alloc_str(piece)
+                                };
+                                vm.heap.arrays[dst_extra].push(Value::from_str_id(csid));
+                                pos = next;
+                            }
+                        } else {
+                            let mut buf = [0u8; 4];
+                            for ch in s_owned.chars() {
+                                let csid = if (ch as u32) < 0x80 {
+                                    vm.heap.ascii_char_sids[ch as usize]
+                                } else {
+                                    vm.heap.alloc_str(ch.encode_utf8(&mut buf))
+                                };
+                                vm.heap.arrays[dst_extra].push(Value::from_str_id(csid));
+                            }
                         }
                         vm.heap.sync_array_header(dst_extra);
                         vm.sync_jit_ptrs();
