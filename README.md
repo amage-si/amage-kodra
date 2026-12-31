@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/release-v0.13.1-FF2E4D?style=flat-square" alt="v0.13.1" />
   <img src="https://img.shields.io/badge/Test262-99.04%25%20(31%20ES%20suites)-2EA043?style=flat-square" alt="Test262 99.04%" />
-  <img src="https://img.shields.io/badge/tests-1%2C509%20passed%20%C2%B7%200%20warnings-0EA5E9?style=flat-square" alt="1,509 tests" />
+  <img src="https://img.shields.io/badge/tests-1%2C520%20passed%20%C2%B7%200%20warnings-0EA5E9?style=flat-square" alt="1,520 tests" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
 
@@ -41,6 +41,7 @@
   - Fixed UTF-16 / WTF-16 string spread parity (surrogate pairs, lone surrogates, and noncharacter `U+FDD0`) across Interpreter, Baseline, Apex, and Turbo tiers.
   - Added the reproducible zero-dependency differential suite [`benchmarks/convex_invariants.mjs`](benchmarks/convex_invariants.mjs) against live Node V8.
   - Cleaned hardcoded local paths and anonymized private deployment/host identifiers in public repository files (license remains **Apache-2.0**).
+- **Verified on `v0.13.1`:** **`1,520 / 1,520`** workspace tests (`0` warnings), **`38,534 / 38,909` (`99.04%`)** TC39 Test262 across 31 ES suites (`0` regressions, `0` crashes, `0` diffs across `--no-jit`, `--jit`, and `KODRA_TURBO=all`), **`0/0/0`** diffs on `benchmarks/convex_invariants.mjs` (`--edge` + 3 seeds × `9,216` rows), and **`0`** failures on `scripts/diff_fuzz.mjs` (`6,342` runs, `~3.44M` assertions).
 
 ### `v0.13.0` Baseline Highlights *(Historical — 2026-12-30)*
 
