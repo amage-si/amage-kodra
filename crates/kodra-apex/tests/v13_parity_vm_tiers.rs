@@ -43,13 +43,14 @@ impl JitBackend for Pinned {
         match self.tier {
             Tier::Baseline => JitCompileOutcome::Ineligible("pinned to Tier-1"),
             Tier::Loop => self.inner.apex.compile_loop_chunk(vm, chunk_idx),
-            _ => match self.inner.apex.compile_turbo_chunk(vm, chunk_idx) {
+            Tier::Turbo => match self.inner.apex.compile_turbo_chunk(vm, chunk_idx) {
                 Some(func) => JitCompileOutcome::Compiled {
                     func,
                     tier: kodra_diag::JitTier::BoxedOpt,
                 },
                 None => self.inner.compile_chunk_opt(vm, chunk_idx),
             },
+            Tier::Apex | Tier::Interpreter => self.inner.compile_chunk_opt(vm, chunk_idx),
         }
     }
     fn take_last_fast_entries(&mut self) -> (Option<JitFn1>, Option<JitCmp2Fn>) {
@@ -86,11 +87,15 @@ impl JitBackend for Pinned {
 
 fn eval_on_tier(tier: Tier, src: &str) -> String {
     let mut vm = Vm::new();
-    if tier != Tier::Interpreter {
-        vm.attach_jit(Box::new(Pinned {
-            inner: ApexBackend::new(),
-            tier,
-        }));
+    match tier {
+        Tier::Interpreter => vm.jit_enabled = false,
+        _ => {
+            vm.jit_enabled = true;
+            vm.set_jit_backend(Box::new(Pinned {
+                inner: ApexBackend::new(),
+                tier,
+            }));
+        }
     }
     let val = vm
         .eval(src)
