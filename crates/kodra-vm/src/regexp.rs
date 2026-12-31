@@ -60,6 +60,57 @@ thread_local! {
     /// Memoized ASCII 0..128 bitmasks for `UnicodeProp` items (`\p{P}`, `\p{S}`, `\p{L}`, etc.).
     static UNICODE_PROP_ASCII_CACHE: RefCell<FxHashMap<(u8, u32, u8), AsciiSet>> =
         RefCell::new(FxHashMap::default());
+    /// `true` while executing inside a sandboxed VM (`max_heap_bytes != 0`) so lazy
+    /// `unicode_compiled` / `jit_compiled` `OnceCell` fills report their byte growth.
+    static ACTIVE_LAZY_REGEX_GROWTH_TRACKING: Cell<bool> = const { Cell::new(false) };
+    /// Fast 1-byte flag indicating `LAZY_REGEX_GROWTH_EVENTS` has pending entries to drain.
+    static LAZY_REGEX_GROWTH_NONEMPTY: Cell<bool> = const { Cell::new(false) };
+    /// Pending `(compiled_id, new_approx_bytes, growth_delta)` events from lazy `OnceCell` fills.
+    static LAZY_REGEX_GROWTH_EVENTS: RefCell<Vec<(u64, usize, usize)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Enable or disable thread-local tracking of lazy `CompiledRegexInner` `OnceCell` growth
+/// (`unicode_compiled`, `jit_compiled`). Returns the previous setting.
+#[inline]
+pub fn set_active_lazy_regex_growth_tracking(active: bool) -> bool {
+    ACTIVE_LAZY_REGEX_GROWTH_TRACKING.with(|c| {
+        let prev = c.get();
+        c.set(active);
+        prev
+    })
+}
+
+/// Fast TLS check whether any lazy `CompiledRegexInner` growth events are pending.
+#[inline(always)]
+pub fn has_pending_lazy_regex_growth() -> bool {
+    LAZY_REGEX_GROWTH_NONEMPTY.with(|c| c.get())
+}
+
+/// Drain all pending `(compiled_id, new_approx_bytes, growth_delta)` lazy growth events.
+#[cold]
+#[inline(never)]
+pub fn drain_lazy_regex_growth(mut f: impl FnMut(u64, usize, usize)) {
+    LAZY_REGEX_GROWTH_NONEMPTY.with(|c| c.set(false));
+    LAZY_REGEX_GROWTH_EVENTS.with(|cell| {
+        let mut events = cell.borrow_mut();
+        for (cid, new_bytes, delta) in events.drain(..) {
+            f(cid, new_bytes, delta);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn record_lazy_regex_growth(inner: &CompiledRegexInner, delta: usize) {
+    if ACTIVE_LAZY_REGEX_GROWTH_TRACKING.with(|c| c.get()) {
+        let cid = inner.compiled_id;
+        let new_bytes = inner.approx_bytes();
+        LAZY_REGEX_GROWTH_EVENTS.with(|cell| {
+            cell.borrow_mut().push((cid, new_bytes, delta));
+        });
+        LAZY_REGEX_GROWTH_NONEMPTY.with(|c| c.set(true));
+    }
 }
 
 /// Set the active thread-local anti-ReDoS RegExp step limit (`0` = unrestricted).
@@ -12536,37 +12587,45 @@ pub struct CompiledRegexInner {
 #[derive(Clone)]
 pub struct CompiledRegex(Rc<CompiledRegexInner>);
 
+impl CompiledRegexInner {
+    /// Approximate heap bytes retained by this compiled RegExp (ASCII bytecode, tables,
+    /// lazy Unicode engine, and optional RE# DFA), used for `--max-heap-mb` accounting.
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<CompiledRegexInner>()
+            + self.group_names.capacity() * std::mem::size_of::<Option<String>>()
+            + self.ascii_code.capacity() * std::mem::size_of::<AsciiInst>()
+            + self.ascii_classes.capacity() * std::mem::size_of::<AsciiSet>()
+            + self.ascii_class_swar_excl.capacity() * std::mem::size_of::<ClassScanKind>()
+            + self.ascii_nibble_luts.capacity() * std::mem::size_of::<([u8; 16], [u8; 16])>()
+            + self.ascii_literals.capacity()
+            + self.ascii_templates.capacity()
+            + self.ascii_swar_blocks.capacity() * std::mem::size_of::<SwarBlock>()
+            + self.ascii_literal_alts.capacity() * std::mem::size_of::<LiteralAltData>()
+            + self.ascii_lazy_guards.capacity() * std::mem::size_of::<LazyStopGuard>()
+            + self.ascii_linear_ops.capacity() * std::mem::size_of::<LinearDetOp>();
+        if self.resharp.is_some() {
+            bytes = bytes.saturating_add(8192);
+        }
+        if self.unicode_compiled.get().is_some() {
+            bytes = bytes.saturating_add(4096);
+        }
+        if self.ascii_trie.is_some() {
+            bytes = bytes.saturating_add(2048);
+        }
+        if self.jit_compiled.get().and_then(|o| o.as_ref()).is_some() {
+            bytes = bytes.saturating_add(4096);
+        }
+        bytes
+    }
+}
+
 impl CompiledRegex {
     /// Approximate heap bytes retained by this compiled RegExp (ASCII bytecode, tables,
     /// lazy Unicode engine, and optional RE# DFA), used for `--max-heap-mb` accounting.
     #[inline]
     pub fn approx_bytes(&self) -> usize {
-        let inner = &*self.0;
-        let mut bytes = std::mem::size_of::<CompiledRegexInner>()
-            + inner.group_names.capacity() * std::mem::size_of::<Option<String>>()
-            + inner.ascii_code.capacity() * std::mem::size_of::<AsciiInst>()
-            + inner.ascii_classes.capacity() * std::mem::size_of::<AsciiSet>()
-            + inner.ascii_class_swar_excl.capacity() * std::mem::size_of::<ClassScanKind>()
-            + inner.ascii_nibble_luts.capacity() * std::mem::size_of::<([u8; 16], [u8; 16])>()
-            + inner.ascii_literals.capacity()
-            + inner.ascii_templates.capacity()
-            + inner.ascii_swar_blocks.capacity() * std::mem::size_of::<SwarBlock>()
-            + inner.ascii_literal_alts.capacity() * std::mem::size_of::<LiteralAltData>()
-            + inner.ascii_lazy_guards.capacity() * std::mem::size_of::<LazyStopGuard>()
-            + inner.ascii_linear_ops.capacity() * std::mem::size_of::<LinearDetOp>();
-        if inner.resharp.is_some() {
-            bytes = bytes.saturating_add(8192);
-        }
-        if inner.unicode_compiled.get().is_some() {
-            bytes = bytes.saturating_add(4096);
-        }
-        if inner.ascii_trie.is_some() {
-            bytes = bytes.saturating_add(2048);
-        }
-        if inner.jit_compiled.get().and_then(|o| o.as_ref()).is_some() {
-            bytes = bytes.saturating_add(4096);
-        }
-        bytes
+        self.0.approx_bytes()
     }
 }
 
@@ -13045,7 +13104,9 @@ impl CompiledRegexInner {
                 fast_path: FastPath::None,
             },
         };
-        let _ = self.unicode_compiled.set(Box::new(uc));
+        if self.unicode_compiled.set(Box::new(uc)).is_ok() {
+            record_lazy_regex_growth(self, 4096);
+        }
         self.unicode_compiled.get().unwrap()
     }
     #[inline(always)]
@@ -13485,7 +13546,10 @@ impl CompiledRegexInner {
     #[inline(never)]
     fn compile_jit_cold(&self) -> Option<&crate::regexp_jit::CompiledJitRegex> {
         let compiled = crate::regexp_jit::compile_ascii_jit(self);
-        let _ = self.jit_compiled.set(compiled);
+        let has_jit = compiled.is_some();
+        if self.jit_compiled.set(compiled).is_ok() && has_jit {
+            record_lazy_regex_growth(self, 4096);
+        }
         self.jit_compiled.get().and_then(|o| o.as_deref())
     }
 

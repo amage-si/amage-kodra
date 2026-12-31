@@ -535,12 +535,32 @@ pub enum Op {
 
     // ---- Calls & Safepoints ----
     /// General JS call (uses inline direct JIT->JIT dispatch + cold `jit_call_at`).
-    CallJs { callee: ValueId, this_val: ValueId, args: ValueRange, is_method: bool },
+    CallJs {
+        callee: ValueId,
+        this_val: ValueId,
+        args: ValueRange,
+        is_method: bool,
+        deopt: DeoptId,
+        call_dst: u16,
+    },
     /// Fast direct self-recursion call when `callee == TAG_OBJ | vm.jit_closure_obj` (skips
     /// `call_js_stub`, `TurboCallIc`, `ClosureHeader`, and `jit_closure_*` save/restore!).
-    CallSelf { callee: ValueId, this_val: ValueId, args: ValueRange },
+    CallSelf {
+        callee: ValueId,
+        this_val: ValueId,
+        args: ValueRange,
+        deopt: DeoptId,
+        call_dst: u16,
+    },
     /// Direct call to known `chunk_idx` (uses direct register/JitFn dispatch).
-    CallDirectChunk { chunk_idx: u32, callee_bits: u64, this_val: ValueId, args: ValueRange },
+    CallDirectChunk {
+        chunk_idx: u32,
+        callee_bits: u64,
+        this_val: ValueId,
+        args: ValueRange,
+        deopt: DeoptId,
+        call_dst: u16,
+    },
     /// Zero-deopt guarded direct call to a `jit_fastpaths` builtin (`charCodeAt`, `slice`,
     /// `Array.push`, `RegExp.test/exec`, `Map.get/has/set`, `Set.has/add`, `Object.keys`, etc.).
     /// Falls back cleanly to cold `jit_call` if `callee != TAG_OBJ | expected_oid` or fastpath returns `EMPTY`.
@@ -935,6 +955,9 @@ impl Op {
             | Op::GenericGte { deopt, .. }
             | Op::GetElemGeneric { deopt, .. }
             | Op::LoadGlobal { deopt, .. }
+            | Op::CallJs { deopt, .. }
+            | Op::CallSelf { deopt, .. }
+            | Op::CallDirectChunk { deopt, .. }
             | Op::GcSafepoint { deopt }
             | Op::Deopt { deopt } => deopt,
             _ => DeoptId::NONE,
@@ -978,6 +1001,9 @@ impl Op {
             | Op::GenericGte { deopt, .. }
             | Op::GetElemGeneric { deopt, .. }
             | Op::LoadGlobal { deopt, .. }
+            | Op::CallJs { deopt, .. }
+            | Op::CallSelf { deopt, .. }
+            | Op::CallDirectChunk { deopt, .. }
             | Op::GcSafepoint { deopt }
             | Op::Deopt { deopt } => *deopt = new_deopt,
             _ => {}
@@ -1472,6 +1498,7 @@ impl TurboFunc {
                 callee,
                 this_val,
                 args,
+                ..
             }
             | Op::CallFastNative {
                 callee,
@@ -1784,6 +1811,7 @@ impl TurboFunc {
                 callee,
                 this_val,
                 args,
+                ..
             }
             | Op::CallFastNative {
                 callee,

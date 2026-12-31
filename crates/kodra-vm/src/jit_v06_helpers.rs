@@ -532,6 +532,44 @@ pub extern "C" fn jit_call_spread(
     }
 }
 
+/// Unwind-safe variant of `jit_call_spread` used by `baseline` and `loop_compiler` call sites
+/// that handle a `JIT_GC_SAFEPOINT_BITS` return by spilling their frame down to `jit_depth == 0`.
+pub extern "C" fn jit_call_spread_unwindable(
+    vm: *mut Vm,
+    callee_bits: u64,
+    recv_bits: u64,
+    args_bits: u64,
+    is_method: u32,
+    site: u64,
+) -> u64 {
+    let vm_ref = unsafe { &mut *vm };
+    let callee_v = Value::from_bits(callee_bits);
+    if vm_ref.heap.max_heap_bytes != 0
+        && vm_ref.can_unwind_nested_for_gc()
+        && callee_v.as_obj_id().is_some_and(|oid| {
+            vm_ref.heap.objects[oid as usize].kind == crate::heap::ObjKind::Proxy
+        })
+    {
+        vm_ref.gc_unwind_reexec_pc = true;
+        vm_ref.gc_unwinding = true;
+        vm_ref.pending_exception_bits = 0;
+        return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+    }
+    let inc_safe = vm_ref.is_unwind_safe_callee(callee_v);
+    if inc_safe {
+        vm_ref.gc_unwind_safe_depth = vm_ref.gc_unwind_safe_depth.wrapping_add(1);
+    }
+    let ret = jit_call_spread(vm, callee_bits, recv_bits, args_bits, is_method, site);
+    if inc_safe {
+        vm_ref.gc_unwind_safe_depth = vm_ref.gc_unwind_safe_depth.wrapping_sub(1);
+        if vm_ref.gc_unwinding {
+            vm_ref.pending_exception_bits = 0;
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+    }
+    ret
+}
+
 /// `Op::ConstructSpread`: `new callee(...args_arr)` (or `super(...args_arr)` when `flags == 1`).
 pub extern "C" fn jit_construct_spread(
     vm: *mut Vm,

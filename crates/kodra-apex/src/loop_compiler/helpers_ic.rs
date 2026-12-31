@@ -29,6 +29,10 @@
     const INLINE_TAG_ARR_MAP: u32 = 19;
     const INLINE_TAG_FN_CALL: u32 = 20;
 
+    /// Internal sentinel stored in `vk.keys_reg` while `VirtualKeysSlot` is active so
+    /// `emit_loop_gc_spill_and_exit` materializes the exact JS `Array` before spilling to interpreter.
+    pub(super) const JIT_VKEYS_SENTINEL: u64 = 0xffff_0000_0000_0005;
+
     /// One-time outer binding check for `HoistedSelfBinding` (`UpvalueProp`) when the module env
     /// object's shape transitioned after compile time (e.g. subsequent top-level `let`/`const`
     /// declarations in ESM!). Returns `0` iff `uv[uv_idx]` is a plain non-Proxy, non-accessor
@@ -294,7 +298,39 @@
         site: u64,
         cell_ptr: *mut LoopPropIcCell,
     ) -> u64 {
-        let res = jit_helpers::jit_get_prop_at(vm, obj, ic_idx, site);
+        loop_get_prop_fill_ic_inner(vm, obj, ic_idx, site, cell_ptr, false)
+    }
+
+    extern "C" fn loop_get_prop_fill_ic_unwindable(
+        vm: *mut Vm,
+        obj: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopPropIcCell,
+    ) -> u64 {
+        loop_get_prop_fill_ic_inner(vm, obj, ic_idx, site, cell_ptr, true)
+    }
+
+    #[inline]
+    fn loop_get_prop_fill_ic_inner(
+        vm: *mut Vm,
+        obj: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopPropIcCell,
+        unwindable: bool,
+    ) -> u64 {
+        let res = if unwindable {
+            jit_helpers::jit_get_prop_at_unwindable(vm, obj, ic_idx, site)
+        } else {
+            jit_helpers::jit_get_prop_at(vm, obj, ic_idx, site)
+        };
+        if res == JIT_GC_SAFEPOINT_BITS {
+            if unwindable {
+                jit_gc_unwind_prepare_from_site(vm, site, false);
+            }
+            return res;
+        }
         if res == JIT_EXCEPTION_BITS {
             return res;
         }
@@ -578,7 +614,36 @@
         site: u64,
         cell_ptr: *mut LoopSetPropIcCell,
     ) -> u64 {
-        loop_set_prop_fill_ic_with_stub(vm, obj, val, ic_idx, site, cell_ptr, std::ptr::null_mut())
+        loop_set_prop_fill_ic_with_stub_inner(
+            vm,
+            obj,
+            val,
+            ic_idx,
+            site,
+            cell_ptr,
+            std::ptr::null_mut(),
+            false,
+        )
+    }
+
+    extern "C" fn loop_set_prop_fill_ic_unwindable(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopSetPropIcCell,
+    ) -> u64 {
+        loop_set_prop_fill_ic_with_stub_inner(
+            vm,
+            obj,
+            val,
+            ic_idx,
+            site,
+            cell_ptr,
+            std::ptr::null_mut(),
+            true,
+        )
     }
 
     extern "C" fn loop_set_prop_fill_ic_with_stub(
@@ -590,6 +655,50 @@
         cell_ptr: *mut LoopSetPropIcCell,
         set_stub_ptr: *mut SetPropStubEntry,
     ) -> u64 {
+        loop_set_prop_fill_ic_with_stub_inner(
+            vm,
+            obj,
+            val,
+            ic_idx,
+            site,
+            cell_ptr,
+            set_stub_ptr,
+            false,
+        )
+    }
+
+    extern "C" fn loop_set_prop_fill_ic_with_stub_unwindable(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopSetPropIcCell,
+        set_stub_ptr: *mut SetPropStubEntry,
+    ) -> u64 {
+        loop_set_prop_fill_ic_with_stub_inner(
+            vm,
+            obj,
+            val,
+            ic_idx,
+            site,
+            cell_ptr,
+            set_stub_ptr,
+            true,
+        )
+    }
+
+    #[inline]
+    fn loop_set_prop_fill_ic_with_stub_inner(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+        cell_ptr: *mut LoopSetPropIcCell,
+        set_stub_ptr: *mut SetPropStubEntry,
+        unwindable: bool,
+    ) -> u64 {
         let pre_info = {
             let vm_ref = unsafe { &*vm };
             Value::from_bits(obj).as_obj_id().and_then(|oid| {
@@ -598,7 +707,17 @@
                     .then_some((oid, hdr.shape))
             })
         };
-        let res = jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site);
+        let res = if unwindable {
+            jit_helpers::jit_set_prop_at_unwindable(vm, obj, val, ic_idx, site)
+        } else {
+            jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site)
+        };
+        if res == JIT_GC_SAFEPOINT_BITS {
+            if unwindable {
+                jit_gc_unwind_prepare_from_site(vm, site, true);
+            }
+            return res;
+        }
         if res == JIT_EXCEPTION_BITS {
             return res;
         }
@@ -4425,7 +4544,7 @@
                                 origin_shape: sh_id,
                                 _pad: 0,
                             };
-                            return Value::TRUE.bits();
+                            return JIT_VKEYS_SENTINEL;
                         }
                     }
                 }
@@ -4462,6 +4581,40 @@
             1,
             site,
         )
+    }
+
+    /// Cold-path helper invoked during GC safepoint / call-site unwind to materialize an active
+    /// stack-resident `VirtualKeysSlot` into a real JS `Array` of key strings before spilling
+    /// `[R13]` to the interpreter.
+    #[cold]
+    extern "C" fn loop_materialize_virtual_keys(
+        vm: *mut Vm,
+        slot_ptr: *mut VirtualKeysSlot,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let slot = unsafe { &mut *slot_ptr };
+        let sids_ptr = slot.sids_ptr;
+        let len = slot.len;
+        slot.sids_ptr = std::ptr::null();
+        slot.len = 0;
+        slot.origin_oid = u32::MAX;
+        slot.origin_shape = u32::MAX;
+        if sids_ptr.is_null() {
+            return Value::UNDEFINED.bits();
+        }
+        let sids = unsafe { std::slice::from_raw_parts(sids_ptr, len) };
+        let oid = if len <= 16 {
+            let mut buf = [Value::UNDEFINED; 16];
+            for (i, &sid) in sids.iter().enumerate() {
+                buf[i] = Value::from_str_id(sid);
+            }
+            vm_ref.heap.alloc_array_from_slice(&buf[..len])
+        } else {
+            let vals: Vec<Value> = sids.iter().map(|&sid| Value::from_str_id(sid)).collect();
+            vm_ref.heap.alloc_array_from_slice(&vals)
+        };
+        vm_ref.sync_jit_ptrs();
+        Value::from_obj_id(oid).bits()
     }
 
     #[inline]

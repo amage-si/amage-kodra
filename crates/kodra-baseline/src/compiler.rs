@@ -22,13 +22,15 @@ use crate::helpers::{
     baseline_create_closure_with_cells, baseline_define_global_hoist, baseline_define_prop,
     baseline_eq_checked, baseline_gen_call_yield_star_fill_ic, baseline_gen_flush_cells,
     baseline_gen_fused_inline_bailout, baseline_gen_fused_inline_tail_attach,
-    baseline_gen_fused_inline_yield, baseline_gen_load_cells, baseline_gen_yield_star, baseline_get_prop_fill_ic, baseline_get_str_elem_fill_ic,
+    baseline_gen_fused_inline_yield, baseline_gen_load_cells, baseline_gen_yield_star,
+    baseline_get_prop_fill_ic, baseline_get_prop_fill_ic_unwindable, baseline_get_str_elem_fill_ic,
     baseline_get_super_prop, baseline_gt_checked, baseline_gte_checked, baseline_iter_close,
     baseline_iter_close_abrupt_preserving_exc,
     baseline_iter_init, baseline_iter_init_warm, baseline_iter_next, baseline_load_str_const_cached,
     baseline_load_super_ctor, baseline_load_super_proto, baseline_lt_checked, baseline_lte_checked,
     baseline_materialize_fast_iter, baseline_record_call_feedback, baseline_resolve_obj_lit_shape,
-    baseline_set_global, baseline_set_prop_fill_ic, baseline_set_str_elem_fill_ic,
+    baseline_set_global, baseline_set_prop_fill_ic, baseline_set_prop_fill_ic_unwindable,
+    baseline_set_str_elem_fill_ic,
     baseline_str_char_at_method, baseline_str_switch_init, baseline_super_call_direct,
     baseline_super_call_spread,
     baseline_throw_const_assign, baseline_throw_derived_return_type, baseline_throw_stack_overflow,
@@ -49,8 +51,10 @@ use kodra_vm::heap::{
     ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, UpvalueState, STR_INTERN_MAX_LEN,
 };
 use kodra_vm::jit_fastpaths::{
-    jit_gc_safepoint_prepare, jit_instanceof_fill_ic, jit_new_array_fast, jit_object_spread_fast,
-    jit_str_char_code_at_method_fast, JIT_GC_SAFEPOINT_BITS,
+    jit_gc_safepoint_flush_cells, jit_gc_safepoint_flush_handlers, jit_gc_safepoint_prepare,
+    jit_gc_unwind_call_prepare, jit_gen_should_bail_nested_gc, jit_instanceof_fill_ic,
+    jit_new_array_fast, jit_object_spread_fast, jit_str_char_code_at_method_fast,
+    JIT_GC_SAFEPOINT_BITS,
 };
 use kodra_vm::jit_v06_helpers;
 use kodra_vm::{
@@ -59,7 +63,8 @@ use kodra_vm::{
     JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL,
     JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT,
     PROP_STUB_MISSING, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, VM_ARRAY_ITER_CLEAN_EPOCH_OFF,
-    VM_ASCII_CHAR_SIDS_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
+    VM_ASCII_CHAR_SIDS_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_GC_UNWIND_GEN_CALL_DST_OFF,
+    VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
 };
 
 /// Compile-time detection of `kodra_vm::prop_stub_index` layout:
@@ -2807,11 +2812,11 @@ pub(crate) fn compile_chunk(
     }
     let handlers_off = align_up(off, 8);
     if plan.has_handlers {
-        off = handlers_off + MAX_HANDLERS * 24;
+        off = handlers_off + MAX_HANDLERS * 32;
     }
     let finally_stack_off = align_up(off, 16);
     if plan.has_finally {
-        off = finally_stack_off + MAX_HANDLERS * 16;
+        off = finally_stack_off + MAX_HANDLERS * 32;
     }
     let iters_off = align_up(off, 16);
     if !plan.fast_iter_regs.is_empty() {
@@ -2963,6 +2968,7 @@ pub(crate) fn compile_chunk(
         exc_lbl: Label_placeholder(),
         exc_ret_lbl: Label_placeholder(),
         stack_ovf_lbl: Label_placeholder(),
+        gc_call_unwind_lbl: Label_placeholder(),
         gen_return_lbl: Label_placeholder(),
         gen_yield_lbl: Label_placeholder(),
         gen_await_lbl: Label_placeholder(),
@@ -3009,6 +3015,7 @@ pub(crate) fn compile_chunk(
     c.exc_lbl = c.a.create_label();
     c.exc_ret_lbl = c.a.create_label();
     c.stack_ovf_lbl = c.a.create_label();
+    c.gc_call_unwind_lbl = c.a.create_label();
     c.pc_labels.reserve(chunk.code.len());
     for _ in 0..chunk.code.len() {
         let l = c.a.create_label();
@@ -3488,7 +3495,7 @@ pub(crate) fn compile_generator_chunk_inner(
     let mut off = GEN_FIXED_SPILL_BYTES;
     let handlers_off = align_up(off, 16);
     if gplan.native_handlers {
-        off = handlers_off + MAX_HANDLERS * 24;
+        off = handlers_off + MAX_HANDLERS * 32;
     }
     let iters_off = align_up(off, 16);
     if !gplan.fast_iter_regs.is_empty() {
@@ -3727,6 +3734,7 @@ pub(crate) fn compile_generator_chunk_inner(
         exc_lbl: Label_placeholder(),
         exc_ret_lbl: Label_placeholder(),
         stack_ovf_lbl: Label_placeholder(),
+        gc_call_unwind_lbl: Label_placeholder(),
         gen_return_lbl: Label_placeholder(),
         gen_yield_lbl: Label_placeholder(),
         gen_await_lbl: Label_placeholder(),
@@ -3773,6 +3781,7 @@ pub(crate) fn compile_generator_chunk_inner(
     c.exc_lbl = c.a.create_label();
     c.exc_ret_lbl = c.a.create_label();
     c.stack_ovf_lbl = c.a.create_label();
+    c.gc_call_unwind_lbl = c.a.create_label();
     c.gen_return_lbl = c.a.create_label();
     c.gen_yield_lbl = c.a.create_label();
     c.gen_await_lbl = c.a.create_label();
@@ -3889,6 +3898,7 @@ struct Emitter<'a> {
     exc_lbl: Label,
     exc_ret_lbl: Label,
     stack_ovf_lbl: Label,
+    gc_call_unwind_lbl: Label,
     gen_return_lbl: Label,
     gen_yield_lbl: Label,
     gen_await_lbl: Label,
@@ -4465,11 +4475,22 @@ impl<'a> Emitter<'a> {
             self.a.jmp(no_int);
 
             self.a.bind_label(bail_gc);
-            // Only bail out for GC when `vm.jit_depth <= 1` (so unwinding reaches `jit_depth == 0`
-            // where `maybe_collect_garbage_safe()` can actually collect!). When `jit_depth > 1`, an
-            // outer JIT caller blocks GC anyway, so bailing out only traps the generator in `Interp`.
+            // Bail out for GC when `vm.jit_depth <= 1` (so unwinding reaches `jit_depth == 0`
+            // where `maybe_collect_garbage_safe()` can collect!). Under high sandbox memory
+            // pressure (`gc_requested >= 2`), also check `jit_gen_should_bail_nested_gc` so
+            // nested generators participate cleanly in multi-frame unwind down to `jit_depth == 0`.
+            let do_gen_bail = self.a.create_label();
             self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
-            self.a.jcc(Cc::A, no_gc);
+            self.a.jcc(Cc::Be, do_gen_bail);
+            self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 2);
+            self.a.jcc(Cc::B, no_gc);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a
+                .call_abs(jit_gen_should_bail_nested_gc as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::E, no_gc);
+            self.a.bind_label(do_gen_bail);
             if self.plan.has_captured_locals && !self.chunk.is_async {
                 self.a.cmp_m64_i(Reg::Rsp, GEN_HAS_CELLS_OFF, 0);
                 self.a.jcc(Cc::Ne, no_gc);
@@ -4513,13 +4534,10 @@ impl<'a> Emitter<'a> {
             self.emit_tier_promote_check();
         }
 
-        // 3. Transient GC safepoint exit (cold stub out-of-line!)
-        if !self.plan.has_captured_locals
-            && !self.chunk.has_rest_param
-            && !self.chunk.is_derived_ctor
-            && !self.plan.needs_entry_args
-        {
+        // 3. Transient GC safepoint exit (cold stub out-of-line; supports captured locals, handlers & nested unwind!)
+        if !self.chunk.is_derived_ctor && !self.plan.needs_entry_args {
             let do_gc = self.a.create_label();
+            let do_gc_call = self.a.create_label();
             let no_gc = self.a.create_label();
             self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 0);
             self.a.jcc(Cc::Ne, do_gc);
@@ -4527,14 +4545,11 @@ impl<'a> Emitter<'a> {
 
             self.a.enter_cold();
             self.a.bind_label(do_gc);
-            if self.plan.has_handlers {
-                self.a.cmp_m64_i(Reg::Rsp, HANDLER_SP_OFF, 0);
-                self.a.jcc(Cc::Ne, no_gc);
-            }
-            if self.plan.has_finally {
-                self.a.cmp_m64_i(Reg::Rsp, FINALLY_SP_OFF, 0);
-                self.a.jcc(Cc::Ne, no_gc);
-            }
+            self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
+            self.a.jcc(Cc::E, do_gc_call);
+            self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 2);
+            self.a.jcc(Cc::B, no_gc);
+            self.a.bind_label(do_gc_call);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
             self.a.mov_r_imm32(Reg::Rsi, self.chunk.max_regs as u32);
             self.a.mov_r_imm32(Reg::Rdx, target_pc as u32);
@@ -4542,43 +4557,82 @@ impl<'a> Emitter<'a> {
                 .call_abs(jit_gc_safepoint_prepare as *const () as usize);
             self.a.test_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::E, no_gc);
-            // Materialize any active zero-alloc stack iterators BEFORE spilling regs to interpreter!
-            if !self.plan.fast_iter_regs.is_empty() {
-                self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
-                let iter_regs = self.plan.fast_iter_regs.clone();
-                for (slot_idx, iter_reg) in iter_regs.into_iter().enumerate() {
-                    let skip_it = self.a.create_label();
-                    let it_off = self.iters_off + (slot_idx as i32) * 16;
-                    self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
-                    self.a.test_rr(Reg::Rsi, Reg::Rsi);
-                    self.a.jcc(Cc::E, skip_it);
-                    self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
-                    self.a
-                        .call_abs(baseline_materialize_fast_iter as *const () as usize);
-                    self.reload_objs_ptr();
-                    self.store_reg_val(iter_reg, Reg::Rax);
-                    self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
-                    self.a.bind_label(skip_it);
-                }
-                self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT_OFF);
-            }
-            // Copy `max_regs` live registers from [r13] -> [rax]
-            let n = self.chunk.max_regs as usize;
-            if n > 0 {
-                self.a.xor32_rr(Reg::Rcx, Reg::Rcx);
-                let spill_loop = self.a.create_label();
-                self.a.bind_label(spill_loop);
-                self.a.mov_rm64_sib(Reg::Rdx, Reg::R13, Reg::Rcx, 8, 0);
-                self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 8, 0, Reg::Rdx);
-                self.a.add_ri(Reg::Rcx, 1);
-                self.a.cmp_ri(Reg::Rcx, n as i32);
-                self.a.jcc(Cc::B, spill_loop);
-            }
-            self.a.mov_r_imm64(Reg::Rax, JIT_GC_SAFEPOINT_BITS);
-            self.a.jmp(self.epilogue_lbl);
+            self.emit_gc_spill_and_exit();
             self.a.leave_cold();
         }
+    }
+
+    /// Cold helper body: given non-null spill pointer in `RAX`, materialize any active fast
+    /// iterators, flush any captured-local cells & active `try/catch/finally` handlers, copy
+    /// `max_regs` from `[R13]` -> `[RAX]`, and exit via `epilogue_lbl` with `JIT_GC_SAFEPOINT_BITS`.
+    fn emit_gc_spill_and_exit(&mut self) {
+        if !self.plan.fast_iter_regs.is_empty() {
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+            let iter_regs = self.plan.fast_iter_regs.clone();
+            for (slot_idx, iter_reg) in iter_regs.into_iter().enumerate() {
+                let skip_it = self.a.create_label();
+                let it_off = self.iters_off + (slot_idx as i32) * 16;
+                self.a.mov_rm64(Reg::Rsi, Reg::Rsp, it_off);
+                self.a.test_rr(Reg::Rsi, Reg::Rsi);
+                self.a.jcc(Cc::E, skip_it);
+                self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rsp, it_off + 8);
+                self.a
+                    .call_abs(baseline_materialize_fast_iter as *const () as usize);
+                self.reload_objs_ptr();
+                self.store_reg_val(iter_reg, Reg::Rax);
+                self.a.mov_mi64_sext(Reg::Rsp, it_off, 0);
+                self.a.bind_label(skip_it);
+            }
+            self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT_OFF);
+        }
+        if self.plan.has_captured_locals {
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_rr(Reg::Rsi, Reg::R13);
+            self.a.lea(Reg::Rdx, Reg::Rsp, self.cells_off);
+            self.a.mov_r_imm32(Reg::Rcx, self.plan.frame_regs as u32);
+            self.a
+                .call_abs(jit_gc_safepoint_flush_cells as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT_OFF);
+        }
+        if self.plan.has_handlers || self.plan.has_finally {
+            self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            if self.plan.has_handlers {
+                self.a.lea(Reg::Rsi, Reg::Rsp, self.handlers_off);
+                self.a.mov_rm64(Reg::Rdx, Reg::Rsp, HANDLER_SP_OFF);
+            } else {
+                self.a.xor32_rr(Reg::Rsi, Reg::Rsi);
+                self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+            }
+            if self.plan.has_finally {
+                self.a.lea(Reg::Rcx, Reg::Rsp, self.finally_stack_off);
+                self.a.mov_rm64(Reg::R8, Reg::Rsp, FINALLY_SP_OFF);
+            } else {
+                self.a.xor32_rr(Reg::Rcx, Reg::Rcx);
+                self.a.xor32_rr(Reg::R8, Reg::R8);
+            }
+            self.a
+                .call_abs(jit_gc_safepoint_flush_handlers as *const () as usize);
+            self.reload_objs_ptr();
+            self.a.mov_rm64(Reg::Rax, Reg::Rsp, TMP_SLOT_OFF);
+        }
+        // Copy `max_regs` live registers from [r13] -> [rax]
+        let n = self.chunk.max_regs as usize;
+        if n > 0 {
+            self.a.xor32_rr(Reg::Rcx, Reg::Rcx);
+            let spill_loop = self.a.create_label();
+            self.a.bind_label(spill_loop);
+            self.a.mov_rm64_sib(Reg::Rdx, Reg::R13, Reg::Rcx, 8, 0);
+            self.a.mov_mr64_sib(Reg::Rax, Reg::Rcx, 8, 0, Reg::Rdx);
+            self.a.add_ri(Reg::Rcx, 1);
+            self.a.cmp_ri(Reg::Rcx, n as i32);
+            self.a.jcc(Cc::B, spill_loop);
+        }
+        self.a.mov_r_imm64(Reg::Rax, JIT_GC_SAFEPOINT_BITS);
+        self.a.jmp(self.epilogue_lbl);
     }
 
     /// Emit a branch to `target_pc`, inserting backedge checks when `target_pc <= cur_pc`.
@@ -5326,9 +5380,51 @@ impl<'a> Emitter<'a> {
         }
         self.a.mov_r_imm32(Reg::R8, argc as u32);
         self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
-        self.a
-            .call_abs(jit_helpers::jit_call_at as *const () as usize);
-        self.a.jmp(after_call);
+        let can_site_unwind = if self.mode == CompileMode::Generator {
+            self.chunk.is_async || !self.plan.has_captured_locals
+        } else {
+            !self.chunk.is_derived_ctor && !self.plan.needs_entry_args
+        };
+        if can_site_unwind {
+            let need_handler_guard = self.mode == CompileMode::Generator
+                && (self.plan.has_handlers || self.plan.has_finally);
+            let call_plain = self.a.create_label();
+            if need_handler_guard {
+                if self.plan.has_handlers {
+                    self.a.cmp_m64_i(Reg::Rsp, HANDLER_SP_OFF, 0);
+                    self.a.jcc(Cc::Ne, call_plain);
+                }
+                if self.plan.has_finally {
+                    self.a.cmp_m64_i(Reg::Rsp, FINALLY_SP_OFF, 0);
+                    self.a.jcc(Cc::Ne, call_plain);
+                }
+            }
+            self.a
+                .call_abs(jit_helpers::jit_call_at_unwindable as *const () as usize);
+            self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+            self.a.jcc(Cc::Ne, after_call);
+            if self.mode == CompileMode::Generator {
+                self.a.mov_r_imm32(Reg::Rax, dst as u32);
+                self.a
+                    .mov_mr16(Reg::Rbx, VM_GC_UNWIND_GEN_CALL_DST_OFF as i32, Reg::Rax);
+                self.emit_gen_bailout_at(pc + 1);
+            } else {
+                self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                self.a.mov_r_imm32(Reg::Rdx, dst as u32);
+                self.a.jmp(self.gc_call_unwind_lbl);
+            }
+            if need_handler_guard {
+                self.a.bind_label(call_plain);
+                self.a
+                    .call_abs(jit_helpers::jit_call_at as *const () as usize);
+                self.a.jmp(after_call);
+            }
+        } else {
+            self.a
+                .call_abs(jit_helpers::jit_call_at as *const () as usize);
+            self.a.jmp(after_call);
+        }
 
         self.a.leave_cold();
     }
@@ -6052,6 +6148,8 @@ impl<'a> Emitter<'a> {
         self.a.bind_label(check_gc_depth);
         self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
         self.a.jcc(Cc::Be, slow_fill);
+        self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 2);
+        self.a.jcc(Cc::Ae, slow_fill);
         self.a.jmp(gc_ok);
 
         self.a.bind_label(apply_masks);
@@ -7963,8 +8061,24 @@ impl<'a> Emitter<'a> {
                     self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
                     self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
                     self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
-                    self.a
-                        .call_abs(baseline_get_prop_fill_ic as *const () as usize);
+                    let can_site_unwind = self.mode == CompileMode::Normal
+                        && !self.chunk.is_derived_ctor
+                        && !self.plan.needs_entry_args;
+                    if can_site_unwind {
+                        let not_gc = self.a.create_label();
+                        self.a
+                            .call_abs(baseline_get_prop_fill_ic_unwindable as *const () as usize);
+                        self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+                        self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                        self.a.jcc(Cc::Ne, not_gc);
+                        self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                        self.a.mov_r_imm32(Reg::Rdx, ins.dst as u32);
+                        self.a.jmp(self.gc_call_unwind_lbl);
+                        self.a.bind_label(not_gc);
+                    } else {
+                        self.a
+                            .call_abs(baseline_get_prop_fill_ic as *const () as usize);
+                    }
                     self.reload_objs_ptr();
                     self.check_exc(Reg::Rax);
                     self.a.jmp(done);
@@ -8191,8 +8305,24 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
                 self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
                 self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
-                self.a
-                    .call_abs(baseline_get_prop_fill_ic as *const () as usize);
+                let can_site_unwind = self.mode == CompileMode::Normal
+                    && !self.chunk.is_derived_ctor
+                    && !self.plan.needs_entry_args;
+                if can_site_unwind {
+                    let not_gc = self.a.create_label();
+                    self.a
+                        .call_abs(baseline_get_prop_fill_ic_unwindable as *const () as usize);
+                    self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, not_gc);
+                    self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                    self.a.mov_r_imm32(Reg::Rdx, ins.dst as u32);
+                    self.a.jmp(self.gc_call_unwind_lbl);
+                    self.a.bind_label(not_gc);
+                } else {
+                    self.a
+                        .call_abs(baseline_get_prop_fill_ic as *const () as usize);
+                }
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
@@ -8344,8 +8474,24 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm32(Reg::Rcx, ins.b as u32);
                 self.a.mov_r_imm64(Reg::R8, self.site_val(pc));
                 self.a.mov_r_imm64(Reg::R9, cell_ptr as u64);
-                self.a
-                    .call_abs(baseline_set_prop_fill_ic as *const () as usize);
+                let can_site_unwind = self.mode == CompileMode::Normal
+                    && !self.chunk.is_derived_ctor
+                    && !self.plan.needs_entry_args;
+                if can_site_unwind {
+                    let not_gc = self.a.create_label();
+                    self.a
+                        .call_abs(baseline_set_prop_fill_ic_unwindable as *const () as usize);
+                    self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, not_gc);
+                    self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                    self.a.mov_r_imm32(Reg::Rdx, u16::MAX as u32);
+                    self.a.jmp(self.gc_call_unwind_lbl);
+                    self.a.bind_label(not_gc);
+                } else {
+                    self.a
+                        .call_abs(baseline_set_prop_fill_ic as *const () as usize);
+                }
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.a.jmp(done);
@@ -8940,8 +9086,24 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_r_imm32(Reg::R8, is_method);
                 self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
-                self.a
-                    .call_abs(jit_v06_helpers::jit_call_spread as *const () as usize);
+                let can_site_unwind = self.mode == CompileMode::Normal
+                    && !self.chunk.is_derived_ctor
+                    && !self.plan.needs_entry_args;
+                if can_site_unwind {
+                    let not_gc = self.a.create_label();
+                    self.a
+                        .call_abs(jit_v06_helpers::jit_call_spread_unwindable as *const () as usize);
+                    self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.a.jcc(Cc::Ne, not_gc);
+                    self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                    self.a.mov_r_imm32(Reg::Rdx, ins.dst as u32);
+                    self.a.jmp(self.gc_call_unwind_lbl);
+                    self.a.bind_label(not_gc);
+                } else {
+                    self.a
+                        .call_abs(jit_v06_helpers::jit_call_spread as *const () as usize);
+                }
                 self.reload_objs_ptr();
                 self.check_exc(Reg::Rax);
                 self.store_reg_val(ins.dst, Reg::Rax);
@@ -9232,46 +9394,51 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
                 self.a.cmp_ri(Reg::Rcx, MAX_HANDLERS as i32);
                 self.a.jcc(Cc::Ae, skip);
-                // 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32), [+20]=saved_fsp(u32)
-                self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0); // idx * 3
-                self.a.shl_ri(Reg::Rcx, 3); // idx * 24
+                // 32-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32),
+                // [+20]=catch_pc(u32), [+24]=saved_fsp(u32), [+28]=finally_pc(u32)
+                self.a.shl_ri(Reg::Rcx, 5); // idx * 32
                 self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
                 self.a.add_rr(Reg::Rdx, Reg::Rcx);
                 if ins.a != 0xFFFF {
                     let catch_lbl = self.pc_labels[ins.a as usize];
                     self.a.lea_rip_label(Reg::Rax, catch_lbl);
                     self.a.mov_mr64(Reg::Rdx, 0, Reg::Rax);
+                    self.a.mov_mi32(Reg::Rdx, 20, ins.a as i32);
                 } else {
                     self.a.mov_mi64_sext(Reg::Rdx, 0, 0);
+                    self.a.mov_mi32(Reg::Rdx, 20, -1);
                 }
                 if ins.b != 0xFFFF {
                     let finally_lbl = self.pc_labels[ins.b as usize];
                     self.a.lea_rip_label(Reg::Rax, finally_lbl);
                     self.a.mov_mr64(Reg::Rdx, 8, Reg::Rax);
+                    self.a.mov_mi32(Reg::Rdx, 28, ins.b as i32);
                 } else {
                     self.a.mov_mi64_sext(Reg::Rdx, 8, 0);
+                    self.a.mov_mi32(Reg::Rdx, 28, -1);
                 }
                 self.a.mov_mi32(Reg::Rdx, 16, err_reg as i32);
                 if self.plan.has_finally {
                     self.a.mov_rm64(Reg::R8, Reg::Rsp, FINALLY_SP_OFF);
-                    self.a.mov_mr32(Reg::Rdx, 20, Reg::R8);
+                    self.a.mov_mr32(Reg::Rdx, 24, Reg::R8);
                     if ins.b != 0xFFFF {
                         let skip_f = self.a.create_label();
                         self.a.cmp_ri(Reg::R8, MAX_HANDLERS as i32);
                         self.a.jcc(Cc::Ae, skip_f);
                         self.a.mov_rr(Reg::R9, Reg::R8);
-                        self.a.shl_ri(Reg::R9, 4); // fsp * 16
+                        self.a.shl_ri(Reg::R9, 5); // fsp * 32
                         self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
                         self.a.add_rr(Reg::R10, Reg::R9);
                         self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
                         self.a.mov_mr64(Reg::R10, 0, Reg::Rax);
                         self.a.mov_mr64(Reg::R10, 8, Reg::Rax);
+                        self.a.mov_mi32(Reg::R10, 16, ins.b as i32);
                         self.a.add_ri(Reg::R8, 1);
                         self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R8);
                         self.a.bind_label(skip_f);
                     }
                 } else {
-                    self.a.mov_mi32(Reg::Rdx, 20, 0);
+                    self.a.mov_mi32(Reg::Rdx, 24, 0);
                 }
                 self.a.add_m64_i(Reg::Rsp, HANDLER_SP_OFF, 1);
                 self.a.bind_label(skip);
@@ -9315,7 +9482,7 @@ impl<'a> Emitter<'a> {
                     self.a.jcc(Cc::E, done);
                     self.a.sub_ri(Reg::Rdx, 1);
                     self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::Rdx);
-                    self.a.shl_ri(Reg::Rdx, 4); // idx * 16
+                    self.a.shl_ri(Reg::Rdx, 5); // idx * 32
                     self.a.lea(Reg::R8, Reg::Rsp, self.finally_stack_off);
                     self.a.add_rr(Reg::R8, Reg::Rdx); // &finally_stack[idx]
 
@@ -9996,12 +10163,12 @@ impl<'a> Emitter<'a> {
             self.a.test32_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::Ne, self.exc_ret_lbl);
 
-            // Pop top 24-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32), [+20]=saved_fsp(u32)
+            // Pop top 32-byte handler entry: [+0]=catch_rip, [+8]=finally_rip, [+16]=err_reg(u32),
+            // [+20]=catch_pc(u32), [+24]=saved_fsp(u32), [+28]=finally_pc(u32)
             self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
             self.a.sub_ri(Reg::Rcx, 1);
             self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
-            self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0); // idx * 3
-            self.a.shl_ri(Reg::Rcx, 3); // idx * 24
+            self.a.shl_ri(Reg::Rcx, 5); // idx * 32
             self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
             self.a.add_rr(Reg::Rdx, Reg::Rcx);
             self.a.mov_rm64(Reg::Rax, Reg::Rdx, 0); // catch_rip
@@ -10011,7 +10178,8 @@ impl<'a> Emitter<'a> {
             self.a.mov_rm32(Reg::Rax, Reg::Rdx, 16); // err_reg
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rax);
             if self.plan.has_finally {
-                self.a.mov_rm32(Reg::Rax, Reg::Rdx, 20); // saved_fsp
+                // Pack `saved_fsp` (low 32) + `finally_pc` (high 32) in one 8-byte aligned load!
+                self.a.mov_rm64(Reg::Rax, Reg::Rdx, 24);
                 self.a.mov_mr64(Reg::Rsp, TMP_SLOT4_OFF, Reg::Rax);
             }
 
@@ -10051,7 +10219,7 @@ impl<'a> Emitter<'a> {
             // while preserving ALL outer finally slots below `saved_fsp`!
             if self.plan.has_finally {
                 let catch_no_finally = self.a.create_label();
-                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp
+                self.a.mov_rm32(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp (zero-ext u64)
                 self.a.mov_rm64(Reg::R8, Reg::Rsp, TMP_SLOT3_OFF); // finally_rip
                 self.a.test_rr(Reg::R8, Reg::R8);
                 self.a.jcc(Cc::E, catch_no_finally);
@@ -10059,25 +10227,29 @@ impl<'a> Emitter<'a> {
                 // `try/catch/finally`: reset this handler's own slot at `saved_fsp` to (EMPTY, EMPTY),
                 // set `finally_sp = saved_fsp + 1`, and re-push a finally-only handler!
                 self.a.mov_rr(Reg::R9, Reg::R11);
-                self.a.shl_ri(Reg::R9, 4);
+                self.a.shl_ri(Reg::R9, 5);
                 self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
                 self.a.add_rr(Reg::R10, Reg::R9);
                 self.a.mov_r_imm64(Reg::Rax, Value::EMPTY.bits());
                 self.a.mov_mr64(Reg::R10, 0, Reg::Rax);
                 self.a.mov_mr64(Reg::R10, 8, Reg::Rax);
+                self.a.mov_rm32(Reg::Rdx, Reg::Rsp, TMP_SLOT4_OFF + 4); // finally_pc
+                self.a.mov_mr32(Reg::R10, 16, Reg::Rdx);
                 self.a.mov_rr(Reg::R9, Reg::R11);
                 self.a.add_ri(Reg::R9, 1);
                 self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R9);
 
                 self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
-                self.a.lea_sib(Reg::R9, Reg::Rcx, Reg::Rcx, 2, 0);
-                self.a.shl_ri(Reg::R9, 3);
+                self.a.mov_rr(Reg::R9, Reg::Rcx);
+                self.a.shl_ri(Reg::R9, 5);
                 self.a.lea(Reg::R10, Reg::Rsp, self.handlers_off);
                 self.a.add_rr(Reg::R10, Reg::R9);
                 self.a.mov_mi64_sext(Reg::R10, 0, 0); // catch_rip = 0 (finally-only)
                 self.a.mov_mr64(Reg::R10, 8, Reg::R8); // finally_rip
                 self.a.mov_mi32(Reg::R10, 16, 0); // err_reg = 0
-                self.a.mov_mr32(Reg::R10, 20, Reg::R11); // saved_fsp
+                self.a.mov_mi32(Reg::R10, 20, -1); // catch_pc = u32::MAX
+                self.a.mov_mr32(Reg::R10, 24, Reg::R11); // saved_fsp
+                self.a.mov_mr32(Reg::R10, 28, Reg::Rdx); // finally_pc
                 self.a.add_ri(Reg::Rcx, 1);
                 self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
                 self.a.jmp(jump_catch);
@@ -10092,17 +10264,19 @@ impl<'a> Emitter<'a> {
             self.a.jmp_r(Reg::Rdx);
 
             if self.plan.has_finally {
-                // Finally-only handler: stash `(exc_val, EMPTY)` at `finally_stack[saved_fsp]`
+                // Finally-only handler: stash `(exc_val, EMPTY, finally_pc)` at `finally_stack[saved_fsp]`
                 // and set `finally_sp = saved_fsp + 1` (never clobbers outer finally slots `< saved_fsp`!)
                 self.a.bind_label(handle_finally_only);
-                self.a.mov_rm64(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp
+                self.a.mov_rm32(Reg::R11, Reg::Rsp, TMP_SLOT4_OFF); // saved_fsp
                 self.a.mov_rr(Reg::R9, Reg::R11);
-                self.a.shl_ri(Reg::R9, 4);
+                self.a.shl_ri(Reg::R9, 5);
                 self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
                 self.a.add_rr(Reg::R10, Reg::R9);
                 self.a.mov_mr64(Reg::R10, 0, Reg::Rax); // pending_err = exc_val
                 self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
                 self.a.mov_mr64(Reg::R10, 8, Reg::Rcx); // pending_ret = EMPTY
+                self.a.mov_rm32(Reg::Rcx, Reg::Rsp, TMP_SLOT4_OFF + 4); // finally_pc
+                self.a.mov_mr32(Reg::R10, 16, Reg::Rcx);
                 self.a.add_ri(Reg::R11, 1);
                 self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
                 self.emit_abrupt_close_iter_regions(Some(TMP_SLOT3_OFF));
@@ -10123,21 +10297,22 @@ impl<'a> Emitter<'a> {
             self.a.mov_rm64(Reg::Rcx, Reg::Rsp, HANDLER_SP_OFF);
             self.a.sub_ri(Reg::Rcx, 1);
             self.a.mov_mr64(Reg::Rsp, HANDLER_SP_OFF, Reg::Rcx);
-            self.a.lea_sib(Reg::Rcx, Reg::Rcx, Reg::Rcx, 2, 0);
-            self.a.shl_ri(Reg::Rcx, 3);
+            self.a.shl_ri(Reg::Rcx, 5);
             self.a.lea(Reg::Rdx, Reg::Rsp, self.handlers_off);
             self.a.add_rr(Reg::Rdx, Reg::Rcx);
             self.a.mov_rm64(Reg::R8, Reg::Rdx, 8); // finally_rip
             self.a.test_rr(Reg::R8, Reg::R8);
             self.a.jcc(Cc::E, ret_loop);
-            self.a.mov_rm32(Reg::R11, Reg::Rdx, 20); // saved_fsp
+            self.a.mov_rm32(Reg::R11, Reg::Rdx, 24); // saved_fsp
             self.a.mov_rr(Reg::R9, Reg::R11);
-            self.a.shl_ri(Reg::R9, 4);
+            self.a.shl_ri(Reg::R9, 5);
             self.a.lea(Reg::R10, Reg::Rsp, self.finally_stack_off);
             self.a.add_rr(Reg::R10, Reg::R9);
             self.a.mov_r_imm64(Reg::Rcx, Value::EMPTY.bits());
             self.a.mov_mr64(Reg::R10, 0, Reg::Rcx); // pending_err = EMPTY
             self.a.mov_mr64(Reg::R10, 8, Reg::Rax); // pending_ret = ret_val
+            self.a.mov_rm32(Reg::Rcx, Reg::Rdx, 28); // finally_pc
+            self.a.mov_mr32(Reg::R10, 16, Reg::Rcx);
             self.a.add_ri(Reg::R11, 1);
             self.a.mov_mr64(Reg::Rsp, FINALLY_SP_OFF, Reg::R11);
             self.a.jmp_r(Reg::R8);
@@ -10328,6 +10503,18 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(skip_bail_flush);
             }
             self.a.mov_r_imm64(Reg::Rax, Value::UNDEFINED.bits());
+        } else {
+            self.a.jmp(self.epilogue_lbl);
+            // Shared cold stub for call-site multi-frame GC unwind (`ECX = next_pc`, `EDX = call_dst`)
+            self.a.bind_label(self.gc_call_unwind_lbl);
+            self.a.mov_rr(Reg::R8, Reg::Rdx);
+            self.a.mov_rr(Reg::Rdx, Reg::Rcx);
+            self.a.mov_rr(Reg::Rcx, Reg::R8);
+            self.a.mov_rr(Reg::Rdi, Reg::Rbx);
+            self.a.mov_r_imm32(Reg::Rsi, self.chunk.max_regs as u32);
+            self.a
+                .call_abs(jit_gc_unwind_call_prepare as *const () as usize);
+            self.emit_gc_spill_and_exit();
         }
 
         // Shared epilogue

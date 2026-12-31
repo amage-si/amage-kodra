@@ -370,6 +370,9 @@ pub(crate) struct GcScratch {
     dirty_sets: BitSet,
     /// Gates write barriers (`false` on fresh `Heap::new()` / `BaseRuntimeImage` -> 0 startup bytes & 0 overhead).
     pub(crate) card_table_active: bool,
+    /// `true` iff `old_marked_*` holds a valid promoted snapshot from the immediately preceding GC.
+    /// Cleared unconditionally by `invalidate_sticky()` so Minor GC can NEVER run with empty `old_marked_*`.
+    sticky_active: bool,
     /// Expected `heap.total_gc_runs` matching the sticky/prev snapshots below.
     /// Any external bump (e.g. `RequestCheckpoint::restore_request_checkpoint`) invalidates sticky state automatically!
     sticky_expected_gc_runs: usize,
@@ -490,6 +493,7 @@ impl Default for GcScratch {
             dirty_maps: BitSet::default(),
             dirty_sets: BitSet::default(),
             card_table_active: false,
+            sticky_active: false,
             sticky_expected_gc_runs: usize::MAX,
             old_marked_objects: BitSet::default(),
             prev_obj_len: 0,
@@ -627,6 +631,8 @@ impl GcScratch {
     }
 
     pub(crate) fn invalidate_sticky(&mut self) {
+        self.sticky_active = false;
+        self.sticky_expected_gc_runs = usize::MAX;
         self.old_marked_objects.clear();
         self.prev_obj_len = 0;
         self.prev_live_objects = 0;
@@ -1722,7 +1728,9 @@ impl Vm {
     #[inline(never)]
     fn ensure_heap_budget_or_oom_cold(&mut self, extra_bytes: usize) -> Result<(), Value> {
         if self.can_collect_garbage() {
-            let _ = self.collect_garbage();
+            // Always run a Full Major GC before declaring OOM so dead old-gen garbage
+            // sitting below 50% of `max_heap_bytes` is reclaimed before a large allocation.
+            let _ = self.collect_garbage_inner(true);
             if !self.heap.would_exceed_memory_limit(extra_bytes) && !self.heap.oom_triggered {
                 return Ok(());
             }
@@ -1748,6 +1756,15 @@ impl Vm {
         live_strings: usize,
     ) {
         self.heap.recount_strong_collection_bytes();
+        // Discard any pending lazy OnceCell growth notifications: full reconciliation below
+        // recomputes exact live `approx_bytes()` across every surviving `CompiledRegexInner`.
+        if crate::regexp::has_pending_lazy_regex_growth() {
+            crate::regexp::drain_lazy_regex_growth(|_, _, _| {});
+        }
+        // Reuse the existing map allocation while rebuilding the deduplicated set of live
+        // `CompiledRegexInner::compiled_id` entries for this GC cycle.
+        let mut charged_regexp_inners = std::mem::take(&mut self.heap.charged_regexp_inners);
+        charged_regexp_inners.clear();
         let heap = &self.heap;
         let mut live_bytes = 0usize;
 
@@ -1888,7 +1905,13 @@ impl Vm {
                 .saturating_add(rx.pattern.len())
                 .saturating_add(rx.flags.len());
             if let Some(Some(compiled)) = heap.regexp_compiled.get(i) {
-                rx_bytes = rx_bytes.saturating_add(compiled.approx_bytes());
+                let cid = compiled.compiled_id;
+                let bytes = compiled.approx_bytes();
+                let prev = charged_regexp_inners.entry(cid).or_insert(0);
+                if bytes > *prev {
+                    rx_bytes = rx_bytes.saturating_add(bytes - *prev);
+                    *prev = bytes;
+                }
             }
         });
         live_bytes = live_bytes.saturating_add(rx_bytes);
@@ -1986,6 +2009,8 @@ impl Vm {
 
         // Apply exact reconciled live usage and adapt proactive GC watermark.
         let limit = self.heap.max_heap_bytes;
+        self.heap.charged_regexp_inners = charged_regexp_inners;
+        self.heap.regexp_accounting_gen = self.heap.regexp_accounting_gen.wrapping_add(1);
         self.heap.tracked_collection_bytes = coll_bytes;
         self.heap.tracked_shape_bytes = shape_raw;
         self.heap.tracked_interner_bytes = interner_total;
@@ -2051,7 +2076,8 @@ impl Vm {
         // Automatically invalidate sticky / monotonic snapshots whenever `total_gc_runs` changed
         // externally (e.g. `RequestCheckpoint::restore_request_checkpoint` or fresh `BaseRuntimeImage`)
         // or an arena shrank. Guarantees 100% soundness with zero edits to `vm.rs`!
-        let sticky_valid = self.heap.total_gc_runs == ms.sticky_expected_gc_runs
+        let sticky_valid = ms.sticky_active
+            && self.heap.total_gc_runs == ms.sticky_expected_gc_runs
             && ms.prev_obj_len <= obj_n
             && ms.prev_str_len <= str_n
             && ms.old_marked_objects.len == ms.prev_obj_len
@@ -2306,6 +2332,48 @@ impl Vm {
         }
         if self.pending_exception_bits != 0 {
             ms.mark_value(Value::from_bits(self.pending_exception_bits));
+        }
+        // Spilled JIT GC-safepoint registers, flushed captured-local upvalues, and unwound
+        // multi-frame GC-safepoint stack (all rooted across mark-sweep at `jit_depth == 0`).
+        for &v in &self.gc_bailout_regs {
+            ms.mark_value(v);
+        }
+        for &(_, uv_id) in &self.jit_flushed_upvalues {
+            ms.mark_upvalue(&self.heap, uv_id);
+        }
+        for pf in &self.jit_flushed_finally {
+            if let Some(v) = pf.err {
+                ms.mark_value(v);
+            }
+            if let Some(v) = pf.ret {
+                ms.mark_value(v);
+            }
+        }
+        for frame in &self.gc_unwind_stack {
+            if frame.closure_obj != INVALID_OBJ {
+                ms.mark_obj(frame.closure_obj);
+            }
+            ms.mark_value(frame.this_val);
+            for &v in &frame.regs {
+                ms.mark_value(v);
+            }
+            for &(_, uv_id) in &frame.open_upvalues {
+                ms.mark_upvalue(&self.heap, uv_id);
+            }
+            for pf in &frame.pending_finally {
+                if let Some(v) = pf.err {
+                    ms.mark_value(v);
+                }
+                if let Some(v) = pf.ret {
+                    ms.mark_value(v);
+                }
+            }
+            if let Some(aoid) = frame.cached_arguments {
+                ms.mark_obj(aoid);
+            }
+            for &v in &frame.saved_args {
+                ms.mark_value(v);
+            }
         }
 
         // Initial built-in `[Symbol.iterator]` & generator `.next` snapshots used for fast-path override checks
@@ -2593,30 +2661,6 @@ impl Vm {
                                 progressed = true;
                             }
                         }
-                    }
-                }
-                // Live objects strongly root their out-of-band ES2022 private elements
-                if !self.heap.private_elements.is_empty() {
-                    let before_o = ms.obj_worklist.len();
-                    let before_p = ms.promise_worklist.len();
-                    for (&(oid, _, _), entry) in &self.heap.private_elements {
-                        if ms.marked_objects.get(oid as usize) {
-                            match *entry {
-                                crate::heap::PrivateEntry::Field(v)
-                                | crate::heap::PrivateEntry::Method(v) => ms.mark_value(v),
-                                crate::heap::PrivateEntry::Accessor { getter, setter } => {
-                                    if let Some(g) = getter {
-                                        ms.mark_value(g);
-                                    }
-                                    if let Some(s) = setter {
-                                        ms.mark_value(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if ms.obj_worklist.len() > before_o || ms.promise_worklist.len() > before_p {
-                        progressed = true;
                     }
                 }
                 // Live objects strongly root their own getter/setter accessor closures (dead owners
@@ -3527,6 +3571,37 @@ impl Vm {
                 );
             }
         }
+        #[cfg(debug_assertions)]
+        for (&(oid, atom), acc) in &self.heap.accessors {
+            let oidx = oid as usize;
+            debug_assert!(
+                oidx < obj_n
+                    && ms.marked_objects.get(oidx)
+                    && (self.heap.objects[oidx].flags & FLAG_GC_FREE) == 0,
+                "GC invariant violated: heap.accessors owner oid={} atom={:?} was swept/unmarked (is_major={}, sticky_valid={}, can_fast_accessors={})",
+                oid, atom, is_major, sticky_valid, can_fast_accessors
+            );
+            if let Some(goid) = acc.getter.and_then(Value::as_obj_id) {
+                let gidx = goid as usize;
+                debug_assert!(
+                    gidx < obj_n
+                        && ms.marked_objects.get(gidx)
+                        && (self.heap.objects[gidx].flags & FLAG_GC_FREE) == 0,
+                    "GC invariant violated: heap.accessors getter oid={} (owner={} atom={:?}) was swept/unmarked (is_major={}, sticky_valid={}, can_fast_accessors={})",
+                    goid, oid, atom, is_major, sticky_valid, can_fast_accessors
+                );
+            }
+            if let Some(soid) = acc.setter.and_then(Value::as_obj_id) {
+                let sidx = soid as usize;
+                debug_assert!(
+                    sidx < obj_n
+                        && ms.marked_objects.get(sidx)
+                        && (self.heap.objects[sidx].flags & FLAG_GC_FREE) == 0,
+                    "GC invariant violated: heap.accessors setter oid={} (owner={} atom={:?}) was swept/unmarked (is_major={}, sticky_valid={}, can_fast_accessors={})",
+                    soid, oid, atom, is_major, sticky_valid, can_fast_accessors
+                );
+            }
+        }
 
         // 3b. Strings & intern table: O(N/64) monotonic-floor sweep, reverse-push for ascending pop locality,
         // direct-remove `str_intern` when <= 32 internable strings died, and recycle demanded heap buffers.
@@ -4320,6 +4395,7 @@ impl Vm {
 
         // --- 4. Post-sweep bookkeeping & adaptive threshold ---
         self.heap.total_gc_runs += 1;
+        ms.sticky_active = true;
         ms.sticky_expected_gc_runs = self.heap.total_gc_runs;
         ms.recent_accessors.clear();
         ms.recent_accessors_overflow = false;

@@ -12,6 +12,12 @@
     /// Bit 17 of packed `ic_idx_and_flags` passed to `get_prop_thunk`:
     /// `atom == atoms::LENGTH` (`TAG_STR` must bypass `cell.str_val` and go to slow path).
     const GET_PROP_FLAG_LENGTH: u32 = 1 << 17;
+    /// Bit 18 of packed `ic_idx_and_flags` passed to `get_prop_thunk`:
+    /// call site supports multi-frame GC unwind on `JIT_GC_SAFEPOINT_BITS` (`Edx = 3`).
+    const GET_PROP_FLAG_UNWINDABLE: u32 = 1 << 18;
+    /// Bit 16 of packed `atom_ic` passed to `set_prop_thunk`:
+    /// call site supports multi-frame GC unwind on `JIT_GC_SAFEPOINT_BITS` (`Eax = 3`).
+    const SET_PROP_FLAG_UNWINDABLE: u32 = 1 << 16;
     /// Conservative direct JIT getter call-depth cap inside shared `get_prop_thunk`
     /// (safe even for max-size 384-reg frames: `128 * 4.5 KiB < 768 KiB` stack budget;
     /// deeper legitimate getter recursion seamlessly delegates to `loop_get_prop_fill_ic`).
@@ -528,19 +534,30 @@
         a.mov_r_imm32(Reg::Rdx, 1);
         a.ret();
 
-        // 8. C-ABI `loop_get_prop_fill_ic(vm: Rdi, obj: Rsi, ic_idx: Rdx, site: Rcx, cell: R8)`
+        // 8. C-ABI `loop_get_prop_fill_ic[_unwindable](vm: Rdi, obj: Rsi, ic_idx: Rdx, site: Rcx, cell: R8)`
         a.bind_label(slow);
+        let slow_unwind = a.create_label();
+        let slow_after = a.create_label();
         let slow_ret_done = a.create_label();
         a.sub_ri(Reg::Rsp, 8); // RSP % 16 == 0 before C call!
         a.mov_rr(Reg::Rdi, Reg::Rbx);
-        a.and32_ri(Reg::Rdx, 0xFFFF); // strip flag bits 16..17
+        a.test32_ri(Reg::Rdx, GET_PROP_FLAG_UNWINDABLE as i32);
+        a.jcc(Cc::Ne, slow_unwind);
+        a.and32_ri(Reg::Rdx, 0xFFFF); // strip flag bits 16..18
         a.call_abs(loop_get_prop_fill_ic as *const () as usize);
+        a.jmp(slow_after);
+
+        a.bind_label(slow_unwind);
+        a.and32_ri(Reg::Rdx, 0xFFFF); // strip flag bits 16..18
+        a.call_abs(loop_get_prop_fill_ic_unwindable as *const () as usize);
+
+        a.bind_label(slow_after);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.add_ri(Reg::Rsp, 8);
         a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
         a.cmp_rr(Reg::Rax, Reg::Rcx);
         a.mov_r_imm32(Reg::Rdx, 1);
-        a.jcc(Cc::E, slow_ret_done);
+        a.jcc(Cc::Ae, slow_ret_done);
         a.mov_r_imm32(Reg::Rdx, 2);
         a.bind_label(slow_ret_done);
         a.ret();
@@ -807,19 +824,30 @@
         emit_l1_write_barrier(a, Reg::Rsi, Reg::R11, Reg::R10, Reg::Rcx);
         a.ret();
 
-        // 5. C-ABI `loop_set_prop_fill_ic_with_stub(vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9, stub: [rsp+0])`
+        // 5. C-ABI `loop_set_prop_fill_ic_with_stub[_unwindable](vm: Rdi, obj: Rsi, val: Rdx, ic_idx: Rcx, site: R8, cell: R9, stub: [rsp+0])`
         a.bind_label(slow);
+        let slow_unwind = a.create_label();
+        let slow_after = a.create_label();
         a.sub_ri(Reg::Rsp, 24); // RSP % 16 == 0 before C call; [rsp+0]=arg7(set_stub_ptr), [rsp+8]=saved obj_bits!
         a.mov_r_imm64(Reg::Rax, set_stub_ptr as u64);
         a.mov_mr64(Reg::Rsp, 0, Reg::Rax);
         a.mov_mr64(Reg::Rsp, 8, Reg::Rsi);
-        a.mov32_rr(Reg::Rcx, Reg::Rcx); // strip packed atom_id in upper 32 bits!
         a.mov_rr(Reg::Rdi, Reg::Rbx);
+        a.test32_ri(Reg::Rcx, SET_PROP_FLAG_UNWINDABLE as i32);
+        a.jcc(Cc::Ne, slow_unwind);
+        a.and32_ri(Reg::Rcx, 0xFFFF); // strip packed atom_id & flag bits!
         a.call_abs(loop_set_prop_fill_ic_with_stub as *const () as usize);
+        a.jmp(slow_after);
+
+        a.bind_label(slow_unwind);
+        a.and32_ri(Reg::Rcx, 0xFFFF); // strip packed atom_id & flag bits!
+        a.call_abs(loop_set_prop_fill_ic_with_stub_unwindable as *const () as usize);
+
+        a.bind_label(slow_after);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.mov_r_imm64(Reg::Rcx, JIT_EXCEPTION_BITS);
         a.cmp_rr(Reg::Rax, Reg::Rcx);
-        a.jcc(Cc::E, slow_exc);
+        a.jcc(Cc::Ae, slow_exc);
         // Mirror L1 `dirty_cards_ptr` mark for object receivers even on initial IC fill!
         a.mov_rm64(Reg::Rsi, Reg::Rsp, 8);
         a.mov_rr(Reg::Rcx, Reg::Rsi);

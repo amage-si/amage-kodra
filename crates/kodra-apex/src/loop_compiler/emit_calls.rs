@@ -1804,9 +1804,31 @@ impl<'a> LoopEmitter<'a> {
             }
             self.a.mov_r_imm32(Reg::R8, argc as u32);
             self.a.mov_r_imm64(Reg::R9, self.site_val(pc));
-            self.a
-                .call_abs(jit_helpers::jit_call_at as *const () as usize);
-            self.a.jmp(after_call);
+            let can_site_unwind = self.inline_stack.is_empty()
+                && !self.chunk.is_derived_ctor
+                && !self
+                    .plan
+                    .virtual_match_or_sroa_live_pcs
+                    .get(pc)
+                    .copied()
+                    .unwrap_or(false);
+            if can_site_unwind {
+                self.a
+                    .call_abs(jit_helpers::jit_call_at_unwindable as *const () as usize);
+                self.a.mov_r_imm64(Reg::Rcx, JIT_GC_SAFEPOINT_BITS);
+                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.a.jcc(Cc::Ne, after_call);
+                self.a.mov_r_imm32(Reg::Rcx, (pc + 1) as u32);
+                self.a.mov_r_imm32(Reg::Rdx, dst as u32);
+                let gc_lbl = *self
+                    .gc_call_unwind_lbl
+                    .get_or_insert_with(|| self.a.create_label());
+                self.a.jmp(gc_lbl);
+            } else {
+                self.a
+                    .call_abs(jit_helpers::jit_call_at as *const () as usize);
+                self.a.jmp(after_call);
+            }
 
             self.a.leave_cold();
         }
@@ -3735,14 +3757,14 @@ impl<'a> LoopEmitter<'a> {
             };
             let handlers_off = if plan.has_handlers {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_HANDLERS * 24;
+                cursor = off + MAX_HANDLERS * 32;
                 off
             } else {
                 0
             };
             let finally_stack_off = if plan.has_finally {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_HANDLERS * 16;
+                cursor = off + MAX_HANDLERS * 32;
                 off
             } else {
                 0
@@ -3844,6 +3866,9 @@ impl<'a> LoopEmitter<'a> {
                 exc_lbl,
                 exc_ret_lbl,
                 stack_ovf_lbl,
+                gc_call_unwind_lbl: None,
+                gc_spill_lbl: None,
+                has_prepared_gc_unwind: false,
                 pc_labels,
                 inline_stack: Vec::new(),
                 active_caller_cse_mask: 0,

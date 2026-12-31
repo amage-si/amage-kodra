@@ -65,6 +65,11 @@ const VM_EFFECTIVE_MAX_CALL_DEPTH_OFF: i32 =
     std::mem::offset_of!(Vm, effective_max_call_depth) as i32;
 const VM_INTERRUPT_WORD_PTR_OFF: i32 = std::mem::offset_of!(Vm, interrupt_word_ptr) as i32;
 const VM_GC_REQUESTED_OFF: i32 = std::mem::offset_of!(Vm, gc_requested) as i32;
+const VM_GC_BAILOUT_CALL_DST_OFF: i32 = kodra_vm::VM_GC_BAILOUT_CALL_DST_OFF as i32;
+const VM_NATIVE_DEPTH_OFF: i32 = kodra_vm::VM_NATIVE_DEPTH_OFF as i32;
+const VM_MAX_HEAP_BYTES_OFF: i32 = kodra_vm::VM_MAX_HEAP_BYTES_OFF as i32;
+const CALL_UNWINDABLE_FLAG: u32 = 1u32 << 30;
+const CALL_ARGC_MASK: i32 = 0x3fff_ffff;
 const VM_HAS_SPARSE_ARRAYS_OFF: i32 = std::mem::offset_of!(Vm, has_sparse_arrays) as i32;
 const VM_PLAIN_ROOT_SHAPE_OFF: i32 =
     (std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, plain_root_shape)) as i32;
@@ -540,7 +545,7 @@ fn build_call_js_shared_stub() -> Result<Vec<u8>, String> {
     a.mov_rr(Reg::Rdi, Reg::Rbx);
     a.mov_rm64(Reg::Rdx, Reg::Rsp, S_ARGS_PTR);
     a.mov_rm32(Reg::Rcx, Reg::Rsp, S_PACKED_ARGC);
-    a.and32_ri(Reg::Rcx, 0x7fff_ffff);
+    a.and32_ri(Reg::Rcx, CALL_ARGC_MASK);
     a.call_r(Reg::R10);
 
     a.mov_rm64(Reg::Rcx, Reg::Rsp, S_SAVE_DEPTH);
@@ -559,6 +564,15 @@ fn build_call_js_shared_stub() -> Result<Vec<u8>, String> {
 
     // ---- Cold paths inside shared stub ----
     a.bind_label(cold_int_watch);
+    // When a sandbox heap cap is active AND the caller supports call-site GC unwind, route
+    // through `slow` (`jit_call_at_unwindable`) so `jit_depth == gc_unwind_vm_jit_entries`!
+    let do_int_check = a.create_label();
+    a.cmp_m64_i(Reg::Rbx, VM_MAX_HEAP_BYTES_OFF, 0);
+    a.jcc(Cc::E, do_int_check);
+    a.mov_rm32(Reg::Rcx, Reg::Rsp, S_PACKED_ARGC);
+    a.test32_ri(Reg::Rcx, CALL_UNWINDABLE_FLAG as i32);
+    a.jcc(Cc::Ne, slow);
+    a.bind_label(do_int_check);
     a.mov_mr64(Reg::Rsp, S_TMP0, Reg::R10);
     a.mov_mr64(Reg::Rsp, S_TMP1, Reg::R11);
     a.mov_mr32(Reg::Rsp, S_SAVE_COBJ, Reg::R8);
@@ -626,7 +640,7 @@ fn build_call_js_shared_stub() -> Result<Vec<u8>, String> {
     a.bind_label(nat_k5); // (vm, this, args_ptr, argc)
     a.mov_rr(Reg::Rdx, Reg::R11);
     a.mov_rm32(Reg::Rcx, Reg::Rsp, S_PACKED_ARGC);
-    a.and32_ri(Reg::Rcx, 0x7fff_ffff);
+    a.and32_ri(Reg::Rcx, CALL_ARGC_MASK);
 
     a.bind_label(nat_call);
     a.call_r(Reg::R10);
@@ -701,15 +715,25 @@ fn build_call_js_shared_stub() -> Result<Vec<u8>, String> {
     a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
 
-    // Negative-cached non-fast NativeFn: bypass `turbo_call_js_ic_fill` and invoke `jit_call` directly!
+    // Negative-cached non-fast NativeFn: bypass `turbo_call_js_ic_fill` and invoke `jit_call[_at_unwindable]` directly!
     a.bind_label(jit_call_only);
+    let jco_unwind = a.create_label();
+    let jco_done = a.create_label();
     a.mov_rr(Reg::Rdi, Reg::Rbx);
     a.mov_rm64(Reg::Rsi, Reg::Rsp, S_CALLEE);
     a.mov_rm64(Reg::Rdx, Reg::Rsp, S_THIS);
     a.mov_rm64(Reg::Rcx, Reg::Rsp, S_ARGS_PTR);
     a.mov_rm32(Reg::R8, Reg::Rsp, S_PACKED_ARGC);
-    a.and32_ri(Reg::R8, 0x7fff_ffff);
+    a.test32_ri(Reg::R8, CALL_UNWINDABLE_FLAG as i32);
+    a.jcc(Cc::Ne, jco_unwind);
+    a.and32_ri(Reg::R8, CALL_ARGC_MASK);
     a.call_abs(jit_helpers::jit_call as *const () as usize);
+    a.jmp(jco_done);
+    a.bind_label(jco_unwind);
+    a.and32_ri(Reg::R8, CALL_ARGC_MASK);
+    a.mov_r_imm64(Reg::R9, u64::MAX);
+    a.call_abs(jit_helpers::jit_call_at_unwindable as *const () as usize);
+    a.bind_label(jco_done);
     a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
     a.add_ri(Reg::Rsp, LOCAL_BYTES);
     a.ret();
@@ -6143,6 +6167,8 @@ impl<'a> Emitter<'a> {
                 this_val,
                 args,
                 is_method,
+                deopt,
+                call_dst,
             } => {
                 let avals = self.func.value_list(args).to_vec();
                 if avals.len() > MAX_STAGED_ARGS {
@@ -6170,7 +6196,13 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm64(Reg::R8, call_ic_addr as u64);
                 self.a.mov_r_imm32(
                     Reg::R9,
-                    argc | if is_method { 1u32 << 31 } else { 0 },
+                    argc
+                        | if is_method { 1u32 << 31 } else { 0 }
+                        | if deopt.is_some() {
+                            CALL_UNWINDABLE_FLAG
+                        } else {
+                            0
+                        },
                 );
                 self.a
                     .mov_r_imm64(SCRATCH_GPR0, self.stubs.call_js_stub as u64);
@@ -6178,6 +6210,16 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
                 self.a.jcc(Cc::E, self.epilogue_lbl);
+                let cold_gc_unwind = if deopt.is_some() {
+                    let lbl = self.a.create_label();
+                    self.a
+                        .mov_r_imm64(SCRATCH_GPR1, jit_fastpaths::JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                    self.a.jcc(Cc::E, lbl);
+                    Some(lbl)
+                } else {
+                    None
+                };
                 if res.is_valid() {
                     self.a.mov_rr(SCRATCH_GPR1, Reg::Rax);
                 }
@@ -6185,11 +6227,24 @@ impl<'a> Emitter<'a> {
                 if res.is_valid() {
                     self.store_gpr(res, SCRATCH_GPR1);
                 }
+                if let Some(gc_lbl) = cold_gc_unwind {
+                    let dlbl = self.deopt_label(deopt);
+                    self.a.enter_cold();
+                    self.a.bind_label(gc_lbl);
+                    self.restore_caller_saved(mask);
+                    self.a.mov_r_imm32(SCRATCH_GPR0, call_dst as u32);
+                    self.a
+                        .mov_mr16(Reg::Rbx, VM_GC_BAILOUT_CALL_DST_OFF, SCRATCH_GPR0);
+                    self.a.jmp(dlbl);
+                    self.a.leave_cold();
+                }
             }
             Op::CallSelf {
                 callee,
                 this_val,
                 args,
+                deopt,
+                call_dst,
             } => {
                 // Direct self-recursion fast path: verifies `callee == TAG_OBJ | vm.jit_closure_obj`
                 // (exact same closure -> zero `jit_closure_*` save/restore, zero `TurboCallIc`, zero
@@ -6286,11 +6341,31 @@ impl<'a> Emitter<'a> {
                 self.load_arg_from_saved(Reg::Rdx, this_val, mask);
                 self.a.lea(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS);
                 self.a.mov_r_imm32(Reg::R8, argc);
-                self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                if deopt.is_some() {
+                    self.a.mov_r_imm64(Reg::R9, u64::MAX);
+                    self.a
+                        .call_abs(jit_helpers::jit_call_at_unwindable as *const () as usize);
+                } else {
+                    self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                }
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
                 self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
                 self.a.jcc(Cc::E, self.epilogue_lbl);
+                if deopt.is_some() {
+                    let not_gc = self.a.create_label();
+                    self.a
+                        .mov_r_imm64(SCRATCH_GPR1, jit_fastpaths::JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                    self.a.jcc(Cc::Ne, not_gc);
+                    let dlbl = self.deopt_label(deopt);
+                    self.restore_caller_saved(mask);
+                    self.a.mov_r_imm32(SCRATCH_GPR0, call_dst as u32);
+                    self.a
+                        .mov_mr16(Reg::Rbx, VM_GC_BAILOUT_CALL_DST_OFF, SCRATCH_GPR0);
+                    self.a.jmp(dlbl);
+                    self.a.bind_label(not_gc);
+                }
                 self.a.jmp(done);
                 self.a.leave_cold();
             }
@@ -6299,6 +6374,8 @@ impl<'a> Emitter<'a> {
                 callee_bits,
                 this_val,
                 args,
+                deopt,
+                call_dst,
             } => {
                 let avals = self.func.value_list(args).to_vec();
                 if avals.len() > MAX_STAGED_ARGS {
@@ -6439,6 +6516,10 @@ impl<'a> Emitter<'a> {
 
                 self.a.enter_cold();
                 self.a.bind_label(cold_int_watch);
+                if deopt.is_some() {
+                    self.a.cmp_m64_i(Reg::Rbx, VM_MAX_HEAP_BYTES_OFF, 0);
+                    self.a.jcc(Cc::Ne, slow);
+                }
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP0, Reg::R10);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP1, Reg::R11);
                 self.a.mov_mr32(Reg::Rsp, OFF_SAVE_COBJ, Reg::R8);
@@ -6466,11 +6547,31 @@ impl<'a> Emitter<'a> {
                 self.a.mov_r_imm64(Reg::Rsi, callee_bits);
                 self.a.lea(Reg::Rcx, Reg::Rsp, OFF_CALL_ARGS);
                 self.a.mov_r_imm32(Reg::R8, argc);
-                self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                if deopt.is_some() {
+                    self.a.mov_r_imm64(Reg::R9, u64::MAX);
+                    self.a
+                        .call_abs(jit_helpers::jit_call_at_unwindable as *const () as usize);
+                } else {
+                    self.a.call_abs(jit_helpers::jit_call as *const () as usize);
+                }
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
                 self.a.mov_r_imm64(SCRATCH_GPR1, JIT_EXCEPTION_BITS);
                 self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
                 self.a.jcc(Cc::E, self.epilogue_lbl);
+                if deopt.is_some() {
+                    let not_gc = self.a.create_label();
+                    self.a
+                        .mov_r_imm64(SCRATCH_GPR1, jit_fastpaths::JIT_GC_SAFEPOINT_BITS);
+                    self.a.cmp_rr(Reg::Rax, SCRATCH_GPR1);
+                    self.a.jcc(Cc::Ne, not_gc);
+                    let dlbl = self.deopt_label(deopt);
+                    self.restore_caller_saved(mask);
+                    self.a.mov_r_imm32(SCRATCH_GPR0, call_dst as u32);
+                    self.a
+                        .mov_mr16(Reg::Rbx, VM_GC_BAILOUT_CALL_DST_OFF, SCRATCH_GPR0);
+                    self.a.jmp(dlbl);
+                    self.a.bind_label(not_gc);
+                }
                 self.a.jmp(done);
                 self.a.leave_cold();
             }
@@ -6965,10 +7066,16 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(no_gc);
 
                 self.a.enter_cold();
-                // Only unwind for GC when we are the outermost JIT frame (`jit_depth == 1`).
+                // Unwind for GC when outermost (`jit_depth == 1`) OR under high sandbox heap
+                // pressure (`gc_requested >= 2`, where `resume_from_jit_deopt` unwinds nested frames).
+                // Never unwind while `native_depth > 0` (e.g. `Array.prototype.map` `JitHofEntry`).
                 self.a.bind_label(cold_gc);
+                self.a.cmp_m64_i(Reg::Rbx, VM_NATIVE_DEPTH_OFF, 0);
+                self.a.jcc(Cc::Ne, no_gc);
                 self.a.cmp_m64_i(Reg::Rbx, VM_JIT_DEPTH_OFF, 1);
                 self.a.jcc(Cc::E, dlbl);
+                self.a.cmp_m8_i(Reg::Rbx, VM_GC_REQUESTED_OFF, 2);
+                self.a.jcc(Cc::Ae, dlbl);
                 self.a.jmp(no_gc);
 
                 // Sandbox interrupt / timeout / fuel poll WITHOUT deopting or incrementing
@@ -7835,13 +7942,16 @@ extern "C" fn turbo_set_prop_ov_trans_fast(
     let prev_ov = vm.heap.objects[oid as usize].overflow;
     vm.heap.set_slot(oid, old_len as u16, val);
     if vm.heap.oom_triggered {
-        let exc = vm.trigger_termination(TerminationReason::OutOfMemory {
-            used_bytes: vm.heap.allocated_bytes,
-            limit_bytes: vm.heap.max_heap_bytes,
-        });
-        vm.sync_jit_ptrs();
-        vm.pending_exception_bits = exc.bits();
-        return JIT_EXCEPTION_BITS;
+        vm.poll_jit_gc_request();
+        if !vm.should_defer_oom_for_jit_unwind() {
+            let exc = vm.trigger_termination(TerminationReason::OutOfMemory {
+                used_bytes: vm.heap.allocated_bytes,
+                limit_bytes: vm.heap.max_heap_bytes,
+            });
+            vm.sync_jit_ptrs();
+            vm.pending_exception_bits = exc.bits();
+            return JIT_EXCEPTION_BITS;
+        }
     }
     if vm.heap.shape_slot_overflow {
         vm.heap.shape_slot_overflow = false;
@@ -7929,13 +8039,16 @@ extern "C" fn turbo_object_spread_fast(vm: *mut Vm, dst_bits: u64, src_bits: u64
                             NO_OVERFLOW
                         };
                         if vm_ref.heap.oom_triggered {
-                            let exc = vm_ref.trigger_termination(TerminationReason::OutOfMemory {
-                                used_bytes: vm_ref.heap.allocated_bytes,
-                                limit_bytes: vm_ref.heap.max_heap_bytes,
-                            });
-                            vm_ref.sync_jit_ptrs();
-                            vm_ref.pending_exception_bits = exc.bits();
-                            return JIT_EXCEPTION_BITS;
+                            vm_ref.poll_jit_gc_request();
+                            if !vm_ref.should_defer_oom_for_jit_unwind() {
+                                let exc = vm_ref.trigger_termination(TerminationReason::OutOfMemory {
+                                    used_bytes: vm_ref.heap.allocated_bytes,
+                                    limit_bytes: vm_ref.heap.max_heap_bytes,
+                                });
+                                vm_ref.sync_jit_ptrs();
+                                vm_ref.pending_exception_bits = exc.bits();
+                                return JIT_EXCEPTION_BITS;
+                            }
                         }
                         {
                             let dst_mut = &mut vm_ref.heap.objects[doid as usize];
@@ -8220,10 +8333,18 @@ extern "C" fn turbo_call_js_ic_fill(
     packed_argc: u32,
     cell_ptr: *mut TurboCallIc,
 ) -> u64 {
-    let real_argc = packed_argc & 0x7fff_ffff;
+    let real_argc = packed_argc & (CALL_ARGC_MASK as u32);
     let is_method = (packed_argc >> 31) != 0;
-    let res = jit_helpers::jit_call(vm, callee, this_val, args_ptr, real_argc);
-    if res == JIT_EXCEPTION_BITS || cell_ptr.is_null() {
+    let unwindable = (packed_argc & CALL_UNWINDABLE_FLAG) != 0;
+    let res = if unwindable {
+        jit_helpers::jit_call_at_unwindable(vm, callee, this_val, args_ptr, real_argc, u64::MAX)
+    } else {
+        jit_helpers::jit_call(vm, callee, this_val, args_ptr, real_argc)
+    };
+    if res == JIT_EXCEPTION_BITS
+        || res == jit_fastpaths::JIT_GC_SAFEPOINT_BITS
+        || cell_ptr.is_null()
+    {
         return res;
     }
     let vm_ref = unsafe { &*vm };
@@ -8728,13 +8849,16 @@ extern "C" fn turbo_deopt_materialize(
             return true;
         }
         if vm_mut.heap.oom_triggered {
-            let exc = vm_mut.trigger_termination(TerminationReason::OutOfMemory {
-                used_bytes: vm_mut.heap.allocated_bytes,
-                limit_bytes: vm_mut.heap.max_heap_bytes,
-            });
-            vm_mut.pending_exception_bits = exc.bits();
-            vm_mut.sync_jit_ptrs();
-            return true;
+            vm_mut.poll_jit_gc_request();
+            if !vm_mut.should_defer_oom_for_jit_unwind() {
+                let exc = vm_mut.trigger_termination(TerminationReason::OutOfMemory {
+                    used_bytes: vm_mut.heap.allocated_bytes,
+                    limit_bytes: vm_mut.heap.max_heap_bytes,
+                });
+                vm_mut.pending_exception_bits = exc.bits();
+                vm_mut.sync_jit_ptrs();
+                return true;
+            }
         }
         false
     }

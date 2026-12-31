@@ -5199,6 +5199,8 @@ mod tests {
                 this_val: obj,
                 args: cargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             10,
         );
@@ -5285,6 +5287,8 @@ mod tests {
                 this_val: undef,
                 args: cargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             6,
         );
@@ -6355,6 +6359,8 @@ mod tests {
                 this_val: input_obj,
                 args: report_args,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             40,
         );
@@ -6487,6 +6493,8 @@ mod tests {
                 this_val: payload,
                 args: hargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             20,
         );
@@ -6973,6 +6981,8 @@ mod tests {
                 this_val: payload,
                 args: eargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             40,
         );
@@ -7115,6 +7125,8 @@ mod tests {
                 this_val: payload,
                 args: rargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             40,
         );
@@ -7351,6 +7363,8 @@ mod tests {
                 this_val: j_iss,
                 args: rargs,
                 is_method: false,
+                deopt: DeoptId::NONE,
+                call_dst: u16::MAX,
             },
             80,
         );

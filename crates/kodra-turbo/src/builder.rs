@@ -1855,6 +1855,35 @@ impl<'a> SsaBuilder<'a> {
         self.make_deopt_explicit(ch, bc_bb, pc, &env.vregs, env.this_val)
     }
 
+    /// Snapshot live root bytecode registers for a post-call GC unwind site at `pc`:
+    /// `resume_pc = pc + 1` (receiving callee's return value in `call_dst`) while preserving all
+    /// registers live before `pc` so pre-exec deopt (`gc_unwind_reexec_pc`, backing up to `pc`)
+    /// also has intact callee/receiver/arg registers!
+    fn make_post_call_deopt(
+        &mut self,
+        ch: &Chunk,
+        bc_bb: usize,
+        pc: usize,
+        env: &LowerEnv,
+    ) -> DeoptId {
+        if self.inline_depth > 0 {
+            return DeoptId::NONE;
+        }
+        let live = live_before_pc(self.vm, ch, &self.root_cfg, bc_bb, pc);
+        let mut live_vregs = Vec::with_capacity(live.len());
+        for r in live {
+            let v = env.vregs[r as usize];
+            if v.is_valid() {
+                live_vregs.push((r, v));
+            }
+        }
+        self.func.add_deopt(DeoptState {
+            resume_pc: (pc + 1) as u32,
+            this_val: env.this_val,
+            vregs: live_vregs,
+        })
+    }
+
     #[inline]
     fn can_speculate(&self) -> bool {
         self.inline_depth == 0 || (self.can_deopt_inline && self.inline_deopt_id.is_some())
@@ -5325,6 +5354,8 @@ impl<'a> SsaBuilder<'a> {
                                     this_val,
                                     args: arng,
                                     is_method,
+                                    deopt: DeoptId::NONE,
+                                    call_dst: u16::MAX,
                                 }
                             }
                         } else {
@@ -5333,6 +5364,8 @@ impl<'a> SsaBuilder<'a> {
                                 this_val,
                                 args: arng,
                                 is_method,
+                                deopt: DeoptId::NONE,
+                                call_dst: u16::MAX,
                             }
                         }
                     } else {
@@ -5373,6 +5406,8 @@ impl<'a> SsaBuilder<'a> {
                                 callee,
                                 this_val,
                                 args: arng,
+                                deopt: DeoptId::NONE,
+                                call_dst: u16::MAX,
                             }
                         } else {
                             Op::CallJs {
@@ -5380,6 +5415,8 @@ impl<'a> SsaBuilder<'a> {
                                 this_val,
                                 args: arng,
                                 is_method,
+                                deopt: DeoptId::NONE,
+                                call_dst: u16::MAX,
                             }
                         }
                     };
@@ -5735,6 +5772,30 @@ impl<'a> SsaBuilder<'a> {
                                     }
                                 }
                             }
+                        }
+                    }
+                    let mut call_op = call_op;
+                    if self.inline_depth == 0
+                        && matches!(
+                            call_op,
+                            Op::CallJs { .. } | Op::CallSelf { .. } | Op::CallDirectChunk { .. }
+                        )
+                    {
+                        let post_deopt = self.make_post_call_deopt(ch, bc_bb, pc, env);
+                        match &mut call_op {
+                            Op::CallJs {
+                                deopt, call_dst, ..
+                            }
+                            | Op::CallSelf {
+                                deopt, call_dst, ..
+                            }
+                            | Op::CallDirectChunk {
+                                deopt, call_dst, ..
+                            } => {
+                                *deopt = post_deopt;
+                                *call_dst = ins.dst;
+                            }
+                            _ => {}
                         }
                     }
                     if !guarded_pure {
