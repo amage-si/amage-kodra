@@ -570,6 +570,26 @@ enum ExecOutcome {
     CreatedGen(u32),
     /// An `async function` suspended at `Op::Await` on a pending `Promise` (`awaited_oid`).
     SuspendedAwait { gen_oid: u32, awaited_oid: u32 },
+    /// Frame cleanly unwound into `vm.gc_unwind_stack` so an active JIT call stack can drop
+    /// to `jit_depth == 0 && native_depth == 0`, run mark-sweep GC, and resume from exact PC.
+    UnwindForGc,
+}
+
+/// Suspended frame saved while unwinding an active JIT / JIT->Interp stack to `jit_depth == 0`.
+pub(crate) struct GcUnwoundFrame {
+    pub closure_obj: u32,
+    pub chunk_idx: usize,
+    pub this_val: Value,
+    pub resume_pc: usize,
+    /// `u16::MAX` for the leaf frame; otherwise destination register receiving callee return value.
+    pub call_dst: u16,
+    pub frame_flags: u32,
+    pub regs: Vec<Value>,
+    pub open_upvalues: Vec<(usize, u32)>,
+    pub handlers: Vec<(u16, u32, u32)>,
+    pub pending_finally: Vec<PendingFinally>,
+    pub cached_arguments: Option<u32>,
+    pub saved_args: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -578,6 +598,9 @@ enum OsrOutcome {
     /// Outermost OSR JIT frame exited cleanly at a GC safepoint; GC has already run at
     /// `jit_depth == 0 && native_depth == 0` and interpreter should resume at this PC.
     ResumeAt(usize),
+    /// Inner OSR JIT frame (`jit_depth > 0`) unwound for multi-frame GC; `exec_loop` must
+    /// snapshot this frame at `(resume_pc, call_dst)` and propagate `ExecOutcome::UnwindForGc`.
+    UnwindForGc { resume_pc: usize, call_dst: u16 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1100,6 +1123,37 @@ pub struct Vm {
     /// Nesting depth of active `eval(...)` calls (`0` = top-level script, where global `var`/
     /// `function` bindings are non-configurable per ECMA-262 §16.1.7; `> 0` = configurable).
     pub in_eval_depth: u32,
+    // Multi-frame JIT GC-safepoint unwind state (strictly at VERY END of Vm; offsets 0..=72 NEVER move!).
+    /// Unwound frames awaiting mark-sweep GC at `jit_depth == 0 && native_depth == 0` and resume.
+    pub(crate) gc_unwind_stack: Vec<GcUnwoundFrame>,
+    /// Number of active JIT entries entered through `Vm`'s 7 managed JIT dispatchers (equals
+    /// `jit_depth` iff no unmanaged direct JIT->JIT call sits on the active stack).
+    pub(crate) gc_unwind_vm_jit_entries: usize,
+    /// Expected `call_depth` along an unwind-safe call chain rooted at the outermost JIT entry.
+    pub(crate) gc_unwind_safe_depth: usize,
+    /// Explicit barrier counter disabling nested unwind whenever `> 0`.
+    pub(crate) gc_unwind_barrier: u32,
+    /// `true` while a multi-frame GC unwind is propagating down toward `jit_depth == 0`.
+    pub(crate) gc_unwinding: bool,
+    /// Destination register of the unwound call in a normal JIT frame (`u16::MAX` for backedge).
+    pub gc_bailout_call_dst: u16,
+    /// Non-zero when a property slow-path helper (`jit_gc_unwind_prepare_from_site`) already
+    /// populated `gc_bailout_pc`/`gc_bailout_call_dst`/`gc_bailout_regs` before returning
+    /// `JIT_GC_SAFEPOINT_BITS` through a shared `exc_lbl` landing pad.
+    pub gc_bailout_prepared: u8,
+    /// Destination register of the unwound call in a `baseline_gen` frame (`u16::MAX` otherwise).
+    pub gc_unwind_gen_call_dst: u16,
+    /// Active native-stack `try/catch/finally` handlers flushed by a JIT frame at a GC safepoint.
+    pub(crate) jit_flushed_handlers: Vec<(u16, u32, u32)>,
+    /// Active native-stack pending-finally entries flushed by a JIT frame at a GC safepoint.
+    pub(crate) jit_flushed_finally: Vec<PendingFinally>,
+    /// Armed by `jit_get_prop_at_unwindable` / `jit_set_prop_at_unwindable` so a tail-called JS
+    /// getter/setter closure inside `get_prop_ic_at` / `set_prop_ic_at` participates in unwind.
+    pub(crate) gc_unwind_prop_site: bool,
+    /// When `true`, `jit_gc_unwind_call_prepare` backs `resume_pc` up to `op_pc` (`next_pc - 1`)
+    /// with `call_dst = u16::MAX` so the interpreter executes the cold op (e.g. `Proxy` / `eval`)
+    /// cleanly at `jit_depth == 0`.
+    pub(crate) gc_unwind_reexec_pc: bool,
 }
 
 static NEXT_VM_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1110,6 +1164,7 @@ struct SavedRegexpGuard {
     prev_interrupt: *const std::sync::atomic::AtomicU32,
     budget_arc: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     prev_budget: usize,
+    prev_track_growth: bool,
 }
 
 thread_local! {
@@ -1144,6 +1199,8 @@ impl RegexpLimitGuard {
             .regexp_jit_budget
             .load(std::sync::atomic::Ordering::Relaxed);
         let prev_budget = crate::regexp_jit::set_active_regexp_jit_budget(cur_budget);
+        let prev_track_growth =
+            crate::regexp::set_active_lazy_regex_growth_tracking(vm.heap.max_heap_bytes != 0);
         REGEXP_GUARD_STACK.with(|s| {
             s.borrow_mut().push(SavedRegexpGuard {
                 prev_limit,
@@ -1151,6 +1208,7 @@ impl RegexpLimitGuard {
                 prev_interrupt,
                 budget_arc: std::sync::Arc::clone(&vm.regexp_jit_budget),
                 prev_budget,
+                prev_track_growth,
             });
         });
         Self(true)
@@ -1162,6 +1220,7 @@ impl RegexpLimitGuard {
         if let Some(saved) = REGEXP_GUARD_STACK.with(|s| s.borrow_mut().pop()) {
             crate::regexp::set_active_regexp_step_limit(saved.prev_limit);
             crate::regexp::set_active_regexp_deadline(saved.prev_deadline, saved.prev_interrupt);
+            crate::regexp::set_active_lazy_regex_growth_tracking(saved.prev_track_growth);
             let rem = crate::regexp_jit::set_active_regexp_jit_budget(saved.prev_budget);
             saved
                 .budget_arc
@@ -1464,6 +1523,13 @@ pub const VM_DATA_VIEW_HEADERS_PTR_OFF: usize = std::mem::offset_of!(Vm, data_vi
 pub const VM_DATA_VIEW_HEADERS_LEN_OFF: usize = std::mem::offset_of!(Vm, data_view_headers_len);
 pub const VM_JIT_GEN_ENTRIES_PTR_OFF: usize = std::mem::offset_of!(Vm, jit_gen_entries_ptr);
 pub const VM_JIT_GEN_ENTRIES_LEN_OFF: usize = std::mem::offset_of!(Vm, jit_gen_entries_len);
+pub const VM_GC_UNWIND_GEN_CALL_DST_OFF: usize =
+    std::mem::offset_of!(Vm, gc_unwind_gen_call_dst);
+pub const VM_GC_BAILOUT_CALL_DST_OFF: usize = std::mem::offset_of!(Vm, gc_bailout_call_dst);
+pub const VM_GC_BAILOUT_PREPARED_OFF: usize = std::mem::offset_of!(Vm, gc_bailout_prepared);
+pub const VM_NATIVE_DEPTH_OFF: usize = std::mem::offset_of!(Vm, native_depth);
+pub const VM_MAX_HEAP_BYTES_OFF: usize =
+    std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, max_heap_bytes);
 // v1.0 W1-C pre-cached native OID offsets (strictly after fast header `0..=72`).
 pub const VM_ORIG_FN_CALL_OID_OFF: usize = std::mem::offset_of!(Vm, orig_fn_call_oid);
 pub const VM_ORIG_NUM_IS_INTEGER_OID_OFF: usize =
@@ -1825,6 +1891,18 @@ impl Vm {
             clean_iterator_proto_shape: 0,
             clean_arr_iter_proto_shape: 0,
             in_eval_depth: 0,
+            gc_unwind_stack: Vec::new(),
+            gc_unwind_vm_jit_entries: 0,
+            gc_unwind_safe_depth: 0,
+            gc_unwind_barrier: 0,
+            gc_unwinding: false,
+            gc_bailout_call_dst: u16::MAX,
+            gc_bailout_prepared: 0,
+            gc_unwind_gen_call_dst: u16::MAX,
+            jit_flushed_handlers: Vec::new(),
+            jit_flushed_finally: Vec::new(),
+            gc_unwind_prop_site: false,
+            gc_unwind_reexec_pc: false,
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -2763,18 +2841,34 @@ impl Vm {
         count as u32
     }
 
-    /// Arms `gc_requested = 1` when allocations cross `gc_threshold` inside JIT execution
-    /// so the outermost JIT loop (`jit_depth == 1 && native_depth == 0`) exits cleanly at its
-    /// next backedge safepoint to run GC at `jit_depth == 0`.
+    /// Arms `gc_requested` when allocations or sandbox memory pressure cross threshold inside JIT:
+    /// - `1`: normal GC threshold / byte-budget due (unwinds outermost `jit_depth == 1` frame).
+    /// - `2`: high sandbox heap pressure (`>= 50%` of `max_heap_bytes` or `oom_triggered`),
+    ///        enabling nested multi-frame unwind (`jit_depth >= 1`) down to `jit_depth == 0`.
     #[inline(always)]
     pub fn poll_jit_gc_request(&mut self) {
-        if self.jit_depth > 0
-            && (self.heap.alloc_since_gc >= self.gc_threshold
-                || (self.heap.max_heap_bytes != 0
-                    && (self.heap.bytes_since_gc >= self.heap.gc_byte_budget
-                        || self.heap.oom_triggered)))
-        {
-            self.gc_requested = 1;
+        if self.jit_depth > 0 {
+            let limit = self.heap.max_heap_bytes;
+            if limit != 0 {
+                if self.heap.oom_triggered
+                    || self.heap.allocated_bytes.saturating_mul(2) >= limit
+                {
+                    self.gc_requested = 2;
+                    return;
+                }
+                let budget = if self.heap.gc_byte_budget != 0 {
+                    self.heap.gc_byte_budget
+                } else {
+                    (limit / 4).max(65_536)
+                };
+                if self.heap.bytes_since_gc >= budget && self.gc_requested == 0 {
+                    self.gc_requested = 1;
+                    return;
+                }
+            }
+            if self.heap.alloc_since_gc >= self.gc_threshold && self.gc_requested == 0 {
+                self.gc_requested = 1;
+            }
         }
     }
 
@@ -4317,7 +4411,21 @@ impl Vm {
         }
         self.max_output_bytes = cfg.max_output_bytes;
         self.heap.max_heap_bytes = cfg.max_heap_bytes.unwrap_or(0);
+        self.heap.gc_byte_budget = if self.heap.max_heap_bytes != 0 {
+            (self.heap.max_heap_bytes / 4).max(65_536)
+        } else {
+            0
+        };
         self.heap.recount_strong_collection_bytes();
+        if self.heap.max_heap_bytes == 0 {
+            if !self.heap.charged_regexp_inners.is_empty() {
+                self.heap.charged_regexp_inners.clear();
+                self.heap.regexp_accounting_gen = self.heap.regexp_accounting_gen.wrapping_add(1);
+            }
+        }
+        if self.call_depth > 0 {
+            crate::regexp::set_active_lazy_regex_growth_tracking(self.heap.max_heap_bytes != 0);
+        }
         self.heap.max_string_bytes = cfg.max_string_bytes.unwrap_or(0);
         self.heap.max_regexp_steps = cfg.max_regexp_steps.unwrap_or(0);
         self.heap.max_bigint_bits = cfg.max_bigint_bits.unwrap_or(0);
@@ -4361,6 +4469,18 @@ impl Vm {
     pub fn reset_sandbox_invocation(&mut self, clear_output: bool) {
         self.heap.oom_triggered = false;
         self.pending_exception_bits = 0;
+        self.gc_unwind_stack.clear();
+        self.gc_unwind_vm_jit_entries = 0;
+        self.gc_unwind_safe_depth = 0;
+        self.gc_unwind_barrier = 0;
+        self.gc_unwinding = false;
+        self.gc_bailout_call_dst = u16::MAX;
+        self.gc_bailout_prepared = 0;
+        self.gc_unwind_gen_call_dst = u16::MAX;
+        self.jit_flushed_handlers.clear();
+        self.jit_flushed_finally.clear();
+        self.gc_unwind_prop_site = false;
+        self.gc_unwind_reexec_pc = false;
         self.microtasks.clear();
         self.fuel_remaining = self.sandbox.config.max_fuel.unwrap_or(u64::MAX);
         self.sandbox.fuel_limit = self.sandbox.config.max_fuel.unwrap_or(0);
@@ -4507,8 +4627,123 @@ impl Vm {
         self.alloc_rich_error("RangeError", msg, Some(code), None, None, None)
     }
 
+    /// Returns `true` iff `callee` is a JS closure (or chain of `BoundFn`s whose ultimate target
+    /// is a JS closure — never a `NativeFn` or `Proxy`), so invoking it increments `call_depth`
+    /// by exactly 1 with no non-unwindable Rust frame in between.
+    #[inline]
+    pub(crate) fn is_unwind_safe_callee(&self, val: Value) -> bool {
+        let mut cur = val;
+        for _ in 0..16 {
+            let Some(oid) = cur.as_obj_id() else {
+                return false;
+            };
+            let Some(obj) = self.heap.objects.get(oid as usize) else {
+                return false;
+            };
+            match obj.kind {
+                ObjKind::Closure => return true,
+                ObjKind::BoundFn => {
+                    let Some(bf) = self.heap.bound_fns.get(obj.extra as usize) else {
+                        return false;
+                    };
+                    cur = Value::from_obj_id(bf.target);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff every active frame from the current leaf down to `jit_depth == 0`
+    /// crossed an explicitly wired unwind-safe call edge, guaranteeing multi-frame GC unwind
+    /// reaches `jit_depth == 0 && native_depth == 0` cleanly.
+    #[inline(always)]
+    pub fn can_unwind_nested_for_gc(&self) -> bool {
+        self.jit_depth > 0
+            && self.native_depth == 0
+            && self.gc_unwind_barrier == 0
+            && self.with_stack.is_empty()
+            && self.jit_depth == self.gc_unwind_vm_jit_entries
+            && self.call_depth == self.gc_unwind_safe_depth
+    }
+
+    /// Diagnostic snapshot of all internal GC-unwind & re-entrancy counters for integration tests.
+    #[doc(hidden)]
+    pub fn debug_gc_unwind_state(
+        &self,
+    ) -> (usize, usize, usize, usize, usize, usize, bool, u16, u16) {
+        (
+            self.jit_depth,
+            self.native_depth,
+            self.gc_unwind_stack.len(),
+            self.gc_unwind_vm_jit_entries,
+            self.gc_unwind_safe_depth,
+            self.gc_unwind_barrier as usize,
+            self.gc_unwinding,
+            self.gc_bailout_call_dst,
+            self.gc_unwind_gen_call_dst,
+        )
+    }
+
+    /// Returns `true` iff execution sits inside an active JIT / JIT->Interp stack under
+    /// sandbox heap pressure (`>= 50%` of `max_heap_bytes` or `oom_triggered`) AND every
+    /// frame below can cleanly unwind to `jit_depth == 0` for mark-sweep GC.
+    #[inline(always)]
+    pub fn should_trigger_nested_gc_unwind(&self) -> bool {
+        self.heap.max_heap_bytes != 0
+            && (self.heap.oom_triggered
+                || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes)
+            && self.can_unwind_nested_for_gc()
+    }
+
+    /// Returns `true` iff `oom_triggered` occurred while `jit_depth > 0 && native_depth == 0`
+    /// on an unwindable JIT stack and below the bounded emergency runaway ceiling, so OOM should
+    /// arm `gc_requested = 2` and let JIT unwind cleanly to `jit_depth == 0` for 1 rescue GC
+    /// instead of killing the isolate before GC was ever attempted.
+    #[inline(always)]
+    pub fn should_defer_oom_for_jit_unwind(&self) -> bool {
+        if self.jit_depth == 0
+            || self.native_depth != 0
+            || self.heap.max_heap_bytes == 0
+            || self.gc_unwind_barrier != 0
+            || self.jit_depth != self.gc_unwind_vm_jit_entries
+        {
+            return false;
+        }
+        if self.jit_depth > 1 && !self.can_unwind_nested_for_gc() {
+            return false;
+        }
+        let headroom = (self.heap.max_heap_bytes / 2)
+            .min(16 * 1024 * 1024)
+            .max(2 * 1024 * 1024);
+        let emergency_cap = self.heap.max_heap_bytes.saturating_add(headroom);
+        self.heap.allocated_bytes <= emergency_cap
+    }
+
+    /// Confirm post-GC heap compliance at `jit_depth == 0 && native_depth == 0`: if a full
+    /// rescue GC still left `allocated_bytes > max_heap_bytes` (honest OOM!), terminate now.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn check_post_gc_oom(&mut self) -> Result<(), Value> {
+        if self.heap.max_heap_bytes != 0 && self.heap.oom_triggered {
+            if self.heap.allocated_bytes <= self.heap.max_heap_bytes {
+                self.heap.oom_triggered = false;
+                return Ok(());
+            }
+            return Err(self.trigger_termination(
+                crate::sandbox::TerminationReason::OutOfMemory {
+                    used_bytes: self.heap.allocated_bytes,
+                    limit_bytes: self.heap.max_heap_bytes,
+                },
+            ));
+        }
+        Ok(())
+    }
+
     /// Attempt 1 rescue GC when `heap.oom_triggered` is active (strictly respecting
     /// `can_collect_garbage()` -> `jit_depth == 0 && native_depth == 0`) before raising OOM.
+    /// When `jit_depth > 0 && native_depth == 0`, defers termination by arming `gc_requested = 2`
+    /// so JIT unwinds cleanly to `jit_depth == 0` to attempt rescue GC first.
     #[cold]
     #[inline(never)]
     fn check_oom_with_rescue(&mut self) -> Result<(), Value> {
@@ -4522,6 +4757,12 @@ impl Vm {
             {
                 self.heap.oom_triggered = false;
             }
+        } else if self.should_defer_oom_for_jit_unwind() {
+            self.gc_requested = 2;
+            if self.heap.alloc_since_gc < (usize::MAX / 2) {
+                self.heap.alloc_since_gc = usize::MAX / 2;
+            }
+            return Ok(());
         }
         if self.heap.oom_triggered {
             return Err(self.trigger_termination(
@@ -4568,6 +4809,7 @@ impl Vm {
         }
         if self.heap.max_heap_bytes != 0 {
             self.heap.sync_dynamic_collection_bytes();
+            self.heap.sync_lazy_regexp_growth();
             self.sync_interner_and_shape_bytes();
         }
         if self.heap.oom_triggered {
@@ -4603,6 +4845,7 @@ impl Vm {
         self.sandbox.budget_check_stride = s;
         if self.heap.max_heap_bytes != 0 && (s & 31) == 0 {
             self.heap.sync_dynamic_collection_bytes();
+            self.heap.sync_lazy_regexp_growth();
             self.sync_interner_and_shape_bytes();
         }
         if self.heap.oom_triggered {
@@ -4713,10 +4956,22 @@ impl Vm {
     /// garbage without false OOMs. Only when heap usage exceeds 50% of `max_heap_bytes` (or
     /// `oom_triggered` is set) do we stay in the interpreter for immediate allocation-site GC.
     #[inline(always)]
-    fn should_skip_jit_for_heap_limit(&self, _chunk_idx: usize) -> bool {
-        self.heap.max_heap_bytes != 0
-            && (self.heap.oom_triggered
-                || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes)
+    fn should_skip_jit_for_heap_limit(&self, chunk_idx: usize) -> bool {
+        if self.heap.max_heap_bytes == 0 {
+            return false;
+        }
+        if self.heap.oom_triggered
+            || self.heap.allocated_bytes.saturating_mul(2) >= self.heap.max_heap_bytes
+        {
+            return true;
+        }
+        // Derived class constructors hold TDZ `this` & `new.target` across `super()` on
+        // the native JIT stack and cannot unwind; run them in the interpreter under an
+        // active heap cap so `super()` and body allocations GC cleanly (0% uncapped cost).
+        self.program
+            .chunks
+            .get(chunk_idx)
+            .is_some_and(|ch| ch.is_derived_ctor)
     }
 
     /// Parse, compile, and execute a JavaScript source string (registered as `<eval>`).
@@ -5866,6 +6121,7 @@ impl Vm {
         ic_idx: usize,
         op_pc: u32,
     ) -> Result<Value, Value> {
+        let prop_unwind = std::mem::replace(&mut self.gc_unwind_prop_site, false);
         self.program.chunks[chunk_idx].ensure_ics();
         let atom = self.program.chunks[chunk_idx].prop_ics[ic_idx].atom;
         if let Some(oid) = obj_val.as_obj_id() {
@@ -6247,7 +6503,15 @@ impl Vm {
                         if op_pc != PC_UNKNOWN {
                             self.set_top_frame_pc(op_pc);
                         }
-                        return self.call_value(getter, obj_val, &[]);
+                        let inc_safe = prop_unwind && self.is_unwind_safe_callee(getter);
+                        if inc_safe {
+                            self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_add(1);
+                        }
+                        let res = self.call_value(getter, obj_val, &[]);
+                        if inc_safe {
+                            self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_sub(1);
+                        }
+                        return res;
                     }
                     if self.interner.resolve(atom).starts_with("__kodra_priv_") {
                         return Err(self.throw_type_error(
@@ -6695,6 +6959,7 @@ impl Vm {
         ic_idx: usize,
         op_pc: u32,
     ) -> Result<(), Value> {
+        let prop_unwind = std::mem::replace(&mut self.gc_unwind_prop_site, false);
         let is_strict = self
             .program
             .chunks
@@ -6807,7 +7072,15 @@ impl Vm {
                 if op_pc != PC_UNKNOWN {
                     self.set_top_frame_pc(op_pc);
                 }
-                self.call_value(setter, obj_val, &[val])?;
+                let inc_safe = prop_unwind && self.is_unwind_safe_callee(setter);
+                if inc_safe {
+                    self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_add(1);
+                }
+                let res = self.call_value(setter, obj_val, &[val]);
+                if inc_safe {
+                    self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_sub(1);
+                }
+                res?;
                 return Ok(());
             }
             if acc.getter.is_some() {
@@ -9277,9 +9550,19 @@ impl Vm {
         {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.call_depth += 1;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -9302,6 +9585,12 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.active_frames.pop();
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
         if ret_bits == JIT_EXCEPTION_BITS {
             let err = Value::from_bits(self.pending_exception_bits);
@@ -9309,7 +9598,12 @@ impl Vm {
             return Err(err);
         }
         if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
-            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
+            return self.handle_jit_gc_safepoint_return(
+                closure_obj,
+                chunk_idx,
+                this_val,
+                prev_unwind_base,
+            );
         }
         Ok(Value::from_bits(ret_bits))
     }
@@ -9330,9 +9624,19 @@ impl Vm {
         {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.call_depth += 1;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -9354,6 +9658,12 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.active_frames.pop();
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
         if ret_bits == JIT_EXCEPTION_BITS {
             let err = Value::from_bits(self.pending_exception_bits);
@@ -9361,7 +9671,12 @@ impl Vm {
             return Err(err);
         }
         if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
-            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
+            return self.handle_jit_gc_safepoint_return(
+                closure_obj,
+                chunk_idx,
+                this_val,
+                prev_unwind_base,
+            );
         }
         Ok(Value::from_bits(ret_bits))
     }
@@ -9384,9 +9699,19 @@ impl Vm {
         {
             return Err(self.throw_range_error("Maximum call stack size exceeded"));
         }
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.call_depth += 1;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -9408,6 +9733,12 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.active_frames.pop();
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
         if ret_bits == JIT_EXCEPTION_BITS {
             let err = Value::from_bits(self.pending_exception_bits);
@@ -9415,7 +9746,12 @@ impl Vm {
             return Err(err);
         }
         if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
-            return self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val);
+            return self.handle_jit_gc_safepoint_return(
+                closure_obj,
+                chunk_idx,
+                this_val,
+                prev_unwind_base,
+            );
         }
         Ok(Value::from_bits(ret_bits))
     }
@@ -9443,9 +9779,19 @@ impl Vm {
             let ch = &self.program.chunks[chunk_idx];
             (ch.max_regs as usize, ch.param_count as usize)
         };
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.call_depth += 1;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -9482,6 +9828,12 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.active_frames.pop();
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
         if ret_bits == JIT_BAILOUT_BITS {
             self.jit_stats.jit_deopts += 1;
@@ -9493,15 +9845,216 @@ impl Vm {
             return Some(Err(err));
         }
         if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
-            return Some(self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val));
+            return Some(self.handle_jit_gc_safepoint_return(
+                closure_obj,
+                chunk_idx,
+                this_val,
+                prev_unwind_base,
+            ));
         }
         Some(Ok(Value::from_bits(ret_bits)))
     }
 
+    /// Unified handler when any JIT invocation (`invoke_jit*`) returns `JIT_GC_SAFEPOINT_BITS`:
+    /// - If `self.jit_depth > 0` (inner JIT frame): saves this frame onto `gc_unwind_stack`,
+    ///   arms `self.gc_unwinding = true`, and returns `Err(Value::EMPTY)` so caller frames
+    ///   keep unwinding down to `jit_depth == 0`.
+    /// - If `self.jit_depth == 0` (outermost JIT frame): runs mark-sweep GC at `jit_depth == 0`,
+    ///   confirms post-GC OOM compliance, resumes any unwound callee chain, and resumes this
+    ///   frame in `exec_loop`.
+    #[cold]
+    #[inline(never)]
+    fn handle_jit_gc_safepoint_return(
+        &mut self,
+        closure_obj: u32,
+        chunk_idx: usize,
+        this_val: Value,
+        prev_unwind_base: usize,
+    ) -> Result<Value, Value> {
+        if self.jit_depth > 0 {
+            let frame_regs = self.program.chunks[chunk_idx].max_regs as usize;
+            let mut regs = std::mem::take(&mut self.gc_bailout_regs);
+            if regs.len() < frame_regs {
+                regs.resize(frame_regs, Value::UNDEFINED);
+            } else if regs.len() > frame_regs {
+                regs.truncate(frame_regs);
+            }
+            let open_upvalues = std::mem::take(&mut self.jit_flushed_upvalues);
+            let handlers = std::mem::take(&mut self.jit_flushed_handlers);
+            let pending_finally = std::mem::take(&mut self.jit_flushed_finally);
+            let call_dst = self.gc_bailout_call_dst;
+            self.gc_bailout_call_dst = u16::MAX;
+            self.gc_unwind_stack.push(GcUnwoundFrame {
+                closure_obj,
+                chunk_idx,
+                this_val,
+                resume_pc: self.gc_bailout_pc as usize,
+                call_dst,
+                frame_flags: 0,
+                regs,
+                open_upvalues,
+                handlers,
+                pending_finally,
+                cached_arguments: None,
+                saved_args: Vec::new(),
+            });
+            self.gc_unwinding = true;
+            return Err(Value::EMPTY);
+        }
+        self.resume_after_gc_safepoint(closure_obj, chunk_idx, this_val, prev_unwind_base)
+    }
+
+    /// Resume a reversed slice of unwound frames `self.gc_unwind_stack[base_len..]` from the
+    /// innermost leaf (`last()`) upward while keeping waiting caller frames GC-rooted inside
+    /// `self.gc_unwind_stack`.
+    #[cold]
+    #[inline(never)]
+    fn resume_gc_unwind_chain(&mut self, base_len: usize) -> Result<Value, Value> {
+        let mut current_res: Option<Result<Value, Value>> = None;
+        while self.gc_unwind_stack.len() > base_len {
+            let frame = self.gc_unwind_stack.pop().unwrap();
+            let frame_res = self.run_unwound_frame(frame, current_res);
+            current_res = Some(frame_res);
+        }
+        current_res.unwrap_or(Ok(Value::UNDEFINED))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_unwound_frame(
+        &mut self,
+        frame: GcUnwoundFrame,
+        incoming_res: Option<Result<Value, Value>>,
+    ) -> Result<Value, Value> {
+        let frame_regs = frame.regs.len();
+        self.call_depth += 1;
+        let base = self.reg_top;
+        let needed = base + frame_regs + 4;
+        if needed > self.regs.len() {
+            self.regs
+                .resize(needed.max(self.regs.len() * 2), Value::UNDEFINED);
+        }
+        let prev_top = self.reg_top;
+        self.reg_top = base + frame_regs;
+        self.regs[base..base + frame_regs].copy_from_slice(&frame.regs);
+        if !frame.open_upvalues.is_empty() {
+            self.restore_open_upvalues(base, &frame.open_upvalues);
+        }
+
+        let finally_mark = self.pending_finally_stack.len();
+        let depth = self.call_depth;
+        for mut pf in frame.pending_finally {
+            pf.frame_depth = depth;
+            self.pending_finally_stack.push(pf);
+        }
+        let handler_mark = self.handlers.len();
+        let with_len = self.with_stack.len() as u32;
+        for &(err_reg, catch_pc, finally_pc) in &frame.handlers {
+            self.handlers.push(ExceptionHandler {
+                frame_depth: depth,
+                base,
+                err_reg,
+                catch_pc,
+                finally_pc,
+                with_len,
+            });
+        }
+
+        let mut start_pc = frame.resume_pc;
+        self.active_frames.push(CallFrame {
+            this_val: frame.this_val,
+            closure_obj: frame.closure_obj,
+            chunk_idx: frame.chunk_idx as u32,
+            pc: start_pc as u32,
+            flags: frame.frame_flags & !FRAME_JIT,
+        });
+        let root_mark = self.temp_roots.len();
+        if let Some(aoid) = frame.cached_arguments {
+            self.temp_roots.push(Value::from_obj_id(aoid));
+        }
+        if !frame.saved_args.is_empty() {
+            self.temp_roots.extend_from_slice(&frame.saved_args);
+        }
+        let with_mark = self.with_stack.len();
+
+        let mut early_err: Option<Value> = None;
+        if let Some(inc) = incoming_res {
+            match inc {
+                Ok(v) => {
+                    if frame.call_dst != u16::MAX {
+                        self.regs[base + frame.call_dst as usize] = v;
+                    }
+                }
+                Err(err_val) => {
+                    if let Some(catch_pc) = self.unwind_local(err_val, base) {
+                        start_pc = catch_pc;
+                    } else {
+                        early_err = Some(err_val);
+                    }
+                }
+            }
+        }
+
+        let res = if let Some(e) = early_err {
+            Err(e)
+        } else {
+            self.exec_loop(
+                frame.closure_obj,
+                frame.chunk_idx,
+                base,
+                frame_regs,
+                frame.this_val,
+                &frame.saved_args,
+                start_pc,
+                None,
+                frame.cached_arguments,
+            )
+        };
+
+        if self.pending_finally_stack.len() != finally_mark {
+            self.pending_finally_stack.truncate(finally_mark);
+        }
+        if self.temp_roots.len() != root_mark {
+            self.temp_roots.truncate(root_mark);
+        }
+        self.active_frames.pop();
+        if self.handlers.len() != handler_mark {
+            self.handlers.truncate(handler_mark);
+        }
+        if self.with_stack.len() != with_mark {
+            self.with_stack.truncate(with_mark);
+        }
+        if !self.open_upvalues.is_empty() {
+            self.close_upvalues_from(base);
+        }
+        self.reg_top = prev_top;
+        self.call_depth -= 1;
+
+        match res {
+            Ok(ExecOutcome::Returned(v)) => Ok(v),
+            Ok(ExecOutcome::CreatedGen(gen_oid)) => Ok(Value::from_obj_id(gen_oid)),
+            Ok(ExecOutcome::YieldedVal(v)) | Ok(ExecOutcome::YieldedObj(v)) => Ok(v),
+            Ok(ExecOutcome::SuspendedAwait {
+                gen_oid,
+                awaited_oid,
+            }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
+            Ok(ExecOutcome::UnwindForGc) => Err(Value::EMPTY),
+            Err(e) => {
+                let ch = &self.program.chunks[frame.chunk_idx];
+                if ch.is_async && !ch.is_generator && !self.is_sandbox_terminated() {
+                    Ok(self.alloc_rejected_promise(e))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     /// Cold continuation after an outermost JIT frame (`jit_depth == 1 && native_depth == 0`)
-    /// exited cleanly at a loop-backedge GC safepoint. Copies spilled live registers into the
-    /// GC-rooted `self.regs` window, runs mark-sweep GC at `jit_depth == 0 && native_depth == 0`,
-    /// and resumes in `exec_loop` at `gc_bailout_pc` with immediate OSR re-entry armed.
+    /// exited cleanly at a loop-backedge or multi-frame call-site GC safepoint. Copies spilled
+    /// live registers and flushed captured-local upvalues into the GC-rooted `self.regs` window,
+    /// runs mark-sweep GC at `jit_depth == 0 && native_depth == 0`, checks honest OOM, resumes
+    /// any unwound callee chain, and resumes in `exec_loop` at `gc_bailout_pc`.
     #[cold]
     #[inline(never)]
     fn resume_after_gc_safepoint(
@@ -9509,8 +10062,16 @@ impl Vm {
         closure_obj: u32,
         chunk_idx: usize,
         this_val: Value,
+        prev_unwind_base: usize,
     ) -> Result<Value, Value> {
         let resume_pc = self.gc_bailout_pc as usize;
+        let call_dst = self.gc_bailout_call_dst;
+        self.gc_bailout_call_dst = u16::MAX;
+        let flushed_uvs = std::mem::take(&mut self.jit_flushed_upvalues);
+        let flushed_handlers = std::mem::take(&mut self.jit_flushed_handlers);
+        let flushed_finally = std::mem::take(&mut self.jit_flushed_finally);
+        let was_unwinding = self.gc_unwinding;
+        self.gc_unwinding = false;
         let frame_regs = self.program.chunks[chunk_idx].max_regs as usize;
         self.call_depth += 1;
         let base = self.reg_top;
@@ -9530,6 +10091,9 @@ impl Vm {
             self.regs[base + copy_n..base + frame_regs].fill(Value::UNDEFINED);
         }
         self.gc_bailout_regs.clear();
+        if !flushed_uvs.is_empty() {
+            self.restore_open_upvalues(base, &flushed_uvs);
+        }
 
         self.active_frames.push(CallFrame {
             this_val,
@@ -9540,24 +10104,88 @@ impl Vm {
         });
         let root_mark = self.temp_roots.len();
         let finally_mark = self.pending_finally_stack.len();
+        let depth = self.call_depth;
+        for mut pf in flushed_finally {
+            pf.frame_depth = depth;
+            self.pending_finally_stack.push(pf);
+        }
+        let handler_mark = self.handlers.len();
+        let with_mark = self.with_stack.len();
+        let with_len = with_mark as u32;
+        for &(err_reg, catch_pc, finally_pc) in &flushed_handlers {
+            self.handlers.push(ExceptionHandler {
+                frame_depth: depth,
+                base,
+                err_reg,
+                catch_pc,
+                finally_pc,
+                with_len,
+            });
+        }
         self.gc_requested = 0;
         self.maybe_collect_garbage_safe();
 
-        let handler_mark = self.handlers.len();
-        let with_mark = self.with_stack.len();
-        self.jit_osr_reenter_pending = true;
-        let res = self.exec_loop(
-            closure_obj,
-            chunk_idx,
-            base,
-            frame_regs,
-            this_val,
-            &[],
-            resume_pc,
-            None,
-            None,
-        );
-        self.jit_osr_reenter_pending = false;
+        let has_unwound_callees = was_unwinding && self.gc_unwind_stack.len() > prev_unwind_base;
+        let is_preexec_deopt = was_unwinding && !has_unwound_callees;
+        let res = if let Err(oom_err) = self.check_post_gc_oom() {
+            self.gc_unwind_stack.truncate(prev_unwind_base);
+            Err(oom_err)
+        } else if has_unwound_callees {
+            self.gc_unwind_stack[prev_unwind_base..].reverse();
+            match self.resume_gc_unwind_chain(prev_unwind_base) {
+                Ok(v) => {
+                    if call_dst != u16::MAX {
+                        self.regs[base + call_dst as usize] = v;
+                    }
+                    self.jit_osr_reenter_pending = true;
+                    let r = self.exec_loop(
+                        closure_obj,
+                        chunk_idx,
+                        base,
+                        frame_regs,
+                        this_val,
+                        &[],
+                        resume_pc,
+                        None,
+                        None,
+                    );
+                    self.jit_osr_reenter_pending = false;
+                    r
+                }
+                Err(e) => {
+                    if let Some(catch_pc) = self.unwind_local(e, base) {
+                        self.exec_loop(
+                            closure_obj,
+                            chunk_idx,
+                            base,
+                            frame_regs,
+                            this_val,
+                            &[],
+                            catch_pc,
+                            None,
+                            None,
+                        )
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        } else {
+            self.jit_osr_reenter_pending = !is_preexec_deopt;
+            let r = self.exec_loop(
+                closure_obj,
+                chunk_idx,
+                base,
+                frame_regs,
+                this_val,
+                &[],
+                resume_pc,
+                None,
+                None,
+            );
+            self.jit_osr_reenter_pending = false;
+            r
+        };
 
         if self.pending_finally_stack.len() != finally_mark {
             self.pending_finally_stack.truncate(finally_mark);
@@ -9585,6 +10213,7 @@ impl Vm {
                 gen_oid,
                 awaited_oid,
             }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
+            Ok(ExecOutcome::UnwindForGc) => Err(Value::EMPTY),
             Err(e) => Err(e),
         }
     }
@@ -9612,7 +10241,8 @@ impl Vm {
         //      speculative deopt and do NOT retire the compiled Tier-3 entry!
         //    - If triggered by a speculative guard failure (`gc_requested == 0`), record the deopt
         //      and invalidate/retire Turbo before unwinding so the interpreter warms missing ICs.
-        let is_gc_safepoint = self.gc_requested != 0 && self.sandbox.termination.is_none();
+        let is_gc_safepoint =
+            (self.gc_requested != 0 || self.gc_unwinding) && self.sandbox.termination.is_none();
         if !is_gc_safepoint {
             self.jit_stats.jit_deopts += 1;
             // Anti-deopt-storm + 1-shot warm recompile:
@@ -9641,10 +10271,29 @@ impl Vm {
                 self.ic_valid_epoch = self.ic_valid_epoch.wrapping_add(1);
             }
         }
-        if self.jit_depth == 1
-            && self.active_frames.last().is_some_and(|f| f.chunk_idx as usize == chunk_idx)
+        if self.native_depth == 0
+            && self.jit_depth == self.gc_unwind_vm_jit_entries
+            && (self.jit_depth == 1
+                || self.gc_unwinding
+                || (is_gc_safepoint && self.should_trigger_nested_gc_unwind()))
+            && self
+                .active_frames
+                .last()
+                .is_some_and(|f| f.chunk_idx as usize == chunk_idx)
         {
-            self.gc_bailout_pc = resume_pc as u32;
+            if self.gc_unwind_reexec_pc {
+                self.gc_unwind_reexec_pc = false;
+                self.gc_bailout_pc = (resume_pc as u32).saturating_sub(1);
+                self.gc_bailout_call_dst = u16::MAX;
+            } else {
+                self.gc_bailout_pc = resume_pc as u32;
+                if !self.gc_unwinding {
+                    self.gc_bailout_call_dst = u16::MAX;
+                }
+            }
+            self.jit_flushed_upvalues.clear();
+            self.jit_flushed_handlers.clear();
+            self.jit_flushed_finally.clear();
             self.gc_bailout_regs.clear();
             self.gc_bailout_regs.reserve(regs_bits.len());
             for &b in regs_bits {
@@ -9746,6 +10395,10 @@ impl Vm {
                 gen_oid,
                 awaited_oid,
             }) => self.finish_suspended_async(gen_oid, awaited_oid).bits(),
+            Ok(ExecOutcome::UnwindForGc) => {
+                self.pending_exception_bits = 0;
+                crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS
+            }
             Err(e) => {
                 self.pending_exception_bits = e.bits();
                 JIT_EXCEPTION_BITS
@@ -9923,9 +10576,19 @@ impl Vm {
         let cid = self.heap.objects[closure_obj as usize].extra as usize;
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = self.heap.closures[cid].upvalues.as_ptr();
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.pending_exception_bits = 0;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.sync_jit_ptrs();
 
@@ -9935,9 +10598,17 @@ impl Vm {
         self.jit_closure_obj = prev_jit_closure_obj;
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
 
         if ret_bits == crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
             let resume_pc = self.gc_bailout_pc as usize;
+            let call_dst = self.gc_bailout_call_dst;
+            self.gc_bailout_call_dst = u16::MAX;
             let copy_n = max_regs.min(self.gc_bailout_regs.len());
             if copy_n > 0 {
                 self.regs[base..base + copy_n].copy_from_slice(&self.gc_bailout_regs[..copy_n]);
@@ -9946,10 +10617,61 @@ impl Vm {
                 self.regs[base + copy_n..base + max_regs].fill(Value::UNDEFINED);
             }
             self.gc_bailout_regs.clear();
+            let flushed_uvs = std::mem::take(&mut self.jit_flushed_upvalues);
+            if !flushed_uvs.is_empty() {
+                self.restore_open_upvalues(base, &flushed_uvs);
+            }
+            let flushed_handlers = std::mem::take(&mut self.jit_flushed_handlers);
+            let flushed_finally = std::mem::take(&mut self.jit_flushed_finally);
+            let depth = self.call_depth;
+            for mut pf in flushed_finally {
+                pf.frame_depth = depth;
+                self.pending_finally_stack.push(pf);
+            }
+            let with_len = self.with_stack.len() as u32;
+            for &(err_reg, catch_pc, finally_pc) in &flushed_handlers {
+                self.handlers.push(ExceptionHandler {
+                    frame_depth: depth,
+                    base,
+                    err_reg,
+                    catch_pc,
+                    finally_pc,
+                    with_len,
+                });
+            }
             self.active_frames[frame_idx].flags = prev_flags;
             self.active_frames[frame_idx].pc = resume_pc as u32;
+            if self.jit_depth > 0 {
+                self.gc_unwinding = true;
+                return Some(Ok(OsrOutcome::UnwindForGc {
+                    resume_pc,
+                    call_dst,
+                }));
+            }
+            let was_unwinding = self.gc_unwinding;
+            self.gc_unwinding = false;
             self.gc_requested = 0;
             self.maybe_collect_garbage_safe();
+            if let Err(oom_err) = self.check_post_gc_oom() {
+                self.gc_unwind_stack.truncate(prev_unwind_base);
+                return Some(Err(oom_err));
+            }
+            if was_unwinding && self.gc_unwind_stack.len() > prev_unwind_base {
+                self.gc_unwind_stack[prev_unwind_base..].reverse();
+                match self.resume_gc_unwind_chain(prev_unwind_base) {
+                    Ok(v) => {
+                        if call_dst != u16::MAX {
+                            self.regs[base + call_dst as usize] = v;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(catch_pc) = self.unwind_local(e, base) {
+                            return Some(Ok(OsrOutcome::ResumeAt(catch_pc)));
+                        }
+                        return Some(Err(e));
+                    }
+                }
+            }
             return Some(Ok(OsrOutcome::ResumeAt(resume_pc)));
         }
         if ret_bits == JIT_BAILOUT_BITS {
@@ -10160,6 +10882,7 @@ impl Vm {
                 gen_oid,
                 awaited_oid,
             }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
+            Ok(ExecOutcome::UnwindForGc) => Err(Value::EMPTY),
             Err(e) => {
                 if self.program.chunks[chunk_idx].is_async
                     && !self.program.chunks[chunk_idx].is_generator
@@ -10237,6 +10960,47 @@ impl Vm {
         #[cfg(debug_assertions)]
         let code_len: usize = self.program.chunks[chunk_idx].code.len();
 
+        macro_rules! unwind_exec_frame {
+            ($resume_pc:expr, $call_dst:expr) => {{
+                let mut open_upvalues = Vec::new();
+                if !self.open_upvalues.is_empty() {
+                    self.snapshot_open_upvalues(base, &mut open_upvalues);
+                }
+                let handlers = self.snapshot_frame_handlers(self.call_depth);
+                let mut pending_finally = Vec::new();
+                while self
+                    .pending_finally_stack
+                    .last()
+                    .is_some_and(|pf| pf.frame_depth == self.call_depth)
+                {
+                    pending_finally.push(self.pending_finally_stack.pop().unwrap());
+                }
+                pending_finally.reverse();
+                let param_count = self.program.chunks[chunk_idx].param_count as usize;
+                let saved_args = if args.len() > param_count {
+                    args.to_vec()
+                } else {
+                    Vec::new()
+                };
+                self.gc_unwind_stack.push(GcUnwoundFrame {
+                    closure_obj,
+                    chunk_idx,
+                    this_val,
+                    resume_pc: $resume_pc,
+                    call_dst: $call_dst,
+                    frame_flags: self.active_frames[frame_idx].flags,
+                    regs: self.regs[base..base + frame_regs].to_vec(),
+                    open_upvalues,
+                    handlers,
+                    pending_finally,
+                    cached_arguments,
+                    saved_args,
+                });
+                self.gc_unwinding = true;
+                return Ok(ExecOutcome::UnwindForGc);
+            }};
+        }
+
         macro_rules! try_or_throw {
             ($expr:expr) => {
                 match $expr {
@@ -10257,6 +11021,9 @@ impl Vm {
                 if $target < pc && self.interrupt_word_fast() != 0 {
                     self.active_frames[frame_idx].pc = (pc - 1) as u32;
                     try_or_throw!(self.poll_budget_tick_cold());
+                    if gen_oid.is_none() && self.should_trigger_nested_gc_unwind() {
+                        unwind_exec_frame!($target, u16::MAX);
+                    }
                 }
             };
         }
@@ -11637,6 +12404,9 @@ impl Vm {
                         if self.interrupt_word_fast() != 0 {
                             self.active_frames[frame_idx].pc = (pc - 1) as u32;
                             try_or_throw!(self.poll_budget_tick_cold());
+                            if gen_oid.is_none() && self.should_trigger_nested_gc_unwind() {
+                                unwind_exec_frame!(target, u16::MAX);
+                            }
                         }
                         if self.heap.alloc_since_gc >= self.gc_threshold {
                             self.maybe_collect_garbage_safe();
@@ -11669,7 +12439,16 @@ impl Vm {
                                         osr_reenter_pending = true;
                                         continue;
                                     }
-                                    Some(Err(err)) => return Err(err),
+                                    Some(Ok(OsrOutcome::UnwindForGc {
+                                        resume_pc,
+                                        call_dst,
+                                    })) => {
+                                        unwind_exec_frame!(resume_pc, call_dst);
+                                    }
+                                    Some(Err(err)) => {
+                                        try_or_throw!(Err(err));
+                                        continue;
+                                    }
                                     None => {}
                                 }
                             }
@@ -12114,10 +12893,21 @@ impl Vm {
                     self.regs[base + ins.dst as usize] = Value::from_obj_id(obj_id);
                 }
                 Op::Call => {
-                    self.active_frames[frame_idx].pc = (pc - 1) as u32;
+                    let op_pc = pc - 1;
+                    self.active_frames[frame_idx].pc = op_pc as u32;
+                    if self.interrupt_word_fast() != 0
+                        && gen_oid.is_none()
+                        && self.should_trigger_nested_gc_unwind()
+                    {
+                        unwind_exec_frame!(op_pc, u16::MAX);
+                    }
                     let callee = self.regs[base + ins.a as usize];
                     let argc = ins.flags as usize;
                     let arg_start = base + ins.b as usize;
+                    let inc_safe = gen_oid.is_none() && self.is_unwind_safe_callee(callee);
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_add(1);
+                    }
                     let res = if argc == 0 {
                         self.call_value(callee, Value::UNDEFINED, &[])
                     } else if argc <= 4 {
@@ -12127,11 +12917,23 @@ impl Vm {
                     } else {
                         self.call_many_args(callee, Value::UNDEFINED, arg_start, argc)
                     };
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_sub(1);
+                        if res.is_err() && self.gc_unwinding {
+                            unwind_exec_frame!(pc, ins.dst);
+                        }
+                    }
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::CallThis => {
                     let op_pc = pc - 1;
                     self.active_frames[frame_idx].pc = op_pc as u32;
+                    if self.interrupt_word_fast() != 0
+                        && gen_oid.is_none()
+                        && self.should_trigger_nested_gc_unwind()
+                    {
+                        unwind_exec_frame!(op_pc, u16::MAX);
+                    }
                     let callee = self.regs[base + ins.a as usize];
                     let argc = ins.flags as usize;
                     let this_arg = self.regs[base + ins.b as usize];
@@ -12208,6 +13010,11 @@ impl Vm {
                             continue;
                         }
                         if o_kind == ObjKind::Closure && argc <= 4 {
+                            let inc_safe = gen_oid.is_none();
+                            if inc_safe {
+                                self.gc_unwind_safe_depth =
+                                    self.gc_unwind_safe_depth.wrapping_add(1);
+                            }
                             let res = if argc == 0 {
                                 self.call_closure(oid, this_arg, &[])
                             } else {
@@ -12215,9 +13022,20 @@ impl Vm {
                                 a[..argc].copy_from_slice(&self.regs[arg_start..arg_start + argc]);
                                 self.call_closure(oid, this_arg, &a[..argc])
                             };
+                            if inc_safe {
+                                self.gc_unwind_safe_depth =
+                                    self.gc_unwind_safe_depth.wrapping_sub(1);
+                                if res.is_err() && self.gc_unwinding {
+                                    unwind_exec_frame!(pc, ins.dst);
+                                }
+                            }
                             self.regs[base + ins.dst as usize] = try_or_throw!(res);
                             continue;
                         }
+                    }
+                    let inc_safe = gen_oid.is_none() && self.is_unwind_safe_callee(callee);
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_add(1);
                     }
                     let res = self.exec_call_this_slow(
                         chunk_idx,
@@ -12227,11 +13045,23 @@ impl Vm {
                         arg_start,
                         argc,
                     );
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_sub(1);
+                        if res.is_err() && self.gc_unwinding {
+                            unwind_exec_frame!(pc, ins.dst);
+                        }
+                    }
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::CallSpread => {
                     let op_pc = pc - 1;
                     self.active_frames[frame_idx].pc = op_pc as u32;
+                    if self.interrupt_word_fast() != 0
+                        && gen_oid.is_none()
+                        && self.should_trigger_nested_gc_unwind()
+                    {
+                        unwind_exec_frame!(op_pc, u16::MAX);
+                    }
                     let callee = self.regs[base + ins.a as usize];
                     let is_method = ins.flags != 0;
                     let recv = if is_method {
@@ -12240,6 +13070,10 @@ impl Vm {
                         Value::UNDEFINED
                     };
                     let args_val = self.regs[base + ins.b as usize];
+                    let inc_safe = gen_oid.is_none() && self.is_unwind_safe_callee(callee);
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_add(1);
+                    }
                     let res = self.exec_call_spread(
                         chunk_idx,
                         op_pc,
@@ -12248,6 +13082,12 @@ impl Vm {
                         args_val,
                         is_method,
                     );
+                    if inc_safe {
+                        self.gc_unwind_safe_depth = self.gc_unwind_safe_depth.wrapping_sub(1);
+                        if res.is_err() && self.gc_unwinding {
+                            unwind_exec_frame!(pc, ins.dst);
+                        }
+                    }
                     self.regs[base + ins.dst as usize] = try_or_throw!(res);
                 }
                 Op::Construct => {
@@ -14463,7 +15303,7 @@ impl Vm {
     }
 
     /// Find the exact `Op::EndFinally(flags=0)` PC matching a `finally` block starting at `finally_pc`.
-    fn find_matching_end_finally_pc(&self, finally_pc: u32) -> u32 {
+    pub(crate) fn find_matching_end_finally_pc(&self, finally_pc: u32) -> u32 {
         let Some(frame) = self.active_frames.last() else {
             return finally_pc;
         };
@@ -16514,14 +17354,25 @@ impl Vm {
         let prev_jit_closure_obj = self.jit_closure_obj;
         let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
         let prev_active_gid = self.jit_active_gen_gid;
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
         self.jit_active_gen_gid = u32::MAX;
         self.jit_flushed_upvalues.clear();
+        self.gc_unwind_gen_call_dst = u16::MAX;
         self.pending_exception_bits = 0;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.call_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -16547,11 +17398,18 @@ impl Vm {
             )
         };
 
+        let can_unwind_nested = !was_outermost && self.can_unwind_nested_for_gc();
         self.active_frames.pop();
         self.jit_closure_obj = prev_jit_closure_obj;
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.jit_active_gen_gid = prev_active_gid;
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
 
         match out_status {
@@ -16613,8 +17471,37 @@ impl Vm {
                 Some(Ok(out_prom))
             }
             2 => {
-                // GEN_STATUS_BAILOUT: seamlessly hand off in-progress registers & upvalues to `exec_loop`!
+                // GEN_STATUS_BAILOUT: seamlessly hand off in-progress registers & upvalues to `exec_loop`
+                // (or propagate multi-frame unwind ONLY when an unwind-safe outer JIT frame sits below us!).
                 let flushed_uvs = std::mem::take(&mut self.jit_flushed_upvalues);
+                let call_dst = self.gc_unwind_gen_call_dst;
+                self.gc_unwind_gen_call_dst = u16::MAX;
+                if self.jit_depth > 0
+                    && (self.gc_unwinding || (self.gc_requested >= 2 && can_unwind_nested))
+                {
+                    let saved_args = if args.len() > param_count {
+                        args.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let regs: Vec<Value> = regs_slice.iter().map(|&b| Value::from_bits(b)).collect();
+                    self.gc_unwind_stack.push(GcUnwoundFrame {
+                        closure_obj,
+                        chunk_idx,
+                        this_val,
+                        resume_pc: out_pc as usize,
+                        call_dst,
+                        frame_flags,
+                        regs,
+                        open_upvalues: flushed_uvs,
+                        handlers: Vec::new(),
+                        pending_finally: Vec::new(),
+                        cached_arguments: None,
+                        saved_args,
+                    });
+                    self.gc_unwinding = true;
+                    return Some(Err(Value::EMPTY));
+                }
                 Some(self.resume_async_initial_bailout(
                     closure_obj,
                     chunk_idx,
@@ -16622,6 +17509,8 @@ impl Vm {
                     args,
                     frame_flags,
                     out_pc as usize,
+                    call_dst,
+                    prev_unwind_base,
                     regs_slice,
                     flushed_uvs,
                 ))
@@ -16657,9 +17546,13 @@ impl Vm {
         args: &[Value],
         frame_flags: u32,
         bail_pc: usize,
+        call_dst: u16,
+        prev_unwind_base: usize,
         regs_slice: &[u64],
         flushed_uvs: Vec<(usize, u32)>,
     ) -> Result<Value, Value> {
+        let was_unwinding = self.gc_unwinding;
+        self.gc_unwinding = false;
         let frame_regs = regs_slice.len();
         self.call_depth += 1;
         let base = self.reg_top;
@@ -16690,22 +17583,53 @@ impl Vm {
             self.temp_roots.extend_from_slice(&args[param_count..]);
         }
         let finally_mark = self.pending_finally_stack.len();
-        if self.jit_depth == 0 && self.gc_requested != 0 {
+        let mut oom_abort: Option<Value> = None;
+        if self.jit_depth == 0 && (self.gc_requested != 0 || was_unwinding) {
+            self.gc_requested = 0;
             self.maybe_collect_garbage_safe();
+            if let Err(oom_err) = self.check_post_gc_oom() {
+                self.gc_unwind_stack.truncate(prev_unwind_base);
+                oom_abort = Some(oom_err);
+            }
         }
         let handler_mark = self.handlers.len();
         let with_mark = self.with_stack.len();
-        let res = self.exec_loop(
-            closure_obj,
-            chunk_idx,
-            base,
-            frame_regs,
-            this_val,
-            args,
-            bail_pc,
-            None,
-            None,
-        );
+        let res = if let Some(oom_err) = oom_abort {
+            Err(oom_err)
+        } else if was_unwinding {
+            self.gc_unwind_stack[prev_unwind_base..].reverse();
+            match self.resume_gc_unwind_chain(prev_unwind_base) {
+                Ok(v) => {
+                    if call_dst != u16::MAX {
+                        self.regs[base + call_dst as usize] = v;
+                    }
+                    self.exec_loop(
+                        closure_obj,
+                        chunk_idx,
+                        base,
+                        frame_regs,
+                        this_val,
+                        args,
+                        bail_pc,
+                        None,
+                        None,
+                    )
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            self.exec_loop(
+                closure_obj,
+                chunk_idx,
+                base,
+                frame_regs,
+                this_val,
+                args,
+                bail_pc,
+                None,
+                None,
+            )
+        };
 
         if self.pending_finally_stack.len() != finally_mark {
             self.pending_finally_stack.truncate(finally_mark);
@@ -16733,6 +17657,7 @@ impl Vm {
                 gen_oid,
                 awaited_oid,
             }) => Ok(self.finish_suspended_async(gen_oid, awaited_oid)),
+            Ok(ExecOutcome::UnwindForGc) => Err(Value::EMPTY),
             Err(e) => {
                 if !self.is_sandbox_terminated() {
                     Ok(self.alloc_rejected_promise(e))
@@ -16781,6 +17706,9 @@ impl Vm {
             self.temp_roots.push(sent_val);
             self.maybe_collect_garbage_safe();
             self.temp_roots.truncate(rm);
+        }
+        if self.should_skip_jit_for_heap_limit(0) {
+            return None;
         }
         let (chunk_idx, closure_obj, this_val, state, is_async) = {
             let g = unsafe { self.heap.generators.get_unchecked(gid) };
@@ -16890,13 +17818,24 @@ impl Vm {
         let prev_jit_closure_obj = self.jit_closure_obj;
         let prev_jit_closure_uv_ptr = self.jit_closure_uv_ptr;
         let prev_active_gid = self.jit_active_gen_gid;
+        let was_outermost = self.jit_depth == 0;
+        let prev_safe_depth = self.gc_unwind_safe_depth;
+        let prev_vm_jit_entries = self.gc_unwind_vm_jit_entries;
+        let prev_unwind_base = self.gc_unwind_stack.len();
         self.jit_closure_obj = closure_obj;
         self.jit_closure_uv_ptr = unsafe { self.heap.closures.get_unchecked(cid).upvalues.as_ptr() };
         self.jit_active_gen_gid = gid as u32;
+        self.gc_unwind_gen_call_dst = u16::MAX;
         self.pending_exception_bits = 0;
         self.jit_ran_since_gc = true;
         self.jit_depth += 1;
         self.call_depth += 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = 1;
+            self.gc_unwind_safe_depth = self.call_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries += 1;
+        }
         self.jit_stats.jit_entry_calls += 1;
         self.push_active_frame_fast(CallFrame {
             this_val,
@@ -16927,6 +17866,12 @@ impl Vm {
         self.jit_closure_uv_ptr = prev_jit_closure_uv_ptr;
         self.jit_active_gen_gid = prev_active_gid;
         self.jit_depth -= 1;
+        if was_outermost {
+            self.gc_unwind_vm_jit_entries = prev_vm_jit_entries;
+            self.gc_unwind_safe_depth = prev_safe_depth;
+        } else {
+            self.gc_unwind_vm_jit_entries -= 1;
+        }
         self.call_depth -= 1;
 
         match out_status {
@@ -16985,11 +17930,64 @@ impl Vm {
                 g.pc = out_pc as usize;
                 g.yield_dst = u16::MAX;
                 g.async_iter_done_reg = ASYNC_SUSPEND_AWAIT;
-                if self.jit_depth == 0 && self.gc_requested != 0 {
+                let was_unwinding = self.gc_unwinding && self.jit_depth == 0;
+                let call_dst = self.gc_unwind_gen_call_dst;
+                self.gc_unwind_gen_call_dst = u16::MAX;
+                if was_unwinding {
+                    self.gc_unwinding = false;
+                }
+                if self.jit_depth == 0 && (self.gc_requested != 0 || was_unwinding) {
                     let rm = self.temp_roots.len();
                     self.temp_roots.push(Value::from_obj_id(gen_oid));
+                    self.gc_requested = 0;
                     self.maybe_collect_garbage_safe();
-                    self.temp_roots.truncate(rm);
+                    if let Err(oom_err) = self.check_post_gc_oom() {
+                        self.temp_roots.truncate(rm);
+                        self.gc_unwind_stack.truncate(prev_unwind_base);
+                        self.heap.generators[gid].clear_state();
+                        return Some(Err(oom_err));
+                    }
+                    if was_unwinding && self.gc_unwind_stack.len() > prev_unwind_base {
+                        self.gc_unwind_stack[prev_unwind_base..].reverse();
+                        // Keep generator marked `Executing` and GC-rooted via `active_direct_gens`
+                        // while resuming the unwound callee so ECMA-262 re-entrancy throws `TypeError`
+                        // and nested GCs still mark `g.saved_regs`!
+                        self.heap.generators[gid].state = GeneratorState::Executing;
+                        self.active_direct_gens.push((gen_oid, gid as u32));
+                        let callee_res = self.resume_gc_unwind_chain(prev_unwind_base);
+                        self.active_direct_gens.pop();
+                        self.temp_roots.truncate(rm);
+                        match callee_res {
+                            Ok(val) => {
+                                self.heap.generators[gid].state = GeneratorState::SuspendedYield;
+                                if call_dst != u16::MAX {
+                                    let dst = call_dst as usize;
+                                    let h = &mut self.heap;
+                                    let g = &mut h.generators[gid];
+                                    if dst < g.saved_regs.len() {
+                                        g.saved_regs[dst] = val;
+                                    }
+                                    if !g.saved_upvalues.is_empty() {
+                                        for &(rel, uv_id) in &g.saved_upvalues {
+                                            if rel == dst {
+                                                if let Some(slot) =
+                                                    h.upvalues.get_mut(uv_id as usize)
+                                                {
+                                                    *slot = UpvalueState::Closed(val);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.heap.generators[gid].clear_state();
+                                return Some(Err(err));
+                            }
+                        }
+                    } else {
+                        self.temp_roots.truncate(rm);
+                    }
                 }
                 None
             }
@@ -18170,6 +19168,7 @@ impl Vm {
                 self.heap.generators[gid].clear_state();
                 Ok(GenStepOut::YieldObj(Value::from_obj_id(new_oid)))
             }
+            Ok(ExecOutcome::UnwindForGc) => Err(Value::EMPTY),
             Err(err_val) => {
                 if !self.open_upvalues.is_empty() {
                     self.close_upvalues_from(base);
@@ -18613,6 +19612,11 @@ impl Vm {
                 self.call_depth -= 1;
                 self.heap.generators[gid].clear_state();
                 Ok(GenStepOut::YieldObj(Value::from_obj_id(new_oid)))
+            }
+            Ok(ExecOutcome::UnwindForGc) => {
+                self.reg_top = prev_top;
+                self.call_depth -= 1;
+                Err(Value::EMPTY)
             }
             Err(err_val) => {
                 if !self.open_upvalues.is_empty() {
@@ -21624,6 +22628,7 @@ pub mod jit_helpers {
         // `Str`/`BigInt`/`Float`/`Func` never reallocate object/array/overflow/global tables!
         if val.is_obj() {
             vm.sync_jit_ptrs();
+            vm.poll_jit_gc_request();
         }
         val.bits()
     }
@@ -22518,6 +23523,143 @@ pub mod jit_helpers {
         }
     }
 
+    /// Unwind-safe variant of `jit_call_at` used by `baseline`, `baseline_gen`, `loop_compiler`,
+    /// and `kodra-turbo` call sites that handle a `JIT_GC_SAFEPOINT_BITS` return by spilling
+    /// their own frame and propagating unwind down to `jit_depth == 0`.
+    pub extern "C" fn jit_call_at_unwindable(
+        vm: *mut Vm,
+        callee: u64,
+        this_val: u64,
+        args_ptr: *const u64,
+        argc: u32,
+        site: u64,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let callee_v = Value::from_bits(callee);
+        if vm_ref.heap.max_heap_bytes != 0 && vm_ref.can_unwind_nested_for_gc() {
+            let mut need_pre_deopt = false;
+            let mut cur = callee_v;
+            for _ in 0..16 {
+                let Some(oid) = cur.as_obj_id() else {
+                    break;
+                };
+                let obj = &vm_ref.heap.objects[oid as usize];
+                match obj.kind {
+                    ObjKind::Proxy => {
+                        need_pre_deopt = true;
+                        break;
+                    }
+                    ObjKind::NativeFn => {
+                        if vm_ref.interner.resolve(vm_ref.heap.native_fns[obj.extra as usize].name)
+                            == "eval"
+                        {
+                            need_pre_deopt = true;
+                        }
+                        break;
+                    }
+                    ObjKind::BoundFn => {
+                        if let Some(bf) = vm_ref.heap.bound_fns.get(obj.extra as usize) {
+                            cur = Value::from_obj_id(bf.target);
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if need_pre_deopt {
+                vm_ref.gc_unwind_reexec_pc = true;
+                vm_ref.gc_unwinding = true;
+                vm_ref.pending_exception_bits = 0;
+                return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+            }
+        }
+        let inc_safe = vm_ref.is_unwind_safe_callee(callee_v)
+            || callee_v.as_obj_id().is_some_and(|oid| {
+                oid == vm_ref.orig_fn_call_oid
+                    && Value::from_bits(this_val).as_obj_id().is_some_and(|toid| {
+                        vm_ref.heap.objects[toid as usize].kind == ObjKind::Closure
+                    })
+            });
+        if inc_safe {
+            vm_ref.gc_unwind_safe_depth = vm_ref.gc_unwind_safe_depth.wrapping_add(1);
+        }
+        let ret = jit_call_at(vm, callee, this_val, args_ptr, argc, site);
+        if inc_safe {
+            vm_ref.gc_unwind_safe_depth = vm_ref.gc_unwind_safe_depth.wrapping_sub(1);
+            if vm_ref.gc_unwinding {
+                vm_ref.pending_exception_bits = 0;
+                return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+            }
+        }
+        ret
+    }
+
+    /// Unwind-safe variant of `jit_get_prop_at`: allows JS getters to unwind across `jit_depth`
+    /// and pre-deopts `ObjKind::Proxy` property traps to `jit_depth == 0` under `max_heap_bytes != 0`.
+    pub extern "C" fn jit_get_prop_at_unwindable(
+        vm: *mut Vm,
+        obj: u64,
+        ic_idx: u32,
+        site: u64,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let obj_val = Value::from_bits(obj);
+        if vm_ref.heap.max_heap_bytes != 0
+            && vm_ref.can_unwind_nested_for_gc()
+            && obj_val.as_obj_id().is_some_and(|oid| {
+                vm_ref.heap.objects[oid as usize].kind == ObjKind::Proxy
+            })
+        {
+            vm_ref.gc_unwind_reexec_pc = true;
+            vm_ref.gc_unwinding = true;
+            vm_ref.pending_exception_bits = 0;
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+        let prev = vm_ref.gc_unwind_prop_site;
+        vm_ref.gc_unwind_prop_site = true;
+        let ret = jit_get_prop_at(vm, obj, ic_idx, site);
+        vm_ref.gc_unwind_prop_site = prev;
+        if vm_ref.gc_unwinding {
+            vm_ref.pending_exception_bits = 0;
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+        ret
+    }
+
+    /// Unwind-safe variant of `jit_set_prop_at`: allows JS setters to unwind across `jit_depth`
+    /// and pre-deopts `ObjKind::Proxy` set traps to `jit_depth == 0` under `max_heap_bytes != 0`.
+    pub extern "C" fn jit_set_prop_at_unwindable(
+        vm: *mut Vm,
+        obj: u64,
+        val: u64,
+        ic_idx: u32,
+        site: u64,
+    ) -> u64 {
+        let vm_ref = unsafe { &mut *vm };
+        let obj_val = Value::from_bits(obj);
+        if vm_ref.heap.max_heap_bytes != 0
+            && vm_ref.can_unwind_nested_for_gc()
+            && obj_val.as_obj_id().is_some_and(|oid| {
+                vm_ref.heap.objects[oid as usize].kind == ObjKind::Proxy
+            })
+        {
+            vm_ref.gc_unwind_reexec_pc = true;
+            vm_ref.gc_unwinding = true;
+            vm_ref.pending_exception_bits = 0;
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+        let prev = vm_ref.gc_unwind_prop_site;
+        vm_ref.gc_unwind_prop_site = true;
+        let ret = jit_set_prop_at(vm, obj, val, ic_idx, site);
+        vm_ref.gc_unwind_prop_site = prev;
+        if vm_ref.gc_unwinding {
+            vm_ref.pending_exception_bits = 0;
+            return crate::jit_fastpaths::JIT_GC_SAFEPOINT_BITS;
+        }
+        ret
+    }
+
     pub extern "C" fn jit_construct_at(
         vm: *mut Vm,
         callee: u64,
@@ -22773,8 +23915,12 @@ pub(crate) fn parse_canonical_array_index(s: &str) -> Option<u32> {
 fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
     if dec {
         vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
     }
     let out = if arg.is_undefined() {
         if let Some(gen_oid) = this.as_obj_id() {
@@ -22814,6 +23960,9 @@ fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
         vm.resume_generator(this, GenResume::Next(arg), false)
     };
     if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
         vm.native_depth += 1;
     }
     out
@@ -22823,11 +23972,18 @@ fn generator_next(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
 fn generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
     if dec {
         vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
     }
     let out = vm.resume_generator(this, GenResume::Return(arg), false);
     if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
         vm.native_depth += 1;
     }
     out
@@ -22837,11 +23993,18 @@ fn generator_return(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
 fn generator_throw(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
     if dec {
         vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
     }
     let out = vm.resume_generator(this, GenResume::Throw(arg), false);
     if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
         vm.native_depth += 1;
     }
     out
@@ -22889,11 +24052,18 @@ fn drain_async_generator_queue(vm: &mut Vm, gen_oid: u32, gid: usize) {
         vm.temp_roots.push(item.arg);
         vm.temp_roots.push(Value::from_obj_id(item.out_prom_oid));
         let dec = vm.native_depth > 0;
+        let barrier = dec && vm.jit_depth > 0;
         if dec {
             vm.native_depth -= 1;
+            if barrier {
+                vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+            }
         }
         let step = vm.resume_generator_core(gen_oid, gid, next_resume, true);
         if dec {
+            if barrier {
+                vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+            }
             vm.native_depth += 1;
         }
         if vm.is_sandbox_terminated() {
@@ -22953,11 +24123,18 @@ fn internal_async_resume(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Val
         GenResume::Next(resume_val)
     };
     let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
     if dec {
         vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
     }
     let step = vm.resume_generator_core(gen_oid, gid, resume, is_async_gen);
     if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
         vm.native_depth += 1;
     }
     if vm.is_sandbox_terminated() {
@@ -23058,11 +24235,18 @@ fn async_generator_resume_promise(
         return Ok(Value::from_obj_id(out_prom_oid));
     }
     let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
     if dec {
         vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
     }
     let step = vm.resume_generator_core(gen_oid, gid, resume, true);
     if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
         vm.native_depth += 1;
     }
     match step {
@@ -23770,6 +24954,8 @@ pub struct RequestCheckpoint {
     bytes_since_gc: usize,
     gc_byte_budget: usize,
     tracked_collection_bytes: usize,
+    charged_regexp_compiled_bytes: usize,
+    regexp_accounting_gen: u64,
 
     global_slots: Box<[Value]>,
     global_lex_flags: FxHashMap<Atom, u8>,
@@ -24277,6 +25463,8 @@ impl Vm {
             dates: hi.dates.clone(),
             regexps: hi.regexps.clone(),
             regexp_compiled: vec![None; hi.regexps.len()],
+            charged_regexp_inners: FxHashMap::default(),
+            regexp_accounting_gen: 0,
             regexp_match_shape: hi.regexp_match_shape,
             errors: hi.errors.clone(),
             prepared_error_stacks: hi.prepared_error_stacks.clone(),
@@ -24771,6 +25959,18 @@ impl Vm {
             clean_iterator_proto_shape: img.clean_iterator_proto_shape,
             clean_arr_iter_proto_shape: img.clean_arr_iter_proto_shape,
             in_eval_depth: 0,
+            gc_unwind_stack: Vec::new(),
+            gc_unwind_vm_jit_entries: 0,
+            gc_unwind_safe_depth: 0,
+            gc_unwind_barrier: 0,
+            gc_unwinding: false,
+            gc_bailout_call_dst: u16::MAX,
+            gc_bailout_prepared: 0,
+            gc_unwind_gen_call_dst: u16::MAX,
+            jit_flushed_handlers: Vec::new(),
+            jit_flushed_finally: Vec::new(),
+            gc_unwind_prop_site: false,
+            gc_unwind_reexec_pc: false,
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -24924,6 +26124,7 @@ impl Vm {
             }
         }
         if collections_tightened || self.heap.max_heap_bytes != 0 {
+            self.heap.sync_lazy_regexp_growth();
             self.heap.recount_strong_collection_bytes();
             let cur_coll = self.heap.live_collection_bytes();
             let prev_coll = self.heap.tracked_collection_bytes;
@@ -25016,6 +26217,12 @@ impl Vm {
             bytes_since_gc: self.heap.bytes_since_gc,
             gc_byte_budget: self.heap.gc_byte_budget,
             tracked_collection_bytes: self.heap.tracked_collection_bytes,
+            charged_regexp_compiled_bytes: if self.heap.max_heap_bytes != 0 {
+                self.heap.charged_retained_regexp_bytes()
+            } else {
+                0
+            },
+            regexp_accounting_gen: self.heap.regexp_accounting_gen,
             global_slots: self.global_slots.clone().into_boxed_slice(),
             global_lex_flags: self.global_lex_flags.clone(),
             next_private_brand_id: self.next_private_brand_id,
@@ -25606,6 +26813,7 @@ impl Vm {
         restore_free_vec!(&mut self.heap.free_bound_fns, &ckpt.free_bound_fns);
         restore_free_vec!(&mut self.heap.free_native_fns, &ckpt.free_native_fns);
 
+        self.heap.sync_lazy_regexp_growth();
         self.heap.has_heap_bigints = ckpt.has_heap_bigints;
         self.has_sparse_arrays = ckpt.has_sparse_arrays;
         self.heap.alloc_since_gc = ckpt.alloc_since_gc;
@@ -25618,6 +26826,35 @@ impl Vm {
         let _ = ckpt.tracked_collection_bytes;
         self.heap.recount_strong_collection_bytes();
         self.heap.tracked_collection_bytes = self.heap.live_collection_bytes();
+        if self.heap.max_heap_bytes != 0 {
+            if !same_lineage
+                || !prefix_intact
+                || self.heap.regexp_accounting_gen != ckpt.regexp_accounting_gen
+            {
+                let restored_rx_bytes = self.heap.rebuild_charged_regexp_inners();
+                if restored_rx_bytes > ckpt.charged_regexp_compiled_bytes {
+                    let delta = restored_rx_bytes - ckpt.charged_regexp_compiled_bytes;
+                    self.heap.allocated_bytes = self.heap.allocated_bytes.saturating_add(delta);
+                    if self.heap.allocated_bytes > self.heap.peak_allocated_bytes {
+                        self.heap.peak_allocated_bytes = self.heap.allocated_bytes;
+                    }
+                } else if ckpt.charged_regexp_compiled_bytes > restored_rx_bytes {
+                    let delta = ckpt.charged_regexp_compiled_bytes - restored_rx_bytes;
+                    self.heap.allocated_bytes = self.heap.allocated_bytes.saturating_sub(delta);
+                }
+                self.heap.regexp_accounting_gen = if same_lineage
+                    && prefix_intact
+                    && restored_rx_bytes == ckpt.charged_regexp_compiled_bytes
+                {
+                    ckpt.regexp_accounting_gen
+                } else {
+                    self.heap.regexp_accounting_gen.wrapping_add(1)
+                };
+            }
+        } else if !self.heap.charged_regexp_inners.is_empty() {
+            self.heap.charged_regexp_inners.clear();
+            self.heap.regexp_accounting_gen = self.heap.regexp_accounting_gen.wrapping_add(1);
+        }
         // Prune request-local prototype roots (`proto >= obj_wm`) so recycled OIDs are NEVER pinned
         // by GC `root_protos()` across requests, parking up to 64 roots for zero-growth ShapeId reuse.
         self.heap.shapes.prune_local_protos(obj_wm as u32, same_lineage);
@@ -25747,6 +26984,23 @@ impl Vm {
         self.call_depth = 0;
         self.gc_requested = 0;
         self.gc_bailout_regs.clear();
+        self.gc_unwind_stack.clear();
+        self.gc_unwind_vm_jit_entries = 0;
+        self.gc_unwind_safe_depth = 0;
+        self.gc_unwind_barrier = 0;
+        self.gc_unwinding = false;
+        self.gc_bailout_call_dst = u16::MAX;
+        self.gc_bailout_prepared = 0;
+        self.gc_unwind_gen_call_dst = u16::MAX;
+        self.jit_flushed_handlers.clear();
+        self.jit_flushed_finally.clear();
+        self.gc_unwind_prop_site = false;
+        self.gc_unwind_reexec_pc = false;
+        self.heap.oom_triggered = false;
+        self.heap.shape_slot_overflow = false;
+        self.fuel_remaining = self.sandbox.config.max_fuel.unwrap_or(u64::MAX);
+        self.sandbox.fuel_limit = self.sandbox.config.max_fuel.unwrap_or(0);
+        self.sandbox.reset_invocation();
         self.current_new_target = Value::UNDEFINED;
         self.pending_super_new_target = Value::UNDEFINED;
         self.in_prepare_stack_trace = false;

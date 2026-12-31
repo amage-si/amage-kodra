@@ -14,10 +14,13 @@ use std::cell::UnsafeCell;
 /// at `jit_depth == 0 && native_depth == 0` and immediately resume at `vm.gc_bailout_pc`.
 pub const JIT_GC_SAFEPOINT_BITS: u64 = 0xffff_0000_0000_0003;
 
-/// Cold-path helper invoked by Cranelift JIT loop backedges when `vm.gc_requested != 0`.
-/// Returns a writable `*mut u64` spill buffer (`vm.gc_bailout_regs`) if and only if
-/// GC can soundly run immediately upon returning to the VM (`jit_depth == 1 && native_depth == 0`
-/// and `alloc_since_gc >= gc_threshold`); otherwise returns null so execution continues undisturbed.
+/// Cold-path helper invoked by JIT loop backedges when `vm.gc_requested != 0`.
+/// Returns a writable `*mut u64` spill buffer (`vm.gc_bailout_regs`) when either:
+/// 1. GC can soundly run immediately upon returning to the VM (`jit_depth == 1 && native_depth == 0`)
+///    and a GC threshold / sandbox byte budget / OOM flag is active, OR
+/// 2. Execution is inside a nested JIT frame (`jit_depth > 1`) under sandbox heap pressure
+///    and every caller frame down to `jit_depth == 0` can cleanly unwind (`should_trigger_nested_gc_unwind`).
+/// Otherwise returns null so execution continues undisturbed.
 #[cold]
 pub extern "C" fn jit_gc_safepoint_prepare(
     vm: *mut Vm,
@@ -25,18 +28,217 @@ pub extern "C" fn jit_gc_safepoint_prepare(
     resume_pc: u32,
 ) -> *mut u64 {
     let vm = unsafe { &mut *vm };
-    if vm.jit_depth != 1 || vm.native_depth != 0 {
+    if vm.native_depth != 0 {
         return std::ptr::null_mut();
     }
-    if vm.heap.alloc_since_gc < vm.gc_threshold {
-        vm.gc_requested = 0;
+    if vm.jit_depth == 1 {
+        let limit = vm.heap.max_heap_bytes;
+        let byte_due = limit != 0 && {
+            let budget = if vm.heap.gc_byte_budget != 0 {
+                vm.heap.gc_byte_budget
+            } else {
+                (limit / 4).max(65_536)
+            };
+            vm.heap.oom_triggered || vm.heap.bytes_since_gc >= budget
+        };
+        if vm.heap.alloc_since_gc < vm.gc_threshold && !byte_due {
+            vm.gc_requested = 0;
+            return std::ptr::null_mut();
+        }
+    } else if !vm.should_trigger_nested_gc_unwind() {
         return std::ptr::null_mut();
     }
     vm.gc_bailout_pc = resume_pc;
+    vm.gc_bailout_call_dst = u16::MAX;
+    vm.gc_bailout_prepared = 0;
+    vm.gc_unwind_reexec_pc = false;
+    vm.jit_flushed_upvalues.clear();
+    vm.jit_flushed_handlers.clear();
+    vm.jit_flushed_finally.clear();
     let n = max_regs as usize;
     vm.gc_bailout_regs.clear();
     vm.gc_bailout_regs.resize(n, Value::UNDEFINED);
     vm.gc_bailout_regs.as_mut_ptr() as *mut u64
+}
+
+/// Cold-path helper invoked by a JIT caller (`baseline` / `loop_compiler`) when an unwindable
+/// call returned `JIT_GC_SAFEPOINT_BITS` (`vm.gc_unwinding == true`). Allocates the spill buffer
+/// so the caller spills its live registers and propagates `JIT_GC_SAFEPOINT_BITS` down toward
+/// `jit_depth == 0`.
+#[cold]
+pub extern "C" fn jit_gc_unwind_call_prepare(
+    vm: *mut Vm,
+    max_regs: u32,
+    next_pc: u32,
+    call_dst: u32,
+) -> *mut u64 {
+    let vm = unsafe { &mut *vm };
+    if vm.gc_unwind_reexec_pc {
+        vm.gc_unwind_reexec_pc = false;
+        vm.gc_bailout_pc = next_pc.saturating_sub(1);
+        vm.gc_bailout_call_dst = u16::MAX;
+    } else {
+        vm.gc_bailout_pc = next_pc;
+        vm.gc_bailout_call_dst = call_dst as u16;
+    }
+    vm.gc_bailout_prepared = 0;
+    vm.jit_flushed_upvalues.clear();
+    vm.jit_flushed_handlers.clear();
+    vm.jit_flushed_finally.clear();
+    let n = max_regs as usize;
+    vm.gc_bailout_regs.clear();
+    vm.gc_bailout_regs.resize(n, Value::UNDEFINED);
+    vm.gc_bailout_regs.as_mut_ptr() as *mut u64
+}
+
+/// Prepare `vm.gc_bailout_*` directly from `site = (chunk_idx << 32) | pc` when an unwindable
+/// `GetProp`/`SetProp` slow path returns `JIT_GC_SAFEPOINT_BITS`. Marks `vm.gc_bailout_prepared = 1`
+/// so compiled code routes both exceptions and GC unwinds through a single `exc_lbl` check with
+/// **0 extra bytes** per property site.
+#[cold]
+pub fn jit_gc_unwind_prepare_from_site(vm: *mut Vm, site: u64, is_set_prop: bool) {
+    let vm_ref = unsafe { &mut *vm };
+    let chunk_idx = (site >> 32) as usize;
+    let pc = site as u32 as usize;
+    let chunk = &vm_ref.program.chunks[chunk_idx];
+    let frame_regs = (chunk.max_regs as usize).max(chunk.param_count as usize) as u32;
+    let call_dst = if is_set_prop {
+        u16::MAX as u32
+    } else {
+        chunk.code[pc].dst as u32
+    };
+    let _ = jit_gc_unwind_call_prepare(vm, frame_regs, (pc + 1) as u32, call_dst);
+    vm_ref.gc_bailout_prepared = 1;
+}
+
+/// Cold-path helper invoked at the tail of a JIT frame's shared GC-spill stub: clears
+/// `vm.gc_bailout_prepared`, copies `vm.gc_bailout_regs.len()` boxed registers from `regs_ptr`
+/// (canonicalizing `TAG_U48` values when `canon_u48 != 0`), and returns `JIT_GC_SAFEPOINT_BITS`.
+#[cold]
+pub extern "C" fn jit_gc_finish_spill(
+    vm: *mut Vm,
+    regs_ptr: *const u64,
+    canon_u48: u32,
+) -> u64 {
+    let vm = unsafe { &mut *vm };
+    vm.gc_bailout_prepared = 0;
+    let n = vm.gc_bailout_regs.len();
+    if n > 0 && !regs_ptr.is_null() {
+        let src = unsafe { std::slice::from_raw_parts(regs_ptr, n) };
+        if canon_u48 != 0 {
+            const TAG_U48: u64 = 0xffff_0000_0000_0000;
+            for (dst, &bits) in vm.gc_bailout_regs.iter_mut().zip(src.iter()) {
+                let canon = if bits >= TAG_U48 {
+                    ((bits & 0x0000_ffff_ffff_ffff) as i64 as f64).to_bits()
+                } else {
+                    bits
+                };
+                *dst = Value::from_bits(canon);
+            }
+        } else {
+            for (dst, &bits) in vm.gc_bailout_regs.iter_mut().zip(src.iter()) {
+                *dst = Value::from_bits(bits);
+            }
+        }
+    }
+    JIT_GC_SAFEPOINT_BITS
+}
+
+/// Cold-path helper invoked by `baseline` and `loop_compiler` JIT frames with active
+/// `try`/`catch`/`finally` handlers right before returning `JIT_GC_SAFEPOINT_BITS`.
+///
+/// Reads 32-byte native handler entries (`[+16]=err_reg(u32), [+20]=catch_pc(u32), [+28]=finally_pc(u32)`)
+/// and 32-byte native finally entries (`[+0]=pending_err(u64), [+8]=pending_ret(u64), [+16]=finally_pc(u32)`)
+/// into `vm.jit_flushed_handlers` and `vm.jit_flushed_finally` so the interpreter restores exact
+/// exception/finally state on resume.
+#[cold]
+pub extern "C" fn jit_gc_safepoint_flush_handlers(
+    vm: *mut Vm,
+    handlers_ptr: *const u8,
+    handler_sp: usize,
+    finally_ptr: *const u8,
+    finally_sp: usize,
+) {
+    let vm = unsafe { &mut *vm };
+    vm.jit_flushed_handlers.clear();
+    vm.jit_flushed_finally.clear();
+    if !handlers_ptr.is_null() && handler_sp > 0 {
+        let count = handler_sp.min(32);
+        for i in 0..count {
+            let entry = unsafe { handlers_ptr.add(i * 32) };
+            let err_reg = unsafe { *(entry.add(16) as *const u32) } as u16;
+            let catch_pc = unsafe { *(entry.add(20) as *const u32) };
+            let finally_pc = unsafe { *(entry.add(28) as *const u32) };
+            vm.jit_flushed_handlers.push((err_reg, catch_pc, finally_pc));
+        }
+    }
+    if !finally_ptr.is_null() && finally_sp > 0 {
+        let count = finally_sp.min(32);
+        for i in 0..count {
+            let entry = unsafe { finally_ptr.add(i * 32) };
+            let err_bits = unsafe { *(entry as *const u64) };
+            let ret_bits = unsafe { *(entry.add(8) as *const u64) };
+            let finally_pc = unsafe { *(entry.add(16) as *const u32) };
+            let err = if err_bits != Value::EMPTY.bits() {
+                Some(Value::from_bits(err_bits))
+            } else {
+                None
+            };
+            let ret = if ret_bits != Value::EMPTY.bits() {
+                Some(Value::from_bits(ret_bits))
+            } else {
+                None
+            };
+            if err.is_some() || ret.is_some() {
+                let end_pc = vm.find_matching_end_finally_pc(finally_pc);
+                vm.jit_flushed_finally.push(crate::heap::PendingFinally {
+                    frame_depth: 0,
+                    finally_pc,
+                    end_pc,
+                    err,
+                    ret,
+                });
+            }
+        }
+    }
+}
+
+/// Cold-path helper invoked by normal (non-generator) `baseline` and `loop_compiler` JIT frames
+/// with `has_captured_locals == true` right before returning `JIT_GC_SAFEPOINT_BITS`.
+/// Syncs each live `UpvalueState::Closed(v)` cell into `regs_ptr[r]` and records `(r, uv_id)`
+/// in `vm.jit_flushed_upvalues` so the interpreter restores open upvalues identically on resume.
+#[cold]
+pub extern "C" fn jit_gc_safepoint_flush_cells(
+    vm: *mut Vm,
+    regs_ptr: *mut u64,
+    cell_ids: *const u32,
+    num_regs: u32,
+) {
+    let vm = unsafe { &mut *vm };
+    vm.jit_flushed_upvalues.clear();
+    let n = num_regs as usize;
+    if regs_ptr.is_null() || cell_ids.is_null() || n == 0 {
+        return;
+    }
+    let regs = unsafe { std::slice::from_raw_parts_mut(regs_ptr, n) };
+    let cells = unsafe { std::slice::from_raw_parts(cell_ids, n) };
+    for (r, &uv_id) in cells.iter().enumerate() {
+        if uv_id != u32::MAX && (uv_id as usize) < vm.heap.upvalues.len() {
+            if let crate::heap::UpvalueState::Closed(v) = vm.heap.upvalues[uv_id as usize] {
+                regs[r] = v.bits();
+            }
+            vm.jit_flushed_upvalues.push((r, uv_id));
+        }
+    }
+}
+
+/// Cold-path check for nested generator/async JIT backedges (`jit_depth > 1 && gc_requested >= 2`).
+/// Returns `1` iff the generator should bail out (`GEN_STATUS_BAILOUT`) to participate in a
+/// multi-frame unwind to `jit_depth == 0`.
+#[cold]
+pub extern "C" fn jit_gen_should_bail_nested_gc(vm: *mut Vm) -> u32 {
+    let vm = unsafe { &*vm };
+    u32::from(vm.should_trigger_nested_gc_unwind())
 }
 
 // ============================================================================

@@ -5846,8 +5846,34 @@ pub extern "C" fn baseline_get_prop_fill_ic(
     site: u64,
     cell_ptr: *mut PropIcCell,
 ) -> u64 {
-    let res = jit_helpers::jit_get_prop_at(vm, obj, ic_idx, site);
-    if res == JIT_EXCEPTION_BITS {
+    baseline_get_prop_fill_ic_inner(vm, obj, ic_idx, site, cell_ptr, false)
+}
+
+pub extern "C" fn baseline_get_prop_fill_ic_unwindable(
+    vm: *mut Vm,
+    obj: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut PropIcCell,
+) -> u64 {
+    baseline_get_prop_fill_ic_inner(vm, obj, ic_idx, site, cell_ptr, true)
+}
+
+#[inline(always)]
+fn baseline_get_prop_fill_ic_inner(
+    vm: *mut Vm,
+    obj: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut PropIcCell,
+    unwindable: bool,
+) -> u64 {
+    let res = if unwindable {
+        jit_helpers::jit_get_prop_at_unwindable(vm, obj, ic_idx, site)
+    } else {
+        jit_helpers::jit_get_prop_at(vm, obj, ic_idx, site)
+    };
+    if res == JIT_EXCEPTION_BITS || res == kodra_vm::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
         return res;
     }
     let vm_ref = unsafe { &mut *vm };
@@ -5980,6 +6006,30 @@ pub extern "C" fn baseline_set_prop_fill_ic(
     site: u64,
     cell_ptr: *mut SetPropIcCell,
 ) -> u64 {
+    baseline_set_prop_fill_ic_inner(vm, obj, val, ic_idx, site, cell_ptr, false)
+}
+
+pub extern "C" fn baseline_set_prop_fill_ic_unwindable(
+    vm: *mut Vm,
+    obj: u64,
+    val: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut SetPropIcCell,
+) -> u64 {
+    baseline_set_prop_fill_ic_inner(vm, obj, val, ic_idx, site, cell_ptr, true)
+}
+
+#[inline(always)]
+fn baseline_set_prop_fill_ic_inner(
+    vm: *mut Vm,
+    obj: u64,
+    val: u64,
+    ic_idx: u32,
+    site: u64,
+    cell_ptr: *mut SetPropIcCell,
+    unwindable: bool,
+) -> u64 {
     let pre_info = {
         let vm_ref = unsafe { &*vm };
         Value::from_bits(obj).as_obj_id().and_then(|oid| {
@@ -5988,8 +6038,12 @@ pub extern "C" fn baseline_set_prop_fill_ic(
                 .then_some((oid, hdr.shape))
         })
     };
-    let res = jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site);
-    if res == JIT_EXCEPTION_BITS {
+    let res = if unwindable {
+        jit_helpers::jit_set_prop_at_unwindable(vm, obj, val, ic_idx, site)
+    } else {
+        jit_helpers::jit_set_prop_at(vm, obj, val, ic_idx, site)
+    };
+    if res == JIT_EXCEPTION_BITS || res == kodra_vm::jit_fastpaths::JIT_GC_SAFEPOINT_BITS {
         return res;
     }
     let vm_ref = unsafe { &mut *vm };

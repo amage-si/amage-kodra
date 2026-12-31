@@ -6996,9 +6996,23 @@ fn global_eval(vm: &mut Vm, _this: Value, args: &[Value]) -> Result<Value, Value
     let mut compiled = kodra_bytecode::compile(&ast, &mut vm.interner)
         .map_err(|e| throw_error_kind(vm, "SyntaxError", e.to_string()))?;
     compiled.set_source_id(eval_src_id);
+    let dec = vm.native_depth > 0;
+    let barrier = dec && vm.jit_depth > 0;
+    if dec {
+        vm.native_depth -= 1;
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_add(1);
+        }
+    }
     vm.in_eval_depth = vm.in_eval_depth.saturating_add(1);
     let res = vm.run_program(compiled);
     vm.in_eval_depth = vm.in_eval_depth.saturating_sub(1);
+    if dec {
+        if barrier {
+            vm.gc_unwind_barrier = vm.gc_unwind_barrier.saturating_sub(1);
+        }
+        vm.native_depth += 1;
+    }
     res.map_err(|re| {
         if re.thrown != Value::UNDEFINED {
             re.thrown

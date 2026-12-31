@@ -2656,6 +2656,14 @@ pub struct Heap {
     /// Per-RegExp compiled cache parallel to `regexps` (niche-optimized 8B `Option<CompiledRegex>`).
     /// Eliminates per-call `REGEX_CACHE` string hashing & comparison on clean built-in RegExp objects.
     pub regexp_compiled: Vec<Option<crate::regexp::CompiledRegex>>,
+    /// Distinct charged `CompiledRegexInner::compiled_id` values (`compiled_id -> max approx_bytes()
+    /// charged`) while `max_heap_bytes != 0`. Using the monotonic 64-bit `compiled_id` makes
+    /// pointer-reuse ABA impossible without pinning `Weak` allocations, while avoiding charging
+    /// shared cached engines (`REGEX_CACHE` / `vm.const_regexp_cache`) once per `RegExp` wrapper.
+    pub(crate) charged_regexp_inners: FxHashMap<u64, usize>,
+    /// Monotonic generation bumped whenever `charged_regexp_inners` changes, enabling an O(1)
+    /// no-op check in `restore_request_checkpoint` when a request did not alter regex accounting.
+    pub(crate) regexp_accounting_gen: u64,
     /// Cached `ShapeId` for RegExp match result arrays (`[index, input, groups]` on `array_proto`).
     pub regexp_match_shape: ShapeId,
     pub errors: Vec<ErrorData>,
@@ -2915,6 +2923,8 @@ impl Heap {
             dates: Vec::new(),
             regexps: Vec::new(),
             regexp_compiled: Vec::new(),
+            charged_regexp_inners: FxHashMap::default(),
+            regexp_accounting_gen: 0,
             regexp_match_shape: 0,
             errors: Vec::new(),
             prepared_error_stacks: FxHashMap::default(),
@@ -6104,7 +6114,9 @@ impl Heap {
             crate::regexp::set_active_regexp_step_limit(self.max_regexp_steps);
         }
         if self.max_heap_bytes != 0 {
-            let compiled_bytes = compiled.as_ref().map_or(0, |c| c.approx_bytes());
+            let compiled_bytes = compiled
+                .as_ref()
+                .map_or(0, |c| self.charge_compiled_regex_delta(c));
             self.charge_bytes_cold(
                 std::mem::size_of::<RegExpData>()
                     .saturating_add(pattern.len())
@@ -6151,9 +6163,112 @@ impl Heap {
 
     #[inline(always)]
     pub fn invalidate_regexp_compiled(&mut self, ex: usize) {
-        if ex < self.regexp_compiled.len() {
-            self.regexp_compiled[ex] = None;
+        if ex < self.regexp_compiled.len() && self.regexp_compiled[ex].take().is_some() {
+            // O(1): `allocated_bytes` stays conservative until GC reconciles, and any newly
+            // compiled replacement gets a fresh monotonic `compiled_id` (zero ABA / undercount).
+            if self.max_heap_bytes != 0 {
+                self.regexp_accounting_gen = self.regexp_accounting_gen.wrapping_add(1);
+            }
         }
+    }
+
+    /// Return the uncharged delta of `compiled.approx_bytes()` for this shared
+    /// `Rc<CompiledRegexInner>` (keyed by process-unique monotonic `compiled_id: u64`).
+    /// Charges full `approx_bytes()` on first sight and only the positive growth delta if lazy
+    /// `OnceCell` fields (`unicode_compiled`, `jit_compiled`) later populate.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn charge_compiled_regex_delta(
+        &mut self,
+        compiled: &crate::regexp::CompiledRegex,
+    ) -> usize {
+        let cid = compiled.compiled_id;
+        let cur = compiled.approx_bytes();
+        let prev = self.charged_regexp_inners.entry(cid).or_insert(0);
+        if cur > *prev {
+            let delta = cur - *prev;
+            *prev = cur;
+            self.regexp_accounting_gen = self.regexp_accounting_gen.wrapping_add(1);
+            delta
+        } else {
+            0
+        }
+    }
+
+    /// Charge any lazy `CompiledRegexInner` `OnceCell` growth (`unicode_compiled`, `jit_compiled`)
+    /// recorded since the last poll so distinct live regexes that grow without cloning are still
+    /// accounted immediately. Fast path is a single predicted-not-taken branch.
+    #[inline(always)]
+    pub(crate) fn sync_lazy_regexp_growth(&mut self) {
+        if self.max_heap_bytes != 0 && crate::regexp::has_pending_lazy_regex_growth() {
+            self.sync_lazy_regexp_growth_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_lazy_regexp_growth_cold(&mut self) {
+        let mut total_delta = 0usize;
+        crate::regexp::drain_lazy_regex_growth(|cid, new_bytes, growth_delta| {
+            if let Some(prev) = self.charged_regexp_inners.get_mut(&cid) {
+                if new_bytes > *prev {
+                    total_delta = total_delta.saturating_add(new_bytes - *prev);
+                    *prev = new_bytes;
+                }
+            } else {
+                // Pre-sandbox compiled regex that lazily populated Unicode/JIT during this
+                // sandboxed execution: charge the growth delta immediately so it never escapes.
+                total_delta = total_delta.saturating_add(growth_delta);
+            }
+        });
+        if total_delta != 0 {
+            self.regexp_accounting_gen = self.regexp_accounting_gen.wrapping_add(1);
+            self.charge_bytes_cold(total_delta);
+        }
+    }
+
+    /// Deduplicated bytes already accounted in `charged_regexp_inners` for the distinct
+    /// `CompiledRegexInner` instances currently retained in `self.regexp_compiled`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn charged_retained_regexp_bytes(&self) -> usize {
+        if self.charged_regexp_inners.is_empty() || self.regexp_compiled.is_empty() {
+            return 0;
+        }
+        let mut seen = FxHashSet::default();
+        let mut total = 0usize;
+        for compiled in self.regexp_compiled.iter().flatten() {
+            let cid = compiled.compiled_id;
+            if seen.insert(cid) {
+                if let Some(&charged) = self.charged_regexp_inners.get(&cid) {
+                    total = total.saturating_add(charged);
+                }
+            }
+        }
+        total
+    }
+
+    /// Rebuild `charged_regexp_inners` from currently retained `regexp_compiled` slots
+    /// (called only on `restore_request_checkpoint` when regex accounting actually changed)
+    /// and return the total deduplicated `approx_bytes()` of all retained engines.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebuild_charged_regexp_inners(&mut self) -> usize {
+        self.charged_regexp_inners.clear();
+        if self.max_heap_bytes == 0 {
+            return 0;
+        }
+        let mut total = 0usize;
+        for compiled in self.regexp_compiled.iter().flatten() {
+            let cid = compiled.compiled_id;
+            let cur = compiled.approx_bytes();
+            let prev = self.charged_regexp_inners.entry(cid).or_insert(0);
+            if cur > *prev {
+                total = total.saturating_add(cur - *prev);
+                *prev = cur;
+            }
+        }
+        total
     }
 
     #[cold]
@@ -6164,7 +6279,10 @@ impl Heap {
             crate::regexp::CompiledRegex::compile(&r.pattern, &r.flags)?
         };
         if self.max_heap_bytes != 0 {
-            self.charge_bytes_cold(compiled.approx_bytes());
+            let compiled_bytes = self.charge_compiled_regex_delta(&compiled);
+            if compiled_bytes != 0 {
+                self.charge_bytes_cold(compiled_bytes);
+            }
         }
         if ex >= self.regexp_compiled.len() {
             self.regexp_compiled.resize(ex + 1, None);
@@ -7308,6 +7426,7 @@ impl Heap {
         shrink_map(&mut self.template_cache, 32);
         shrink_map(&mut self.arguments_map, 32);
         shrink_map(&mut self.prepared_error_stacks, 32);
+        shrink_map(&mut self.charged_regexp_inners, 32);
         shrink_map(&mut self.shape_keys_cache, 64);
         shrink_map(&mut self.shape_own_keys_cache, 64);
         shrink_map(&mut self.shape_enum_keys_cache, 64);

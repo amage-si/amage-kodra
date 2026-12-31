@@ -8,7 +8,7 @@
 //! - P0-3 / P0-6: `ExecMem` hard byte cap & per-chunk IC arena reclamation
 
 use kodra_turbo::builder::SsaBuilder;
-use kodra_turbo::ir::{Op, TurboFunc};
+use kodra_turbo::ir::{DeoptId, Op, TurboFunc};
 use kodra_turbo::opt::optimize;
 use kodra_turbo::regalloc::allocate_registers;
 use kodra_turbo::{codegen, TurboEngine};
@@ -388,6 +388,8 @@ for (let i = 0; i < 10; i++) {
             callee_bits: f0_val.bits(),
             this_val: undef,
             args: arng,
+            deopt: DeoptId::NONE,
+            call_dst: 0,
         },
         1,
     );

@@ -5674,14 +5674,14 @@ fn install_intl_ctor(
     let ctor = alloc_builtin_fn(vm, atom, arity, func);
     set_global_oid(vm, global_key, ctor);
 
-    vm.heap.accessors.insert(
-        (ctor, atoms::PROTOTYPE),
+    vm.heap.insert_accessor(
+        ctor,
+        atoms::PROTOTYPE,
         Accessor {
             getter: Some(Value::from_obj_id(lazy_getter)),
             setter: None,
         },
     );
-    vm.heap.mark_obj_accessor(ctor);
 
     if with_supported_locales_of {
         def_fn_named_len(vm, ctor, "supportedLocalesOf", 1, intl_supported_locales_of);

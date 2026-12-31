@@ -55,7 +55,9 @@ use kodra_vm::jit_fastpaths::{
     jit_arr_join_fast, jit_array_is_array_fast, jit_array_pop_fast, jit_array_push1_fast,
     jit_construct_fill_ic_with_uv, jit_dv_get_float64_fast, jit_dv_get_int32_fast, jit_dv_get_uint16_fast,
     jit_dv_get_uint32_fast, jit_dv_set_float64_fast, jit_dv_set_int32_fast, jit_dv_set_uint16_fast,
-    jit_dv_set_uint32_fast, jit_gc_safepoint_prepare, jit_map_get_fast, jit_map_has_fast,
+    jit_dv_set_uint32_fast, jit_gc_finish_spill, jit_gc_safepoint_flush_cells,
+    jit_gc_safepoint_flush_handlers, jit_gc_safepoint_prepare, jit_gc_unwind_call_prepare,
+    jit_gc_unwind_prepare_from_site, jit_map_get_fast, jit_map_has_fast,
     jit_map_set_fast, jit_materialize_array_iter, jit_new_array_fast, jit_object_entries_fast,
     jit_object_keys_fast, jit_object_spread_fast, jit_parse_ascii_span_number,
     jit_reflect_own_keys_fast, jit_regexp_exec_fast,
@@ -81,8 +83,8 @@ use kodra_vm::{
 use kodra_vm::{
     DataViewHeader, DV_FLAG_DETACHED_OR_RESIZABLE, DV_FLAG_IMMUTABLE,
     VM_DATA_VIEW_HEADERS_LEN_OFF, VM_DATA_VIEW_HEADERS_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF,
-    VM_JIT_GEN_ENTRIES_LEN_OFF, VM_JIT_GEN_ENTRIES_PTR_OFF, VM_NURSERY_CUR_OFF,
-    VM_NURSERY_END_OFF,
+    VM_GC_BAILOUT_PREPARED_OFF, VM_JIT_GEN_ENTRIES_LEN_OFF, VM_JIT_GEN_ENTRIES_PTR_OFF,
+    VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
 };
 use kodra_vm::{JitCompileOutcome, Vm};
 #[cfg(all(target_arch = "x86_64", unix))]
@@ -1596,6 +1598,9 @@ mod x64_impl {
         exc_lbl: Label,
         exc_ret_lbl: Label,
         stack_ovf_lbl: Label,
+        gc_call_unwind_lbl: Option<Label>,
+        gc_spill_lbl: Option<Label>,
+        has_prepared_gc_unwind: bool,
         pc_labels: Vec<Label>,
         inline_stack: Vec<InlineFrameState<'a>>,
         /// Live caller CSE slot mask when currently emitting inside a pure inlined callee.
@@ -1704,14 +1709,14 @@ mod x64_impl {
             };
             let handlers_off = if plan.has_handlers {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_HANDLERS * 24;
+                cursor = off + MAX_HANDLERS * 32;
                 off
             } else {
                 0
             };
             let finally_stack_off = if plan.has_finally {
                 let off = align_up(cursor, 8);
-                cursor = off + MAX_HANDLERS * 16;
+                cursor = off + MAX_HANDLERS * 32;
                 off
             } else {
                 0
@@ -2108,6 +2113,9 @@ mod x64_impl {
                 exc_lbl,
                 exc_ret_lbl,
                 stack_ovf_lbl,
+                gc_call_unwind_lbl: None,
+                gc_spill_lbl: None,
+                has_prepared_gc_unwind: false,
                 pc_labels,
                 inline_stack: Vec::new(),
                 active_caller_cse_mask: 0,

@@ -568,9 +568,13 @@
         virtual_obj_keys: Vec<VirtualObjKeysPlan>,
         /// Direct slot loads `obj[k]` paired with `k = keys[i]` of a `VirtualObjKeysPlan`.
         vkeys_val_loads: Vec<Option<VKeysValLoad>>,
-        /// Loop header PCs where a `VirtualMatch` or `VirtualObjKeys` virtual register is live
+        /// Loop header PCs where a `VirtualMatch` virtual register is live
         /// (suppresses optional interpreter-bailout GC safepoint on those backedges!).
         no_gc_safepoint_hdrs: Vec<usize>,
+        /// Per-PC mask: `true` iff a `VirtualMatch` or unmaterialized `SROA` virtual register is
+        /// live across `pc` (disables call-site / property-site GC unwind at `pc` to preserve
+        /// 100% soundness without materializing stack-only virtual registers).
+        virtual_match_or_sroa_live_pcs: Vec<bool>,
         /// Zero-alloc dense-array destructuring fast paths (`const [a, b, ...] = arr`).
         fast_array_destructs: Vec<Option<FastArrayDestruct>>,
         /// Instructions consumed by a preceding peephole fusion (skip emission).
@@ -3611,6 +3615,7 @@
         let mut sroa_slots: Vec<SroaSlotInfo> = Vec::new();
         let mut sroa_pc_actions: Vec<SroaPcAction> = Vec::new();
         let mut sroa_inlined_calls: Vec<(usize, SroaInlinedCallPlan)> = Vec::new();
+        let mut virtual_match_or_sroa_live_pcs: Vec<bool> = vec![false; code_len];
         let mut sroa_extra_regs: usize = 0;
         let inline_end_reg = frame_regs + inline_plan.extra_frame_regs;
         if has_new_obj_lit && !has_handlers && !chunk.is_class_ctor && !chunk.is_derived_ctor {
@@ -3787,6 +3792,9 @@
                         },
                     ));
                 }
+                for p in cand.alloc_pc..cand.end_pc.min(code_len) {
+                    virtual_match_or_sroa_live_pcs[p] = true;
+                }
             }
         }
 
@@ -3810,6 +3818,7 @@
                 &shape_split_regions,
                 &fast_loop_ranges,
                 &mut no_gc_safepoint_hdrs,
+                &mut virtual_match_or_sroa_live_pcs,
             )
         } else {
             Vec::new()
@@ -6007,6 +6016,7 @@
             virtual_obj_keys,
             vkeys_val_loads,
             no_gc_safepoint_hdrs,
+            virtual_match_or_sroa_live_pcs,
             fast_array_destructs,
             skip_pc,
             dead_undef_pc,
@@ -6829,6 +6839,7 @@
         shape_split_regions: &[ShapeSplitRegion],
         fast_loop_ranges: &[(usize, usize)],
         no_gc_safepoint_hdrs: &mut Vec<usize>,
+        virtual_match_or_sroa_live_pcs: &mut [bool],
     ) -> Vec<VirtualMatchPlan> {
         let mut results: Vec<VirtualMatchPlan> = Vec::new();
         if vm.orig_regexp_exec_oid == INVALID_OBJ {
@@ -7327,6 +7338,7 @@
             for pc in 0..code_len {
                 if buf_live[pc] {
                     claimed_buffer_live[pc] = true;
+                    virtual_match_or_sroa_live_pcs[pc] = true;
                 }
                 if pc == exec_pc || v_skip_pcs[pc] || uses_at_pc[pc].is_some() {
                     claimed_pcs[pc] = true;
@@ -7807,11 +7819,7 @@
                     }
                 }
             }
-            for &(hdr, _) in loop_spans {
-                if hdr < code_len && buf_live[hdr] && !no_gc_safepoint_hdrs.contains(&hdr) {
-                    no_gc_safepoint_hdrs.push(hdr);
-                }
-            }
+            let _ = (loop_spans, &*no_gc_safepoint_hdrs);
             for pc in 0..code_len {
                 if pc == call_pc || vk_skip_pcs[pc] || uses_at_pc[pc].is_some() {
                     claimed_pcs[pc] = true;

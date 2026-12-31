@@ -1345,6 +1345,14 @@
                     self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
                 }
             }
+            let can_site_unwind = self.inline_stack.is_empty()
+                && !self.chunk.is_derived_ctor
+                && !self
+                    .plan
+                    .virtual_match_or_sroa_live_pcs
+                    .get(pc)
+                    .copied()
+                    .unwrap_or(false);
             let packed_ic_flags: u32 = (ic_idx as u32)
                 | if is_special_prop {
                     GET_PROP_FLAG_SPECIAL
@@ -1353,6 +1361,11 @@
                 }
                 | if atom == atoms::LENGTH {
                     GET_PROP_FLAG_LENGTH
+                } else {
+                    0
+                }
+                | if can_site_unwind {
+                    GET_PROP_FLAG_UNWINDABLE
                 } else {
                     0
                 };
@@ -1364,6 +1377,9 @@
                 self.a
                     .mov_r_imm64(Reg::R11, self.cold_thunks.get_prop_thunk as u64);
                 self.a.call_r(Reg::R11);
+                if can_site_unwind {
+                    self.has_prepared_gc_unwind = true;
+                }
                 if self.has_any_slow_clear(pc, 0) {
                     if use_cached_self_nop {
                         let skip_clear = self.a.create_label();
@@ -1388,10 +1404,18 @@
                 self.emit_clear_cse_and_inline_on_slow(pc);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 self.a.mov_r_imm32(Reg::Rdx, ic_idx as u32);
-                self.a
-                    .call_abs(loop_get_prop_fill_ic as *const () as usize);
-                self.reload_objs_ptr();
-                self.check_exc(Reg::Rax);
+                if can_site_unwind {
+                    self.has_prepared_gc_unwind = true;
+                    self.a
+                        .call_abs(loop_get_prop_fill_ic_unwindable as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc_or_gc(Reg::Rax);
+                } else {
+                    self.a
+                        .call_abs(loop_get_prop_fill_ic as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                }
             }
             if use_cached_self_nop {
                 self.store_reg_raw(dst, Reg::Rax);
@@ -1900,7 +1924,21 @@
             self.a.enter_cold();
             self.a.bind_label(cold_miss);
             // RSI = obj_bits, RDX = val_bits ALREADY intact across hot path!
-            let packed_atom_ic: u64 = ((atom.0 as u64) << 32) | (ic_idx as u64);
+            let can_site_unwind = self.inline_stack.is_empty()
+                && !self.chunk.is_derived_ctor
+                && !self
+                    .plan
+                    .virtual_match_or_sroa_live_pcs
+                    .get(pc)
+                    .copied()
+                    .unwrap_or(false);
+            let packed_atom_ic: u64 = ((atom.0 as u64) << 32)
+                | (ic_idx as u64)
+                | if can_site_unwind {
+                    SET_PROP_FLAG_UNWINDABLE as u64
+                } else {
+                    0
+                };
             self.a.mov_r_imm64(Reg::Rcx, packed_atom_ic);
             self.a.mov_r_imm64(Reg::R8, self.site_val(pc));
             self.a.mov_r_imm64(Reg::R9, cell_ptr as u64);
@@ -1908,6 +1946,9 @@
                 self.a
                     .mov_r_imm64(Reg::R11, self.cold_thunks.set_prop_thunk as u64);
                 self.a.call_r(Reg::R11);
+                if can_site_unwind {
+                    self.has_prepared_gc_unwind = true;
+                }
                 if self.has_any_slow_clear(pc, set_slow_clear) {
                     self.a.test32_rr(Reg::Rax, Reg::Rax);
                     self.a.jcc(Cc::E, done);
@@ -1922,12 +1963,20 @@
             } else {
                 self.emit_clear_cse_mask(set_slow_clear);
                 self.emit_clear_cse_and_inline_on_slow(pc);
-                self.a.mov32_rr(Reg::Rcx, Reg::Rcx);
+                self.a.mov_r_imm32(Reg::Rcx, ic_idx as u32);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a
-                    .call_abs(loop_set_prop_fill_ic as *const () as usize);
-                self.reload_objs_ptr();
-                self.check_exc(Reg::Rax);
+                if can_site_unwind {
+                    self.has_prepared_gc_unwind = true;
+                    self.a
+                        .call_abs(loop_set_prop_fill_ic_unwindable as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc_or_gc(Reg::Rax);
+                } else {
+                    self.a
+                        .call_abs(loop_set_prop_fill_ic as *const () as usize);
+                    self.reload_objs_ptr();
+                    self.check_exc(Reg::Rax);
+                }
             }
             self.a.jmp(done);
             self.a.leave_cold();
