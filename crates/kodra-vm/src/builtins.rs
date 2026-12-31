@@ -2733,17 +2733,19 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 }
                 ITER_MODE_MAP_KEYS | ITER_MODE_MAP_VALUES | ITER_MODE_MAP_ENTRIES => {
                     let mid = get_map_id(vm, target)?;
-                    let mut i = idx as usize;
-                    let entries = &vm.heap.maps[mid].entries;
-                    while i < entries.len() && entries[i].0 == Value::EMPTY {
-                        i += 1;
+                    let m = &vm.heap.maps[mid];
+                    let base = m.entries_base;
+                    let mut phys = (idx as usize).saturating_sub(base);
+                    let entries = &m.entries;
+                    while phys < entries.len() && entries[phys].0 == Value::EMPTY {
+                        phys += 1;
                     }
-                    if i >= entries.len() {
+                    if phys >= entries.len() {
                         vm.heap.iters[iter_id].kind = IterKind::Empty;
                         return Ok(make_iter_result(vm, Value::UNDEFINED, true));
                     }
-                    let (k, v) = entries[i];
-                    vm.heap.iters[iter_id].index = i + 1;
+                    let (k, v) = entries[phys];
+                    vm.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     let val = match mode as i32 {
                         ITER_MODE_MAP_KEYS => k,
                         ITER_MODE_MAP_VALUES => v,
@@ -2753,17 +2755,19 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 }
                 ITER_MODE_SET_VALUES | ITER_MODE_SET_ENTRIES => {
                     let sid = get_set_id(vm, target)?;
-                    let mut i = idx as usize;
-                    let items = &vm.heap.sets[sid].items;
-                    while i < items.len() && items[i] == Value::EMPTY {
-                        i += 1;
+                    let s = &vm.heap.sets[sid];
+                    let base = s.items_base;
+                    let mut phys = (idx as usize).saturating_sub(base);
+                    let items = &s.items;
+                    while phys < items.len() && items[phys] == Value::EMPTY {
+                        phys += 1;
                     }
-                    if i >= items.len() {
+                    if phys >= items.len() {
                         vm.heap.iters[iter_id].kind = IterKind::Empty;
                         return Ok(make_iter_result(vm, Value::UNDEFINED, true));
                     }
-                    let v = items[i];
-                    vm.heap.iters[iter_id].index = i + 1;
+                    let v = items[phys];
+                    vm.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     let val = if mode as i32 == ITER_MODE_SET_VALUES {
                         v
                     } else {
@@ -2865,14 +2869,16 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 }
             }
             IterKind::Set(set_id) => {
-                let items = &vm.heap.sets[set_id as usize].items;
-                let mut i = idx;
-                while i < items.len() && items[i] == Value::EMPTY {
-                    i += 1;
+                let s = &vm.heap.sets[set_id as usize];
+                let base = s.items_base;
+                let items = &s.items;
+                let mut phys = idx.saturating_sub(base);
+                while phys < items.len() && items[phys] == Value::EMPTY {
+                    phys += 1;
                 }
-                if i < items.len() {
-                    let v = items[i];
-                    vm.heap.iters[iter_id].index = i + 1;
+                if phys < items.len() {
+                    let v = items[phys];
+                    vm.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     (v, false)
                 } else {
                     vm.heap.iters[iter_id].kind = IterKind::Empty;
@@ -2880,14 +2886,16 @@ fn iterator_next(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Val
                 }
             }
             IterKind::Map(map_id) => {
-                let entries = &vm.heap.maps[map_id as usize].entries;
-                let mut i = idx;
-                while i < entries.len() && entries[i].0 == Value::EMPTY {
-                    i += 1;
+                let m = &vm.heap.maps[map_id as usize];
+                let base = m.entries_base;
+                let entries = &m.entries;
+                let mut phys = idx.saturating_sub(base);
+                while phys < entries.len() && entries[phys].0 == Value::EMPTY {
+                    phys += 1;
                 }
-                if i < entries.len() {
-                    let (k, v) = entries[i];
-                    vm.heap.iters[iter_id].index = i + 1;
+                if phys < entries.len() {
+                    let (k, v) = entries[phys];
+                    vm.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     let pair = vm.heap.alloc_array_from_slice(&[k, v]);
                     (Value::from_obj_id(pair), false)
                 } else {
@@ -2983,12 +2991,13 @@ pub(crate) fn try_fast_drain_collection_iter(
                 return None;
             }
             let sid = tobj.extra as usize;
+            let phys = idx.saturating_sub(vm.heap.sets[sid].items_base);
             let total_len = vm.heap.sets[sid].items.len();
-            if idx >= total_len {
+            if phys >= total_len {
                 vm.heap.iters[iter_id].kind = IterKind::Empty;
                 return Some(Vec::new());
             }
-            let live_vals: Vec<Value> = vm.heap.sets[sid].items[idx..]
+            let live_vals: Vec<Value> = vm.heap.sets[sid].items[phys..]
                 .iter()
                 .copied()
                 .filter(|&v| v != Value::EMPTY)
@@ -3013,24 +3022,25 @@ pub(crate) fn try_fast_drain_collection_iter(
                 return None;
             }
             let mid = tobj.extra as usize;
+            let phys = idx.saturating_sub(vm.heap.maps[mid].entries_base);
             let total_len = vm.heap.maps[mid].entries.len();
-            if idx >= total_len {
+            if phys >= total_len {
                 vm.heap.iters[iter_id].kind = IterKind::Empty;
                 return Some(Vec::new());
             }
             let out = match mode {
-                ITER_MODE_MAP_KEYS => vm.heap.maps[mid].entries[idx..]
+                ITER_MODE_MAP_KEYS => vm.heap.maps[mid].entries[phys..]
                     .iter()
                     .filter(|&&(k, _)| k != Value::EMPTY)
                     .map(|&(k, _)| k)
                     .collect(),
-                ITER_MODE_MAP_VALUES => vm.heap.maps[mid].entries[idx..]
+                ITER_MODE_MAP_VALUES => vm.heap.maps[mid].entries[phys..]
                     .iter()
                     .filter(|&&(k, _)| k != Value::EMPTY)
                     .map(|&(_, v)| v)
                     .collect(),
                 _ => {
-                    let pairs: Vec<(Value, Value)> = vm.heap.maps[mid].entries[idx..]
+                    let pairs: Vec<(Value, Value)> = vm.heap.maps[mid].entries[phys..]
                         .iter()
                         .copied()
                         .filter(|&(k, _)| k != Value::EMPTY)
@@ -3124,14 +3134,15 @@ pub(crate) fn try_fast_drain_collection_iter_into(
                 return None;
             }
             let sid = tobj.extra as usize;
+            let phys = idx.saturating_sub(vm.heap.sets[sid].items_base);
             let total_len = vm.heap.sets[sid].items.len();
-            if idx >= total_len {
+            if phys >= total_len {
                 vm.heap.iters[iter_id].kind = IterKind::Empty;
                 return Some(());
             }
             if mode == ITER_MODE_SET_VALUES {
                 let heap = &mut vm.heap;
-                let items = &heap.sets[sid].items[idx..];
+                let items = &heap.sets[sid].items[phys..];
                 let dst = &mut heap.arrays[dst_extra];
                 dst.reserve(items.len());
                 for &v in items {
@@ -3140,9 +3151,9 @@ pub(crate) fn try_fast_drain_collection_iter_into(
                     }
                 }
             } else {
-                let live_est = vm.heap.sets[sid].live_count.min(total_len - idx);
+                let live_est = vm.heap.sets[sid].live_count.min(total_len - phys);
                 vm.heap.arrays[dst_extra].reserve(live_est);
-                for i in idx..total_len {
+                for i in phys..total_len {
                     let v = vm.heap.sets[sid].items[i];
                     if v != Value::EMPTY {
                         let pair_oid = vm.heap.alloc_array_from_slice(&[v, v]);
@@ -3161,15 +3172,16 @@ pub(crate) fn try_fast_drain_collection_iter_into(
                 return None;
             }
             let mid = tobj.extra as usize;
+            let phys = idx.saturating_sub(vm.heap.maps[mid].entries_base);
             let total_len = vm.heap.maps[mid].entries.len();
-            if idx >= total_len {
+            if phys >= total_len {
                 vm.heap.iters[iter_id].kind = IterKind::Empty;
                 return Some(());
             }
             match mode {
                 ITER_MODE_MAP_KEYS => {
                     let heap = &mut vm.heap;
-                    let entries = &heap.maps[mid].entries[idx..];
+                    let entries = &heap.maps[mid].entries[phys..];
                     let dst = &mut heap.arrays[dst_extra];
                     dst.reserve(entries.len());
                     for &(k, _) in entries {
@@ -3180,7 +3192,7 @@ pub(crate) fn try_fast_drain_collection_iter_into(
                 }
                 ITER_MODE_MAP_VALUES => {
                     let heap = &mut vm.heap;
-                    let entries = &heap.maps[mid].entries[idx..];
+                    let entries = &heap.maps[mid].entries[phys..];
                     let dst = &mut heap.arrays[dst_extra];
                     dst.reserve(entries.len());
                     for &(k, v) in entries {
@@ -3190,9 +3202,9 @@ pub(crate) fn try_fast_drain_collection_iter_into(
                     }
                 }
                 _ => {
-                    let live_est = vm.heap.maps[mid].live_count.min(total_len - idx);
+                    let live_est = vm.heap.maps[mid].live_count.min(total_len - phys);
                     vm.heap.arrays[dst_extra].reserve(live_est);
-                    for i in idx..total_len {
+                    for i in phys..total_len {
                         let (k, v) = vm.heap.maps[mid].entries[i];
                         if k != Value::EMPTY {
                             let pair_oid = vm.heap.alloc_array_from_slice(&[k, v]);
@@ -21206,6 +21218,10 @@ fn fast_map_delete_untracked(vm: &mut Vm, mid: usize, key: Value) -> bool {
         let m = &mut vm.heap.maps[mid];
         m.entries[idx] = (Value::EMPTY, Value::UNDEFINED);
         m.live_count -= 1;
+        if m.live_count == 0 {
+            m.entries_base = m.entries_base.saturating_add(m.entries.len());
+            m.entries.clear();
+        }
         return true;
     }
     let kh = map_key_hash(&vm.heap, key);
@@ -21213,6 +21229,10 @@ fn fast_map_delete_untracked(vm: &mut Vm, mid: usize, key: Value) -> bool {
     if let Some(idx) = m.index.remove(&kh) {
         m.entries[idx] = (Value::EMPTY, Value::UNDEFINED);
         m.live_count -= 1;
+        if m.live_count == 0 {
+            m.entries_base = m.entries_base.saturating_add(m.entries.len());
+            m.entries.clear();
+        }
         true
     } else {
         false
@@ -21295,6 +21315,10 @@ fn fast_set_delete_untracked(vm: &mut Vm, sid: usize, val: Value) -> bool {
         let s = &mut vm.heap.sets[sid];
         s.items[idx] = Value::EMPTY;
         s.live_count -= 1;
+        if s.live_count == 0 {
+            s.items_base = s.items_base.saturating_add(s.items.len());
+            s.items.clear();
+        }
         return true;
     }
     let kh = map_key_hash(&vm.heap, val);
@@ -21302,6 +21326,10 @@ fn fast_set_delete_untracked(vm: &mut Vm, sid: usize, val: Value) -> bool {
     if let Some(idx) = s.index.remove(&kh) {
         s.items[idx] = Value::EMPTY;
         s.live_count -= 1;
+        if s.live_count == 0 {
+            s.items_base = s.items_base.saturating_add(s.items.len());
+            s.items.clear();
+        }
         true
     } else {
         false
@@ -21521,6 +21549,7 @@ fn map_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
     let mid = get_map_id(vm, this)?;
     crate::heap::Heap::track_map_resize(vm, mid, |vm| {
         let m = &mut vm.heap.maps[mid];
+        m.entries_base = m.entries_base.saturating_add(m.entries.len());
         m.entries.clear();
         m.index.clear();
         m.live_count = 0;
@@ -21541,13 +21570,23 @@ fn map_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
-    let mut i = 0usize;
+    let mut i = vm.heap.maps[mid].entries_base;
 
     if jit_fn.is_none() {
         let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
-        while i < vm.heap.maps[mid].entries.len() {
-            let (k, v) = vm.heap.maps[mid].entries[i];
-            i += 1;
+        loop {
+            let (k, v) = {
+                let m = &vm.heap.maps[mid];
+                if i < m.entries_base {
+                    i = m.entries_base;
+                }
+                let phys = i - m.entries_base;
+                if phys >= m.entries.len() {
+                    break;
+                }
+                i = i.saturating_add(1);
+                m.entries[phys]
+            };
             if k == Value::EMPTY {
                 continue;
             }
@@ -21565,57 +21604,83 @@ fn map_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     }
 
     if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
-        if i < vm.heap.maps[mid].entries.len() {
+        if i.saturating_sub(vm.heap.maps[mid].entries_base) < vm.heap.maps[mid].entries.len() {
             let prev = enter_jit_closure(vm, cb_oid);
             let mut err: Option<Value> = None;
             let mut bailed: Option<(Value, Value)> = None;
             match entry {
-                JitHofEntry::Fn1(f1) => {
-                    while i < vm.heap.maps[mid].entries.len() {
-                        let (k, v) = vm.heap.maps[mid].entries[i];
-                        i += 1;
-                        if k == Value::EMPTY {
-                            continue;
+                JitHofEntry::Fn1(f1) => loop {
+                    let (k, v) = {
+                        let m = &vm.heap.maps[mid];
+                        if i < m.entries_base {
+                            i = m.entries_base;
                         }
-                        let ret_bits = f1(vm as *mut Vm, v.bits());
-                        if ret_bits == JIT_EXCEPTION_BITS {
-                            let e = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            err = Some(e);
+                        let phys = i - m.entries_base;
+                        if phys >= m.entries.len() {
                             break;
                         }
-                        if ret_bits == crate::JIT_BAILOUT_BITS {
-                            bailed = Some((k, v));
-                            break;
-                        }
+                        i = i.saturating_add(1);
+                        m.entries[phys]
+                    };
+                    if k == Value::EMPTY {
+                        continue;
                     }
-                }
-                JitHofEntry::Cmp2(f2) => {
-                    while i < vm.heap.maps[mid].entries.len() {
-                        let (k, v) = vm.heap.maps[mid].entries[i];
-                        i += 1;
-                        if k == Value::EMPTY {
-                            continue;
-                        }
-                        let ret_bits = f2(vm as *mut Vm, v.bits(), k.bits());
-                        if ret_bits == JIT_EXCEPTION_BITS {
-                            let e = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            err = Some(e);
-                            break;
-                        }
-                        if ret_bits == crate::JIT_BAILOUT_BITS {
-                            bailed = Some((k, v));
-                            break;
-                        }
+                    let ret_bits = f1(vm as *mut Vm, v.bits());
+                    if ret_bits == JIT_EXCEPTION_BITS {
+                        let e = Value::from_bits(vm.pending_exception_bits);
+                        vm.pending_exception_bits = 0;
+                        err = Some(e);
+                        break;
                     }
-                }
+                    if ret_bits == crate::JIT_BAILOUT_BITS {
+                        bailed = Some((k, v));
+                        break;
+                    }
+                },
+                JitHofEntry::Cmp2(f2) => loop {
+                    let (k, v) = {
+                        let m = &vm.heap.maps[mid];
+                        if i < m.entries_base {
+                            i = m.entries_base;
+                        }
+                        let phys = i - m.entries_base;
+                        if phys >= m.entries.len() {
+                            break;
+                        }
+                        i = i.saturating_add(1);
+                        m.entries[phys]
+                    };
+                    if k == Value::EMPTY {
+                        continue;
+                    }
+                    let ret_bits = f2(vm as *mut Vm, v.bits(), k.bits());
+                    if ret_bits == JIT_EXCEPTION_BITS {
+                        let e = Value::from_bits(vm.pending_exception_bits);
+                        vm.pending_exception_bits = 0;
+                        err = Some(e);
+                        break;
+                    }
+                    if ret_bits == crate::JIT_BAILOUT_BITS {
+                        bailed = Some((k, v));
+                        break;
+                    }
+                },
                 JitHofEntry::Generic(f) => {
                     let this_bits = this_arg.bits();
                     let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
-                    while i < vm.heap.maps[mid].entries.len() {
-                        let (k, v) = vm.heap.maps[mid].entries[i];
-                        i += 1;
+                    loop {
+                        let (k, v) = {
+                            let m = &vm.heap.maps[mid];
+                            if i < m.entries_base {
+                                i = m.entries_base;
+                            }
+                            let phys = i - m.entries_base;
+                            if phys >= m.entries.len() {
+                                break;
+                            }
+                            i = i.saturating_add(1);
+                            m.entries[phys]
+                        };
                         if k == Value::EMPTY {
                             continue;
                         }
@@ -21650,9 +21715,19 @@ fn map_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         }
     }
 
-    while i < vm.heap.maps[mid].entries.len() {
-        let (k, v) = vm.heap.maps[mid].entries[i];
-        i += 1;
+    loop {
+        let (k, v) = {
+            let m = &vm.heap.maps[mid];
+            if i < m.entries_base {
+                i = m.entries_base;
+            }
+            let phys = i - m.entries_base;
+            if phys >= m.entries.len() {
+                break;
+            }
+            i = i.saturating_add(1);
+            m.entries[phys]
+        };
         if k != Value::EMPTY {
             vm.call_value(cb, this_arg, &[v, k, this])?;
         }
@@ -21806,6 +21881,7 @@ fn set_clear(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, Value> 
     let sid = get_set_id(vm, this)?;
     crate::heap::Heap::track_set_resize(vm, sid, |vm| {
         let s = &mut vm.heap.sets[sid];
+        s.items_base = s.items_base.saturating_add(s.items.len());
         s.items.clear();
         s.index.clear();
         s.live_count = 0;
@@ -21826,13 +21902,23 @@ fn set_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     }
     let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let mut jit_fn = jit_info.and_then(|(_, c)| resolve_jit_hof_entry(vm, c));
-    let mut i = 0usize;
+    let mut i = vm.heap.sets[sid].items_base;
 
     if jit_fn.is_none() {
         let mut checks_left = jit_info.map_or(0, |_| vm.jit_threshold.saturating_add(1));
-        while i < vm.heap.sets[sid].items.len() {
-            let v = vm.heap.sets[sid].items[i];
-            i += 1;
+        loop {
+            let v = {
+                let s = &vm.heap.sets[sid];
+                if i < s.items_base {
+                    i = s.items_base;
+                }
+                let phys = i - s.items_base;
+                if phys >= s.items.len() {
+                    break;
+                }
+                i = i.saturating_add(1);
+                s.items[phys]
+            };
             if v == Value::EMPTY {
                 continue;
             }
@@ -21850,57 +21936,83 @@ fn set_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
     }
 
     if let (Some(entry), Some((cb_oid, _))) = (jit_fn, jit_info) {
-        if i < vm.heap.sets[sid].items.len() {
+        if i.saturating_sub(vm.heap.sets[sid].items_base) < vm.heap.sets[sid].items.len() {
             let prev = enter_jit_closure(vm, cb_oid);
             let mut err: Option<Value> = None;
             let mut bailed: Option<Value> = None;
             match entry {
-                JitHofEntry::Fn1(f1) => {
-                    while i < vm.heap.sets[sid].items.len() {
-                        let v = vm.heap.sets[sid].items[i];
-                        i += 1;
-                        if v == Value::EMPTY {
-                            continue;
+                JitHofEntry::Fn1(f1) => loop {
+                    let v = {
+                        let s = &vm.heap.sets[sid];
+                        if i < s.items_base {
+                            i = s.items_base;
                         }
-                        let ret_bits = f1(vm as *mut Vm, v.bits());
-                        if ret_bits == JIT_EXCEPTION_BITS {
-                            let e = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            err = Some(e);
+                        let phys = i - s.items_base;
+                        if phys >= s.items.len() {
                             break;
                         }
-                        if ret_bits == crate::JIT_BAILOUT_BITS {
-                            bailed = Some(v);
-                            break;
-                        }
+                        i = i.saturating_add(1);
+                        s.items[phys]
+                    };
+                    if v == Value::EMPTY {
+                        continue;
                     }
-                }
-                JitHofEntry::Cmp2(f2) => {
-                    while i < vm.heap.sets[sid].items.len() {
-                        let v = vm.heap.sets[sid].items[i];
-                        i += 1;
-                        if v == Value::EMPTY {
-                            continue;
-                        }
-                        let ret_bits = f2(vm as *mut Vm, v.bits(), v.bits());
-                        if ret_bits == JIT_EXCEPTION_BITS {
-                            let e = Value::from_bits(vm.pending_exception_bits);
-                            vm.pending_exception_bits = 0;
-                            err = Some(e);
-                            break;
-                        }
-                        if ret_bits == crate::JIT_BAILOUT_BITS {
-                            bailed = Some(v);
-                            break;
-                        }
+                    let ret_bits = f1(vm as *mut Vm, v.bits());
+                    if ret_bits == JIT_EXCEPTION_BITS {
+                        let e = Value::from_bits(vm.pending_exception_bits);
+                        vm.pending_exception_bits = 0;
+                        err = Some(e);
+                        break;
                     }
-                }
+                    if ret_bits == crate::JIT_BAILOUT_BITS {
+                        bailed = Some(v);
+                        break;
+                    }
+                },
+                JitHofEntry::Cmp2(f2) => loop {
+                    let v = {
+                        let s = &vm.heap.sets[sid];
+                        if i < s.items_base {
+                            i = s.items_base;
+                        }
+                        let phys = i - s.items_base;
+                        if phys >= s.items.len() {
+                            break;
+                        }
+                        i = i.saturating_add(1);
+                        s.items[phys]
+                    };
+                    if v == Value::EMPTY {
+                        continue;
+                    }
+                    let ret_bits = f2(vm as *mut Vm, v.bits(), v.bits());
+                    if ret_bits == JIT_EXCEPTION_BITS {
+                        let e = Value::from_bits(vm.pending_exception_bits);
+                        vm.pending_exception_bits = 0;
+                        err = Some(e);
+                        break;
+                    }
+                    if ret_bits == crate::JIT_BAILOUT_BITS {
+                        bailed = Some(v);
+                        break;
+                    }
+                },
                 JitHofEntry::Generic(f) => {
                     let this_bits = this_arg.bits();
                     let mut call_args = [Value::UNDEFINED, Value::UNDEFINED, this];
-                    while i < vm.heap.sets[sid].items.len() {
-                        let v = vm.heap.sets[sid].items[i];
-                        i += 1;
+                    loop {
+                        let v = {
+                            let s = &vm.heap.sets[sid];
+                            if i < s.items_base {
+                                i = s.items_base;
+                            }
+                            let phys = i - s.items_base;
+                            if phys >= s.items.len() {
+                                break;
+                            }
+                            i = i.saturating_add(1);
+                            s.items[phys]
+                        };
                         if v == Value::EMPTY {
                             continue;
                         }
@@ -21935,9 +22047,19 @@ fn set_for_each(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value
         }
     }
 
-    while i < vm.heap.sets[sid].items.len() {
-        let v = vm.heap.sets[sid].items[i];
-        i += 1;
+    loop {
+        let v = {
+            let s = &vm.heap.sets[sid];
+            if i < s.items_base {
+                i = s.items_base;
+            }
+            let phys = i - s.items_base;
+            if phys >= s.items.len() {
+                break;
+            }
+            i = i.saturating_add(1);
+            s.items[phys]
+        };
         if v != Value::EMPTY {
             vm.call_value(cb, this_arg, &[v, v, this])?;
         }
@@ -22077,10 +22199,20 @@ fn set_intersection(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     let out_sid = vm.heap.objects[out_oid as usize].extra as usize;
     let this_size = vm.heap.sets[sid].live_count as f64;
     if this_size <= other_size {
-        let mut idx = 0usize;
-        while idx < vm.heap.sets[sid].items.len() {
-            let e = vm.heap.sets[sid].items[idx];
-            idx += 1;
+        let mut idx = vm.heap.sets[sid].items_base;
+        loop {
+            let e = {
+                let s = &vm.heap.sets[sid];
+                if idx < s.items_base {
+                    idx = s.items_base;
+                }
+                let phys = idx - s.items_base;
+                if phys >= s.items.len() {
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                s.items[phys]
+            };
             if e == Value::EMPTY {
                 continue;
             }
@@ -22108,10 +22240,20 @@ fn set_difference(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Val
     let out_sid = vm.heap.objects[out_oid as usize].extra as usize;
     let this_size = vm.heap.sets[sid].live_count as f64;
     if this_size <= other_size {
-        let mut idx = 0usize;
-        while idx < vm.heap.sets[out_sid].items.len() {
-            let e = vm.heap.sets[out_sid].items[idx];
-            idx += 1;
+        let mut idx = vm.heap.sets[out_sid].items_base;
+        loop {
+            let e = {
+                let s = &vm.heap.sets[out_sid];
+                if idx < s.items_base {
+                    idx = s.items_base;
+                }
+                let phys = idx - s.items_base;
+                if phys >= s.items.len() {
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                s.items[phys]
+            };
             if e == Value::EMPTY {
                 continue;
             }
@@ -22157,10 +22299,20 @@ fn set_is_subset_of(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, V
     if this_size > other_size {
         return Ok(Value::FALSE);
     }
-    let mut idx = 0usize;
-    while idx < vm.heap.sets[sid].items.len() {
-        let e = vm.heap.sets[sid].items[idx];
-        idx += 1;
+    let mut idx = vm.heap.sets[sid].items_base;
+    loop {
+        let e = {
+            let s = &vm.heap.sets[sid];
+            if idx < s.items_base {
+                idx = s.items_base;
+            }
+            let phys = idx - s.items_base;
+            if phys >= s.items.len() {
+                break;
+            }
+            idx = idx.saturating_add(1);
+            s.items[phys]
+        };
         if e == Value::EMPTY {
             continue;
         }
@@ -22196,10 +22348,20 @@ fn set_is_disjoint_from(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Valu
     let (other_size, has_fn, keys_fn) = get_set_record(vm, other)?;
     let this_size = vm.heap.sets[sid].live_count as f64;
     if this_size <= other_size {
-        let mut idx = 0usize;
-        while idx < vm.heap.sets[sid].items.len() {
-            let e = vm.heap.sets[sid].items[idx];
-            idx += 1;
+        let mut idx = vm.heap.sets[sid].items_base;
+        loop {
+            let e = {
+                let s = &vm.heap.sets[sid];
+                if idx < s.items_base {
+                    idx = s.items_base;
+                }
+                let phys = idx - s.items_base;
+                if phys >= s.items.len() {
+                    break;
+                }
+                idx = idx.saturating_add(1);
+                s.items[phys]
+            };
             if e == Value::EMPTY {
                 continue;
             }

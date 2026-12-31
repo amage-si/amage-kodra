@@ -20059,31 +20059,37 @@ impl Vm {
                 }
             }
             IterKind::Set(set_id) => {
-                let items = &self.heap.sets[set_id as usize].items;
-                let mut i = idx;
-                while i < items.len() && items[i] == Value::EMPTY {
-                    i += 1;
+                let s = &self.heap.sets[set_id as usize];
+                let base = s.items_base;
+                let items = &s.items;
+                let mut phys = idx.saturating_sub(base);
+                while phys < items.len() && items[phys] == Value::EMPTY {
+                    phys += 1;
                 }
-                if i < items.len() {
-                    let v = items[i];
-                    self.heap.iters[iter_id].index = i + 1;
+                if phys < items.len() {
+                    let v = items[phys];
+                    self.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     Ok((v, false))
                 } else {
+                    self.heap.iters[iter_id].kind = IterKind::Empty;
                     Ok((Value::UNDEFINED, true))
                 }
             }
             IterKind::Map(map_id) => {
-                let entries = &self.heap.maps[map_id as usize].entries;
-                let mut i = idx;
-                while i < entries.len() && entries[i].0 == Value::EMPTY {
-                    i += 1;
+                let m = &self.heap.maps[map_id as usize];
+                let base = m.entries_base;
+                let entries = &m.entries;
+                let mut phys = idx.saturating_sub(base);
+                while phys < entries.len() && entries[phys].0 == Value::EMPTY {
+                    phys += 1;
                 }
-                if i < entries.len() {
-                    let (k, v) = entries[i];
-                    self.heap.iters[iter_id].index = i + 1;
+                if phys < entries.len() {
+                    let (k, v) = entries[phys];
+                    self.heap.iters[iter_id].index = base.saturating_add(phys + 1);
                     let pair = self.heap.alloc_array_from_slice(&[k, v]);
                     Ok((Value::from_obj_id(pair), false))
                 } else {
+                    self.heap.iters[iter_id].kind = IterKind::Empty;
                     Ok((Value::UNDEFINED, true))
                 }
             }
@@ -25345,6 +25351,7 @@ impl Vm {
                 let saved = &ckpt.maps[i];
                 if !prefix_intact
                     || cur.live_count != saved.live_count
+                    || cur.entries_base != saved.entries_base
                     || cur.index.len() != saved.index.len()
                     || cur.entries != saved.entries
                 {
@@ -25364,6 +25371,7 @@ impl Vm {
                 let saved = &ckpt.sets[i];
                 if !prefix_intact
                     || cur.live_count != saved.live_count
+                    || cur.items_base != saved.items_base
                     || cur.index.len() != saved.index.len()
                     || cur.items != saved.items
                 {

@@ -1904,11 +1904,17 @@ pub struct BoundFnData {
 pub const SMALL_COLLECTION_LINEAR_LIMIT: usize = 16;
 
 /// Insertion-ordered JS `Map` backing store (using NaN-boxed `Value` key bits with `SameValueZero`).
+///
+/// `entries_base` is the cumulative logical offset of `entries[0]`, advanced whenever `clear()`
+/// (or empty compaction) truncates `entries`. Live iterators store logical indices `>= 0` and
+/// map to physical indices via `logical.saturating_sub(entries_base)`, retaining zero tombstones
+/// across repeated `clear()` calls while preserving exact ECMA-262 iteration semantics.
 #[derive(Debug, Clone, Default)]
 pub struct MapData {
     pub entries: Vec<(Value, Value)>,
     pub index: FxHashMap<u64, usize>,
     pub live_count: usize,
+    pub entries_base: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1916,6 +1922,7 @@ pub struct SetData {
     pub items: Vec<Value>,
     pub index: FxHashMap<u64, usize>,
     pub live_count: usize,
+    pub items_base: usize,
 }
 
 impl MapData {
@@ -6011,6 +6018,7 @@ impl Heap {
                 slot.entries.clear();
                 slot.index.clear();
                 slot.live_count = 0;
+                slot.entries_base = 0;
             } else {
                 let (before, after) = (self.maps[idx].backing_bytes(), data.backing_bytes());
                 self.maps[idx] = data;
@@ -6045,6 +6053,7 @@ impl Heap {
                 slot.items.clear();
                 slot.index.clear();
                 slot.live_count = 0;
+                slot.items_base = 0;
             } else {
                 let (before, after) = (self.sets[idx].backing_bytes(), data.backing_bytes());
                 self.sets[idx] = data;

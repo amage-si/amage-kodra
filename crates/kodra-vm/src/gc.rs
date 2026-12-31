@@ -3988,6 +3988,7 @@ impl Vm {
                 m.entries.clear();
                 m.index.clear();
                 m.live_count = 0;
+                m.entries_base = 0;
             } else {
                 *m = MapData::default();
             }
@@ -4004,6 +4005,7 @@ impl Vm {
                 s.items.clear();
                 s.index.clear();
                 s.live_count = 0;
+                s.items_base = 0;
             } else {
                 *s = SetData::default();
             }

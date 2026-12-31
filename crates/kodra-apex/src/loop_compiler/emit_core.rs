@@ -160,21 +160,33 @@
             return Value::EMPTY.bits();
         }
         let sid = obj.extra as usize;
-        let items = &vm.heap.sets[sid].items;
-        let mut idx = (unsafe { *word1_ptr } & STACK_ITER_INDEX_MASK) as usize;
-        while idx < items.len() {
-            let v = items[idx];
-            idx += 1;
+        let s = &vm.heap.sets[sid];
+        let base = s.items_base;
+        let items = &s.items;
+        let raw_idx = (unsafe { *word1_ptr } & STACK_ITER_INDEX_MASK) as usize;
+        let mut phys = raw_idx.saturating_sub(base);
+        while phys < items.len() {
+            let v = items[phys];
+            phys += 1;
             if v.bits() != Value::EMPTY.bits() {
+                let next_logical = base.saturating_add(phys) as u64;
+                if next_logical > STACK_ITER_INDEX_MASK {
+                    return Value::EMPTY.bits();
+                }
                 unsafe {
-                    *word1_ptr = STACK_ITER_TAG_SET | (idx as u64);
+                    *word1_ptr = STACK_ITER_TAG_SET | next_logical;
                     *done_out = Value::FALSE.bits();
                 }
                 return v.bits();
             }
         }
+        let end_logical = base.saturating_add(phys) as u64;
+        if end_logical <= STACK_ITER_INDEX_MASK {
+            unsafe {
+                *word1_ptr = STACK_ITER_TAG_SET | end_logical;
+            }
+        }
         unsafe {
-            *word1_ptr = STACK_ITER_TAG_SET | (idx as u64);
             *done_out = Value::TRUE.bits();
         }
         Value::UNDEFINED.bits()
@@ -191,6 +203,7 @@
         }
         let iter_oid = vm.heap.alloc_iter(IterKind::Set(obj.extra));
         let iid = unsafe { vm.heap.objects.get_unchecked(iter_oid as usize).extra as usize };
+        // `word1` carries the logical index matching `SetData::items_base` / `IterState::index`.
         unsafe {
             vm.heap.iters.get_unchecked_mut(iid).index = (word1 & STACK_ITER_INDEX_MASK) as usize;
         }
