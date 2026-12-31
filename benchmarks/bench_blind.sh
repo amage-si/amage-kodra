@@ -5,8 +5,8 @@ export LC_ALL=C
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-DEFAULT_NODE="/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node"
-DEFAULT_BUN="/home/ian/.local/opt/bench-runtimes/bun-linux-x64/bun"
+DEFAULT_NODE="${HOME:-}/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node"
+DEFAULT_BUN="${HOME:-}/.local/opt/bench-runtimes/bun-linux-x64/bun"
 
 KODRA_BIN="${KODRA_BIN:-$REPO_ROOT/target/release/kodra}"
 if [[ -z "${NODE_BIN:-}" ]]; then

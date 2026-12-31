@@ -881,7 +881,17 @@ fn microbench_superjson_style_derived_ctor_100k_interpreter_vs_baseline() {
 
 #[test]
 fn test262_subclass_suite_derived_ctors_unlocked_parity() {
-    let t262_root = PathBuf::from("/home/ian/.cache/kodra/test262");
+    let t262_root = std::env::var("TEST262_ROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache/kodra/test262"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".cache/kodra/test262"));
     let subclass_dir = t262_root.join("test/language/statements/class/subclass");
     if !subclass_dir.exists() {
         return;

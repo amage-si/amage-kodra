@@ -7362,7 +7362,7 @@ mod tests {
             };
             const sampleUser = {
                 name: "Ian",
-                email: "ian@amage.dev",
+                email: "user@example.com",
                 age: 29,
                 score: 98.5,
             };

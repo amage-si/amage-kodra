@@ -496,10 +496,20 @@ fn intl_gc_stress_keeps_deleted_global_formatters_alive() {
 
 #[test]
 fn intl_live_parity_against_node_v26() {
-    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
-    if !Path::new(NODE_BIN).exists() {
+    let node_bin = std::env::var("NODE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|h| format!("{h}/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node"))
+        })
+        .unwrap_or_default();
+    if node_bin.is_empty() || !Path::new(&node_bin).exists() {
         return;
     }
+    let node_bin = node_bin.as_str();
 
     let parity_script = r#"
 const dSummer = new Date("2026-07-15T18:30:45.123Z");
@@ -592,7 +602,7 @@ const res = {
     let kodra_out = eval_js(&format!("{parity_script}\nJSON.stringify(res);"));
 
     let node_script = format!("process.stdout.write((() => {{ {parity_script}\nreturn JSON.stringify(res); }})());");
-    let node_res = Command::new(NODE_BIN)
+    let node_res = Command::new(node_bin)
         .arg("-e")
         .arg(&node_script)
         .output()

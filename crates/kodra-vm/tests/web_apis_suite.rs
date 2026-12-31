@@ -48,6 +48,23 @@ fn eval_async(src: &str) -> String {
     vm.val_to_rust_string(res)
 }
 
+fn resolve_node_v26_bin() -> Option<String> {
+    let candidate = std::env::var("NODE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|h| format!("{h}/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node"))
+        })?;
+    if Path::new(&candidate).exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 #[test]
 fn startup_object_budget_stays_lean_and_lazy() {
     let vm = Vm::new();
@@ -140,7 +157,7 @@ fn url_and_url_search_params_whatwg_comprehensive() {
         const u6 = new URL("http://127.1:80/test");
         const u7 = new URL("https://münchen.de/straße");
         const u8 = new URL("file://localhost/tmp/my file.txt");
-        const u9 = new URL("mailto:ian@amage.dev");
+        const u9 = new URL("mailto:user@example.com");
         const u10 = new URL("wss://live.convex.cloud:443/ws");
         const u11 = new URL("custom://host:9000/p/../q?a=1#b");
 
@@ -237,7 +254,7 @@ fn url_and_url_search_params_whatwg_comprehensive() {
         r#""u6":"http://127.0.0.1/test","#,
         r#""u7":"https://xn--mnchen-3ya.de/stra%C3%9Fe","#,
         r#""u8":["null","file:///tmp/my%20file.txt"],"#,
-        r#""u9":["null","ian@amage.dev","mailto:ian@amage.dev"],"#,
+        r#""u9":["null","user@example.com","mailto:user@example.com"],"#,
         r#""u10":["wss://live.convex.cloud","wss://live.convex.cloud/ws"],"#,
         r#""u11":["null","host:9000","custom://host:9000/q?a=1#b"],"#,
         r#""sameRef":true,"#,
@@ -739,11 +756,10 @@ fn crypto_random_determinism_rng_seed_host_rng_and_validation() {
 
 #[test]
 fn differential_parity_against_node_v26() {
-    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
-    if !Path::new(NODE_BIN).exists() {
-        eprintln!("Skipping Node v26 differential test: {NODE_BIN} not found");
+    let Some(node_bin) = resolve_node_v26_bin() else {
+        eprintln!("Skipping Node v26 differential test: NODE_BIN not found");
         return;
-    }
+    };
 
     let body = r#"
         const enc = new TextEncoder();
@@ -860,7 +876,7 @@ fn differential_parity_against_node_v26() {
     let kodra_out = eval_async(body);
 
     let node_script = format!("(async () => {{ const r = await (async () => {{ {body} }})(); process.stdout.write(r); }})().catch(e => {{ console.error(e); process.exit(1); }});");
-    let output = Command::new(NODE_BIN)
+    let output = Command::new(&node_bin)
         .arg("-e")
         .arg(&node_script)
         .output()
@@ -1124,10 +1140,9 @@ fn subtle_crypto_aes_gcm_non96_iv_and_all_tag_lengths_node_v26_parity() {
     assert!(kodra_out.contains(r#""emptyIvErr":"OperationError""#));
     assert!(kodra_out.contains(r#""badTagLenErr":"OperationError""#));
 
-    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
-    if Path::new(NODE_BIN).exists() {
+    if let Some(node_bin) = resolve_node_v26_bin() {
         let node_script = format!("(async () => {{ const r = await (async () => {{ {body} }})(); process.stdout.write(r); }})().catch(e => {{ console.error(e); process.exit(1); }});");
-        let output = Command::new(NODE_BIN)
+        let output = Command::new(&node_bin)
             .arg("-e")
             .arg(&node_script)
             .output()
@@ -1281,10 +1296,9 @@ fn subtle_crypto_cbc_padding_ctr_wrap_and_ed25519_rfc8032_node_v26_parity() {
         "All RFC 8032 Ed25519 vectors must pass exactly: {kodra_out}"
     );
 
-    const NODE_BIN: &str = "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node";
-    if Path::new(NODE_BIN).exists() {
+    if let Some(node_bin) = resolve_node_v26_bin() {
         let node_script = format!("(async () => {{ const r = await (async () => {{ {body} }})(); process.stdout.write(r); }})().catch(e => {{ console.error(e); process.exit(1); }});");
-        let output = Command::new(NODE_BIN)
+        let output = Command::new(&node_bin)
             .arg("-e")
             .arg(&node_script)
             .output()

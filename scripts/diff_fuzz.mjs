@@ -18,7 +18,7 @@
  *   9. `numbers_jit`          — -0/NaN/Inf, i32::MIN traps, extreme shifts, ToInt32 (>2^53), Math.*, ** right-assoc, 301st-call type-deopt
  *  10. `regexp_json`          — RegExp (g/i/m/s/u/y/d, lookaround, named groups, matchAll/replace/split/lastIndex) & JSON stringify/parse
  *  11. `generators_iterators` — 3-level yield*, next/return/throw, try/finally, async function* + for await + Promise.all, Iterator helpers
- *  12. `convex_realworld`     — AmageJumpy/Convex hot workloads (previewOrderDraft, onlineSalesDrilldown, validatorEngine, catalogSearch, pipelines)
+ *  12. `convex_realworld`     — Convex hot workloads (order draft preview, sales drilldown, validator engine, catalog search, pipelines)
  *
  * Usage:
  *   node scripts/diff_fuzz.mjs [--seed=20261226] [--iters=500] [--modes=cold,auto,turbo]
@@ -198,9 +198,11 @@ const KNOWN_CLDR_GAPS = [
 // ---------------------------------------------------------------------------
 
 function detectDefaultNode() {
+  const home = process.env.HOME || os.homedir();
   const candidates = [
-    "/home/ian/.local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node",
-    "/home/ian/.local/opt/bench-runtimes/node",
+    process.env.NODE_BIN,
+    home ? path.join(home, ".local/opt/bench-runtimes/node-v26.15.0-linux-x64/bin/node") : null,
+    home ? path.join(home, ".local/opt/bench-runtimes/node") : null,
     process.execPath,
   ];
   for (const c of candidates) {

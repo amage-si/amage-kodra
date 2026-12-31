@@ -30,7 +30,7 @@ Honest evaluation of **`amage-kodra` v0.11.0 (100% Zero-Cranelift `ApexBackend` 
 
 ---
 
-## 1. Production VPS — AMD EPYC 32 vCPU (`amage-ci`, Ubuntu 24.04 Native)
+## 1. Production VPS — AMD EPYC 32 vCPU (Ubuntu 24.04 Native)
 
 ### Real-World External Libraries (`R1..R6`, median of 5 runs, `kodra 0.11.0` Zero-Cranelift vs Node `v26.15.0` & Bun `1.4.5`)
 

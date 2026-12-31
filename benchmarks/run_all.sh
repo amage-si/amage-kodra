@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/ian/Documents/amage/amage-kodra
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/.."
 for f in benchmarks/*.js; do
   echo "=== $f ==="
   printf "  node (V8):      "

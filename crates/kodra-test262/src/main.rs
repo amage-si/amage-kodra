@@ -7,7 +7,19 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-const DEFAULT_ROOT: &str = "/home/ian/.cache/kodra/test262";
+fn default_test262_root() -> PathBuf {
+    if let Ok(p) = env::var("TEST262_ROOT") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".cache/kodra/test262");
+        }
+    }
+    PathBuf::from(".cache/kodra/test262")
+}
 
 const CORE_SUITES: &[&str] = &[
     "language/types",
@@ -49,7 +61,7 @@ fn usage() -> ! {
          Usage:\n  \
          kodra-test262 [options]\n\n\
          Options:\n  \
-         --root <path>           Path to tc39/test262 checkout (default: {DEFAULT_ROOT})\n  \
+         --root <path>           Path to tc39/test262 checkout (default: $TEST262_ROOT or ~/.cache/kodra/test262)\n  \
          --suite <subpath>       Suite subpath (repeatable or comma-separated; 'core' or 'all'; default: core)\n  \
          --jit                   Enable 4-Tier Apex JIT (default)\n  \
          --no-jit                Run interpreter only (disable JIT)\n  \
@@ -71,7 +83,7 @@ fn parse_args() -> CliConfig {
         .unwrap_or(8);
 
     let mut cfg = CliConfig {
-        root: PathBuf::from(DEFAULT_ROOT),
+        root: default_test262_root(),
         suites: Vec::new(),
         use_jit: true,
         timeout_ms: 1500,

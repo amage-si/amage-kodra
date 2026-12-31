@@ -412,7 +412,7 @@ fn onda_d2_regexp_test_virtual_empty_array_zod_validator_and_gc_soundness() {
 
         const sampleOrder = {
             sku: "SKU-1042",
-            email: "ian@amage.dev",
+            email: "user@example.com",
             country: "BR",
             qty: 4,
         };
