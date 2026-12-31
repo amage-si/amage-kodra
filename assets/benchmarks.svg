@@ -1,135 +1,195 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="492" viewBox="0 0 920 492" role="img" aria-label="amage-kodra v0.12.0 4-Tier Turbo Zero-Cranelift Benchmark Summary vs V8 14.9, Node 26 LTS and Bun 1.4.5">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="544" viewBox="0 0 960 544" role="img" aria-label="amage-kodra v0.13.0 Benchmark and Production Telemetry Summary vs Node 26 LTS, Bun 1.4.5, and Convex C15 V8">
   <defs>
-    <linearGradient id="kodraGrad" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#FF2E4D"/>
       <stop offset="100%" stop-color="#FF7A18"/>
     </linearGradient>
-    <linearGradient id="geomeanGrad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#FF7A18"/>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B"/>
       <stop offset="100%" stop-color="#FBBF24"/>
     </linearGradient>
-    <linearGradient id="cliGrad" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="convexGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0EA5E9"/>
       <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
-    <linearGradient id="accentBar" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FF2E4D"/>
-      <stop offset="100%" stop-color="#FF7A18"/>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#238636"/>
+      <stop offset="100%" stop-color="#3FB950"/>
+    </linearGradient>
+    <linearGradient id="topGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF2E4D" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#FF7A18" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.75"/>
     </linearGradient>
   </defs>
 
-  <!-- Background Card -->
-  <rect x="1" y="1" width="918" height="490" rx="14" fill="#0D1117" stroke="#262C36" stroke-width="1.5"/>
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="958" height="542" rx="16" fill="#0D1117" stroke="#262C36" stroke-width="1.5"/>
+  <!-- Subtle Top Accent Hairline -->
+  <rect x="28" y="1" width="904" height="2.5" rx="1.25" fill="url(#topGlow)"/>
 
   <!-- Header -->
-  <rect x="28" y="24" width="4" height="44" rx="2" fill="url(#accentBar)"/>
-  <text x="44" y="44" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700">amage-kodra v0.12.0 — 4-Tier Turbo Zero-Cranelift Snapshot</text>
-  <text x="44" y="64" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Whole-Function CFG-SSA Tier-3 · PEA v6 DeoptMatPlan · HBT-64 GC · L2-TDM SSE2 Shapes · Double 20/20 Clean Sweep vs V8</text>
+  <!-- Embedded amage-kodra Viper Mark -->
+  <g transform="translate(28, 22) scale(0.082)">
+    <rect width="512" height="512" rx="112" fill="#0B0B0F" stroke="#262C36" stroke-width="14"/>
+    <path fill="#FF2E4D" d="M100 95 182 138V235L231 201 390 414H284L182 283V376L100 419Z"/>
+    <path fill="#FF7A18" fill-rule="evenodd" d="M100 333 263 94H342L439 160 417 201H382L360 242 353 201H298L249 251ZM274 125 310 169 348 157Z"/>
+  </g>
+
+  <text x="84" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <tspan fill="#F0F6FC" font-size="20" font-weight="700">amage-kodra v0.13.0</tspan>
+    <tspan fill="#6E7681" font-size="15" font-weight="400">  ·  </tspan>
+    <tspan fill="#C9D1D9" font-size="14.5" font-weight="600">Production-Hardened 4-Tier JS/TS Engine</tspan>
+  </text>
+  <text x="84" y="61" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">100% Zero-Cranelift · 14 Rust Crates · 1,509/1,509 Tests · Live on 14/14 Production Convex Databases</text>
 
   <!-- Right Header Pill -->
-  <rect x="748" y="28" width="144" height="28" rx="14" fill="#1B1F27" stroke="#FF2E4D" stroke-opacity="0.45"/>
-  <text x="820" y="46" text-anchor="middle" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">HIGHER IS FASTER</text>
+  <rect x="780" y="27" width="152" height="28" rx="14" fill="#161B22" stroke="#FF2E4D" stroke-opacity="0.5"/>
+  <text x="856" y="45" text-anchor="middle" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.4">AMD EPYC · v0.13.0</text>
 
-  <!-- Left Column: 4 KPI Cards -->
-  <!-- Card 1: Double 20/20 Clean Sweep -->
-  <rect x="28" y="92" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="114" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">DOUBLE 20/20 CLEAN SWEEP · 0% CL</text>
-  <text x="44" y="144" fill="#FF5A36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="800">2.31×</text>
-  <text x="128" y="138" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">VPS 20/20 · PC 20/20 V8</text>
-  <text x="128" y="155" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">1.61× Bun (16/20) · 1.91× PC</text>
+  <!-- Top KPI Strip (4 Equal Cards: w=214, gap=16) -->
+  <!-- KPI 1: Standalone vs V8 -->
+  <rect x="28" y="86" width="214" height="90" rx="11" fill="#141921" stroke="#262C36"/>
+  <rect x="40" y="86" width="190" height="2.5" rx="1.25" fill="url(#brandGrad)"/>
+  <text x="44" y="108" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.5">STANDALONE · VS NODE 26</text>
+  <text x="44" y="142" fill="#FF5A36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="800">1.90×</text>
+  <text x="128" y="139" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">18/20 wins</text>
+  <text x="44" y="163" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Core 2.61× (6/6) · TS cold 13.16×</text>
 
-  <!-- Card 2: Convex C15 -->
-  <rect x="28" y="180" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="202" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">CONVEX C15 · 50u (ZERO V8)</text>
-  <text x="44" y="232" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="800">2.66×</text>
-  <text x="128" y="226" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Turso 1,573 · PG17 1,386</text>
-  <text x="128" y="243" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">33/33 1u · 30/30 SHA · 0 V8</text>
+  <!-- KPI 2: Convex C15 -->
+  <rect x="258" y="86" width="214" height="90" rx="11" fill="#141921" stroke="#262C36"/>
+  <rect x="270" y="86" width="190" height="2.5" rx="1.25" fill="url(#convexGrad)"/>
+  <text x="274" y="108" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.5">CONVEX C15 · 100u (0 V8)</text>
+  <text x="274" y="142" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="27" font-weight="800">4.05×</text>
+  <text x="358" y="139" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">1,522 req/s</text>
+  <text x="274" y="163" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">1u 7.8ms (3.50×) · 200u 1,411/s</text>
 
-  <!-- Card 3: Real-World npm Libs -->
-  <rect x="28" y="268" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="290" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">REAL-WORLD NPM + STEADY (12/12)</text>
-  <text x="44" y="320" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="800">0.91×</text>
-  <text x="128" y="314" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">L1..6 PC vs V8 (0.70× all)</text>
-  <text x="128" y="331" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">0.74× Bun PC · L3 acorn 0.71×</text>
+  <!-- KPI 3: OBS-RSS-01 Memory -->
+  <rect x="488" y="86" width="214" height="90" rx="11" fill="#141921" stroke="#262C36"/>
+  <rect x="500" y="86" width="190" height="2.5" rx="1.25" fill="url(#greenGrad)"/>
+  <text x="504" y="108" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.5">OBS-RSS-01 · 48-VM RAM</text>
+  <text x="504" y="142" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="800">-58.5%</text>
+  <text x="604" y="139" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">-98% RWX</text>
+  <text x="504" y="163" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">2,040 → 846 MiB · 7.1× warm</text>
 
-  <!-- Card 4: Test262 -->
-  <rect x="28" y="356" width="268" height="76" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="44" y="378" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">TC39 TEST262 (AUTO + ALL +6 NEW)</text>
-  <text x="44" y="408" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="23" font-weight="800">98.02%</text>
-  <text x="140" y="402" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">38,138 / 38,909 (0 diff)</text>
-  <text x="140" y="419" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">830/830 tests · 105 Turbo</text>
+  <!-- KPI 4: Test262 & Hardening -->
+  <rect x="718" y="86" width="214" height="90" rx="11" fill="#141921" stroke="#262C36"/>
+  <rect x="730" y="86" width="190" height="2.5" rx="1.25" fill="url(#amberGrad)"/>
+  <text x="734" y="108" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.5">TC39 TEST262 · 0 DIFFS</text>
+  <text x="734" y="142" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="800">99.04%</text>
+  <text x="838" y="139" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">14 @ 100%</text>
+  <text x="734" y="163" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Core 98.98% · 1,509/1,509 tests</text>
 
-  <!-- Right Panel: Horizontal Speedup Bar Chart -->
-  <rect x="312" y="92" width="580" height="340" rx="10" fill="#161B22" stroke="#262C36"/>
-  <text x="330" y="114" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Speedup vs V8 (Node 26 LTS &amp; Convex C15 V8 14.9) — 100% Zero-Cranelift</text>
+  <!-- Lower Left Panel: Speedup vs V8 Bar Chart -->
+  <rect x="28" y="192" width="544" height="310" rx="11" fill="#141921" stroke="#262C36"/>
+  <text x="46" y="216" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Speedup vs V8 (Node 26 LTS &amp; Convex C15)</text>
+  <text x="554" y="216" text-anchor="end" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.5">HIGHER IS FASTER</text>
 
-  <!-- Scale: x0 = 496, 22px per 1.0x -> 1x=518, 2x=540, 4x=584, 6x=628, 8x=672, 10x=716, 12x=760 -->
-  <line x1="518" y1="126" x2="518" y2="404" stroke="#6E7681" stroke-width="1.2" stroke-dasharray="4 3"/>
-  <line x1="540" y1="126" x2="540" y2="404" stroke="#262C36" stroke-width="1"/>
-  <line x1="584" y1="126" x2="584" y2="404" stroke="#262C36" stroke-width="1"/>
-  <line x1="628" y1="126" x2="628" y2="404" stroke="#262C36" stroke-width="1"/>
-  <line x1="672" y1="126" x2="672" y2="404" stroke="#262C36" stroke-width="1"/>
-  <line x1="716" y1="126" x2="716" y2="404" stroke="#262C36" stroke-width="1"/>
-  <line x1="760" y1="126" x2="760" y2="404" stroke="#262C36" stroke-width="1"/>
+  <!-- Scale: x0 = 216, 16px per 1.0x -> 1x=232, 4x=280, 8x=344, 12x=408 -->
+  <line x1="232" y1="228" x2="232" y2="472" stroke="#6E7681" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <line x1="280" y1="228" x2="280" y2="472" stroke="#21262D" stroke-width="1"/>
+  <line x1="344" y1="228" x2="344" y2="472" stroke="#21262D" stroke-width="1"/>
+  <line x1="408" y1="228" x2="408" y2="472" stroke="#21262D" stroke-width="1"/>
 
   <!-- Axis Labels -->
-  <text x="518" y="420" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">1× V8</text>
-  <text x="584" y="420" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">4×</text>
-  <text x="628" y="420" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">6×</text>
-  <text x="672" y="420" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">8×</text>
-  <text x="716" y="420" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">10×</text>
-  <text x="760" y="420" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">12×</text>
+  <text x="232" y="489" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">1× V8</text>
+  <text x="280" y="489" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">4×</text>
+  <text x="344" y="489" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">8×</text>
+  <text x="408" y="489" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">12×</text>
 
-  <!-- VPS & CLI Zero-Cranelift Rows -->
-  <!-- Row 1: 03_sieve_primes VPS = 11.89x (261.6px) -->
-  <text x="486" y="144" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">VPS · Sieve Primes 200k (03)</text>
-  <rect x="496" y="131" width="261.6" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="764" y="144" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">11.89× (7.52× Bun)</text>
+  <!-- Row 1: Cold TS Startup = 13.16x (210.6px) -->
+  <text x="206" y="246" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Cold TS Startup (5.0 ms)</text>
+  <rect x="216" y="234" width="210.6" height="16" rx="4" fill="url(#brandGrad)"/>
+  <text x="434" y="246" fill="#FF7A18" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">13.16× · 3.11× Bun</text>
 
-  <!-- Row 2: L6 SubtleCrypto PC = 11.01x (242.2px) -->
-  <text x="486" y="172" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">L6 · SubtleCrypto JWT (54k)</text>
-  <rect x="496" y="159" width="242.2" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="745" y="172" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">11.01× (9.29× Bun)</text>
+  <!-- Row 2: Array.sort 30k = 9.58x (153.3px) -->
+  <text x="206" y="275" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Array.sort 30k Objects</text>
+  <rect x="216" y="263" width="153.3" height="16" rx="4" fill="url(#brandGrad)"/>
+  <text x="377" y="275" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">9.58× · 8.45× Bun</text>
 
-  <!-- Row 3: 15_array_sort VPS = 9.45x (207.9px) -->
-  <text x="486" y="200" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">VPS · Array.sort Objects (15)</text>
-  <rect x="496" y="187" width="207.9" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="711" y="200" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">9.45× (8.51× Bun)</text>
+  <!-- Row 3: L6 SubtleCrypto = 7.45x (119.2px) -->
+  <text x="206" y="304" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">L6 SubtleCrypto JWT (54k)</text>
+  <rect x="216" y="292" width="119.2" height="16" rx="4" fill="url(#brandGrad)"/>
+  <text x="343" y="304" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">7.45× · 5.10× Bun</text>
 
-  <!-- Row 4: 02_fib_recursive VPS = 4.78x (105.2px) -->
-  <text x="486" y="228" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">VPS · fib(36) SelfIntKernel (02)</text>
-  <rect x="496" y="215" width="105.2" height="16" rx="4" fill="url(#cliGrad)"/>
-  <text x="608" y="228" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">4.78× (3.29× Bun · 4.16× PC)</text>
+  <!-- Row 4: Sieve Primes 200k = 5.90x (94.4px) -->
+  <text x="206" y="333" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Sieve Primes 200k</text>
+  <rect x="216" y="321" width="94.4" height="16" rx="4" fill="url(#brandGrad)"/>
+  <text x="318" y="333" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">5.90× · 3.44× Bun</text>
 
-  <!-- Row 5: VPS Core 01..06 Geomean = 3.33x (73.3px) -->
-  <text x="486" y="256" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">VPS · Core 01..06 (6/6)</text>
-  <rect x="496" y="243" width="73.3" height="16" rx="4" fill="url(#cliGrad)"/>
-  <text x="576" y="256" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">3.33× (2.40× Bun · 2.44× PC)</text>
+  <!-- Row 5: fib(36) = 4.55x (72.8px) -->
+  <text x="206" y="362" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">fib(36) SelfIntKernel</text>
+  <rect x="216" y="350" width="72.8" height="16" rx="4" fill="url(#brandGrad)"/>
+  <text x="297" y="362" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">4.55× · 2.96× Bun</text>
 
-  <!-- Row 6: VPS Overall Geomean 20/20 = 2.31x (50.8px) -->
-  <text x="486" y="284" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">VPS · Overall 01..20 (20/20)</text>
-  <rect x="496" y="271" width="50.8" height="16" rx="4" fill="url(#geomeanGrad)"/>
-  <text x="554" y="284" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.31× (16/20 Bun 1.61× · PC 20/20)</text>
+  <!-- Row 6: Standalone 01..20 Geomean = 1.90x (30.4px) -->
+  <text x="206" y="391" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Standalone 01..20 Geo</text>
+  <rect x="216" y="379" width="30.4" height="16" rx="4" fill="url(#amberGrad)"/>
+  <text x="254" y="391" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">1.90× (18/20 V8 · 1.33× Bun)</text>
 
-  <!-- Divider -->
-  <line x1="330" y1="302" x2="874" y2="302" stroke="#262C36" stroke-width="1"/>
+  <!-- Section Divider -->
+  <line x1="46" y1="408" x2="554" y2="408" stroke="#262C36" stroke-width="1"/>
 
-  <!-- Convex C15 Full-Stack Highlights (v0.12.0 AC Clean) -->
-  <!-- Row 7: C15 50u Turso vs SQLite+V8 = 2.66x (58.5px) -->
-  <text x="486" y="325" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">C15 · 50u Turso + Kodra (#1)</text>
-  <rect x="496" y="312" width="58.5" height="16" rx="4" fill="url(#geomeanGrad)"/>
-  <text x="561" y="325" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.66× SQLite+V8 (1,573/s · 2.39× Turso)</text>
+  <!-- Row 7: C15 100u Throughput = 4.05x (64.8px) -->
+  <text x="206" y="431" text-anchor="end" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">C15 · 100u Throughput</text>
+  <rect x="216" y="419" width="64.8" height="16" rx="4" fill="url(#convexGrad)"/>
+  <text x="289" y="431" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">4.05× (1,522/s · -216 MiB vs V8)</text>
 
-  <!-- Row 8: C15 50u PG17 vs PG17+V8 = 2.20x (48.4px) -->
-  <text x="486" y="353" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · 50u Postgres 17 + Kodra</text>
-  <rect x="496" y="340" width="48.4" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="551" y="353" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.20× PG17+V8 (1,386/s · -60.6% p95)</text>
+  <!-- Row 8: C15 1u Geomean = 3.50x (56.0px) -->
+  <text x="206" y="460" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · 1u Geomean (11)</text>
+  <rect x="216" y="448" width="56.0" height="16" rx="4" fill="url(#convexGrad)"/>
+  <text x="280" y="460" fill="#79C0FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">3.50× (7.8ms vs 27.3ms · 0 V8)</text>
 
-  <!-- Row 9: C15 Warm 10q Tab SQLite = 2.24x (49.3px) -->
-  <text x="486" y="381" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">C15 · Warm 10q Tab / S4 (400p)</text>
-  <rect x="496" y="368" width="49.3" height="16" rx="4" fill="url(#kodraGrad)"/>
-  <text x="552" y="381" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">2.24× Tab (21.1ms) · S4 10.1ms (33/33)</text>
+  <!-- Lower Right Panel: Live Production RAM Drop -->
+  <rect x="588" y="192" width="344" height="310" rx="11" fill="#141921" stroke="#262C36"/>
+  <text x="606" y="216" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Live Production RAM Drop</text>
+  <text x="914" y="216" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.4">14/14 DBs · 0 ERRORS</text>
+
+  <!-- Legend -->
+  <rect x="606" y="229" width="10" height="6" rx="2" fill="#2B3442"/>
+  <text x="621" y="236" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">Before</text>
+  <rect x="668" y="229" width="10" height="6" rx="2" fill="url(#greenGrad)"/>
+  <text x="683" y="236" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10">Live c15-kodra-8 (OBS-RSS-01)</text>
+
+  <!-- DB 1: Loja do Mago PROD (3,075 -> 1,221 MiB, -60.3%, 122.3/308px) -->
+  <text x="606" y="261" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Loja do Mago PROD</text>
+  <text x="858" y="261" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">3,075 → 1,221 MiB</text>
+  <text x="914" y="261" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-60.3%</text>
+  <rect x="606" y="268" width="308" height="9" rx="4.5" fill="#232B38"/>
+  <rect x="606" y="268" width="122.3" height="9" rx="4.5" fill="url(#greenGrad)"/>
+
+  <!-- DB 2: operacao-db V8 -> Kodra (740 -> 231 MiB, -68.8%, 96.1/308px) -->
+  <text x="606" y="301" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">operacao-db (V8 → Kodra)</text>
+  <text x="858" y="301" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">740 → 231 MiB</text>
+  <text x="914" y="301" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-68.8%</text>
+  <rect x="606" y="308" width="308" height="9" rx="4.5" fill="#232B38"/>
+  <rect x="606" y="308" width="96.1" height="9" rx="4.5" fill="url(#greenGrad)"/>
+
+  <!-- DB 3: comercial PROD (1,109 -> 482 MiB, -56.5%, 133.9/308px) -->
+  <text x="606" y="341" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">comercial (30 GB)</text>
+  <text x="858" y="341" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">1,109 → 482 MiB</text>
+  <text x="914" y="341" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-56.5%</text>
+  <rect x="606" y="348" width="308" height="9" rx="4.5" fill="#232B38"/>
+  <rect x="606" y="348" width="133.9" height="9" rx="4.5" fill="url(#greenGrad)"/>
+
+  <!-- DB 4: Prime PROD (579 -> 206 MiB, -64.4%, 109.6/308px) -->
+  <text x="606" y="381" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Prime PROD</text>
+  <text x="858" y="381" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">579 → 206 MiB</text>
+  <text x="914" y="381" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-64.4%</text>
+  <rect x="606" y="388" width="308" height="9" rx="4.5" fill="#232B38"/>
+  <rect x="606" y="388" width="109.6" height="9" rx="4.5" fill="url(#greenGrad)"/>
+
+  <!-- DB 5: home-disney PROD (317 -> 35 MiB, -89.1%, 34.0/308px) -->
+  <text x="606" y="421" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">home-disney PROD</text>
+  <text x="858" y="421" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">317 → 35 MiB</text>
+  <text x="914" y="421" text-anchor="end" fill="#3FB950" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-89.1%</text>
+  <rect x="606" y="428" width="308" height="9" rx="4.5" fill="#232B38"/>
+  <rect x="606" y="428" width="34.0" height="9" rx="4.5" fill="url(#greenGrad)"/>
+
+  <!-- Bottom Callout Pill -->
+  <rect x="606" y="456" width="308" height="30" rx="7" fill="#101D16" stroke="#2EA043" stroke-opacity="0.45"/>
+  <text x="760" y="475" text-anchor="middle" fill="#7EE787" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">1-VM L100: 586 MiB (&lt; V8 620 MiB) · 0 V8 Fallbacks</text>
 
   <!-- Footer -->
-  <text x="28" y="468" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">15 Rust crates (~370k LOC · 28k kodra-turbo) · 0% Cranelift default · 13.11× cold TS · 830/830 tests · 0 warnings · Apache-2.0</text>
+  <text x="28" y="525" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8">amage-si/amage-kodra · Node v26.15.0 LTS &amp; Bun 1.4.5 · R+L 0.81× V8 (12/12) · 39/39 Bundles · 105/105 JIT Torture · 0 Warnings · Apache-2.0</text>
 </svg>
