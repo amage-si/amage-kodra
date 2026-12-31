@@ -10,42 +10,51 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v0.13.0-FF2E4D?style=flat-square" alt="v0.13.0" />
+  <img src="https://img.shields.io/badge/release-v0.13.1-FF2E4D?style=flat-square" alt="v0.13.1" />
   <img src="https://img.shields.io/badge/Test262-99.04%25%20(31%20ES%20suites)-2EA043?style=flat-square" alt="Test262 99.04%" />
   <img src="https://img.shields.io/badge/tests-1%2C509%20passed%20%C2%B7%200%20warnings-0EA5E9?style=flat-square" alt="1,509 tests" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-3B82F6?style=flat-square" alt="Apache-2.0" />
 </p>
 
 <p align="center">
-  <a href="#benchmarks">Benchmarks</a> &middot;
-  <a href="#convex-c15--production-fleet">Convex C15 &amp; Production</a> &middot;
+  <a href="#benchmarks-v0130-baseline">Benchmarks</a> &middot;
+  <a href="#convex-c15--production-fleet-v0130-baseline">Convex C15 &amp; Production</a> &middot;
   <a href="#hardening--standards">Hardening &amp; Test262</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
   <a href="#architecture">Architecture</a> &middot;
-  <a href="benchmarks/RESULTS_V013.md">Full v0.13 Report</a>
+  <a href="benchmarks/RESULTS_V013.md">Full v0.13.0 Report</a>
 </p>
 
 <br/>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="amage-kodra v0.13.0 benchmark and production telemetry summary" width="940" />
+  <img src="assets/benchmarks.svg" alt="amage-kodra v0.13.0 baseline benchmark and telemetry summary" width="940" />
 </p>
 
 ---
 
-## Highlights in `v0.13.0`
+## What's New in `v0.13.1`
 
-- **100% Pure 4-Tier Zero-Cranelift Engine:** 14 Rust crates (`0` Cranelift deps, `1,509/1,509` workspace tests, `0` warnings) spanning Interpreter → Tier-1 Baseline (`kodra-baseline`) → Tier-2 Apex (`kodra-apex`) → Tier-3 Whole-Function CFG-SSA (`kodra-turbo` + PEA v6) over our zero-dep x86-64 emitter (`kodra-x64`).
-- **Standalone Performance (`amage-ci`, AMD EPYC):** **`1.90×` geomean vs Node 26 LTS** across `01..20` (`18/20` wins · Core `6/6` at **`2.61×`**), **`13.16×`** faster native TS cold startup (`5.00 ms`), and **`+24%`** gain on unmodified real-world npm + steady-state suites (`R1..R6 + L1..L6` at **`0.81×` V8 / `0.80×` Bun**, `12/12` parity).
-- **Production Hardening ("Avião"):** TC39 Test262 jumped to **`99.04%`** across 31 ES suites (**`98.98%`** Core 18, **14 suites at `100%`**, `0` crashes, `0` JIT divergences), `105/105` adversarial JIT torture, `0/27` compiler audit findings, `39/39` real-world bundles (`stripe`, `ai-sdk`, `better-auth`, `jose`, `@convex-dev/auth`, `node-forge`, `handlebars`, `zod`, `pdf-lib`), full constant-time WebCrypto (`RSA`/`ECDSA`/`ECDH`/`Ed25519`/`X25519`/`AES-KW`) and WinterCG (`EventTarget`/`FormData`/Streams/`Intl.Segmenter`).
-- **`OBS-RSS-01` Memory Architecture:** Immutable `Arc<ChunkCode>`/`Arc<SourceFile>` sharing, `FrozenInterner`, `PackedObjects`, `MADV_NOHUGEPAGE` on RWX slabs, `CompiledModuleCache`, and compact `RequestCheckpoint` cut 48-VM RSS by **`-58.5%`** (`2,040 → 846 MiB`), RWX memory by **`-98.1%`** (`98.0 → 1.88 MiB`), and warm startup by **`7.08×`** — with a single VM running below V8 (`586 vs 620 MiB`).
-- **Convex C15 & Live Production Fleet (`c15-kodra-8`):** **`1,522 req/s`** at 100u (**`4.05×` V8**, `-216 MiB` RAM vs V8), **`1,411 req/s`** at 200u, **`7.8 ms`** 1u geomean (**`3.50×` V8**), `0` V8 fallbacks, running live across **`14 / 14` production and dev databases** with **`0` errors** and **`-56%` to `-89%`** RAM drops.
+- **ECMA-262 Correctness & Multi-Tier Parity Patch:**
+  - Fixed `JSON.stringify` own-key ordering (integer indices ascending before string keys per `OrdinaryOwnPropertyKeys`) and **sparse array / inherited element lookup** (e.g., `Array.prototype[0]` when no replacer is provided).
+  - Fixed live `Map`/`Set` iterators and `forEach` semantics after `.clear()` followed by re-insertion.
+  - Fixed UTF-16 / WTF-16 string spread parity (surrogate pairs, lone surrogates, and noncharacter `U+FDD0`) across Interpreter, Baseline, Apex, and Turbo tiers.
+  - Added the reproducible zero-dependency differential suite [`benchmarks/convex_invariants.mjs`](benchmarks/convex_invariants.mjs) against live Node V8.
+  - Cleaned hardcoded local paths and anonymized private deployment/host identifiers in public repository files (license remains **Apache-2.0**).
+
+### `v0.13.0` Baseline Highlights *(Historical — 2026-12-30)*
+
+- **100% Pure 4-Tier Zero-Cranelift Engine:** 14 Rust crates (`0` Cranelift deps, `1,509/1,509` workspace tests at `v0.13.0`, `0` warnings) spanning Interpreter → Tier-1 Baseline (`kodra-baseline`) → Tier-2 Apex (`kodra-apex`) → Tier-3 Whole-Function CFG-SSA (`kodra-turbo` + PEA v6) over our zero-dep x86-64 emitter (`kodra-x64`).
+- **Standalone Performance (`v0.13.0` on 32-vCPU AMD EPYC Linux):** **`1.90×` geomean vs Node 26 LTS** across `01..20` (`18/20` wins · Core `6/6` at **`2.61×`**), **`13.16×`** faster native TS cold startup (`5.00 ms`), and **`+24%`** gain on unmodified real-world npm + steady-state suites (`R1..R6 + L1..L6` at **`0.81×` V8 / `0.80×` Bun**, `12/12` parity).
+- **Production Hardening (`v0.13.0`):** TC39 Test262 reached **`99.04%`** across 31 ES suites (**`98.98%`** Core 18, **14 suites at `100%`**, `0` crashes, `0` JIT divergences), `105/105` adversarial JIT torture, `0/27` compiler audit findings, `39/39` real-world bundles (`stripe`, `ai-sdk`, `better-auth`, `jose`, `@convex-dev/auth`, `node-forge`, `handlebars`, `zod`, `pdf-lib`), full constant-time WebCrypto (`RSA`/`ECDSA`/`ECDH`/`Ed25519`/`X25519`/`AES-KW`) and WinterCG (`EventTarget`/`FormData`/Streams/`Intl.Segmenter`).
+- **`OBS-RSS-01` Memory Architecture (`v0.13.0`):** Immutable `Arc<ChunkCode>`/`Arc<SourceFile>` sharing, `FrozenInterner`, `PackedObjects`, `MADV_NOHUGEPAGE` on RWX slabs, `CompiledModuleCache`, and compact `RequestCheckpoint` cut 48-VM RSS by **`-58.5%`** (`2,040 → 846 MiB`), RWX memory by **`-98.1%`** (`98.0 → 1.88 MiB`), and warm startup by **`7.08×`** — with a single VM running below V8 (`586 vs 620 MiB`).
+- **Convex C15 & Production Fleet (`v0.13.0` Baseline):** **`1,522 req/s`** at 100u (**`4.05×` V8**, `-216 MiB` RAM vs V8), **`1,411 req/s`** at 200u, **`7.8 ms`** 1u geomean (**`3.50×` V8**), `0` V8 fallbacks, and **`-56%` to `-89%`** RAM drops measured across **`14 / 14`** databases on the `v0.13.0` baseline (`0` errors).
 
 ---
 
-## Benchmarks
+## Benchmarks (`v0.13.0` Baseline)
 
-Freshly measured on idle **`amage-ci`** (`AMD EPYC`, 32 vCPU, `Linux 7.0.14`) against **Node.js `v26.15.0` Active LTS (V8)** and **Bun `1.4.5` (JSC)** with **100% bit-for-bit checksum parity**. See full per-workload tables, blind suite details, and methodology in [**`benchmarks/RESULTS_V013.md`**](benchmarks/RESULTS_V013.md).
+Measured on an idle **32-vCPU AMD EPYC Linux host** (`Linux 7.0.14`, `v0.13.0` benchmark baseline) against **Node.js `v26.15.0` Active LTS (V8)** and **Bun `1.4.5` (JSC)** with **100% bit-for-bit checksum parity**. See full per-workload tables, blind suite details, and methodology in [**`benchmarks/RESULTS_V013.md`**](benchmarks/RESULTS_V013.md).
 
 | Suite | Scope | Parity | Kodra v0.13.0 vs Node 26 (V8) | vs Bun 1.4.5 (JSC) | Standout Results |
 |---|---|:---:|---:|---:|---|
@@ -59,11 +68,11 @@ Freshly measured on idle **`amage-ci`** (`AMD EPYC`, 32 vCPU, `Linux 7.0.14`) ag
 
 ---
 
-## Convex C15 & Production Fleet
+## Convex C15 & Production Fleet (`v0.13.0` Baseline)
 
-Embedded inside self-hosted Convex C15 (`c15-kodra-8`, Turso + Fresh LLVM IR PGO, `0` V8 isolates loaded, `10/10` SHA-256 parity):
+Measured on the `v0.13.0` baseline embedded inside self-hosted Convex C15 (Turso + Fresh LLVM IR PGO, `0` V8 isolates loaded, `10/10` SHA-256 parity):
 
-| Benchmark (12k-SKU Full-Stack Matrix) | Turso + V8 | **Turso + Kodra (`c15-kodra-8`)** | Gain vs V8 |
+| Benchmark (12k-SKU Full-Stack Matrix) | Turso + V8 | **Turso + Kodra (`v0.13.0`)** | Gain vs V8 |
 |---|---:|---:|---:|
 | **Cold 10-Query Tab** | 148.9 ms | **94.3 ms** | **`1.58×` faster** |
 | **1-User Geomean (`S1..S11`)** | 27.3 ms | **7.8 ms** | **`3.50×` faster** (`11/11` wins) |
@@ -73,18 +82,18 @@ Embedded inside self-hosted Convex C15 (`c15-kodra-8`, Turso + Fresh LLVM IR PGO
 | **200 Concurrent Users Stress** (`req/s` · RSS) | — | **1,411/s · 2,073 MiB** | `0` V8 fallbacks |
 | **Realworld Gate (`--scale=full`, `5/5` SHA-256)** | 902.1 ms | **318.6 ms** | **`2.83×` faster** |
 
-### `OBS-RSS-01` & Live Production Databases (`14 / 14` DBs · `0` Errors)
+### `OBS-RSS-01` & Production Database Telemetry (`v0.13.0` Baseline · `14 / 14` DBs · `0` Errors)
 
-| Workload / Live Production Deployment | Before | **`c15-kodra-8` (`v0.13.0`)** | Delta |
+| Workload / Production Deployment Profile | Before | **Kodra (`v0.13.0`)** | Delta |
 |---|---:|---:|---:|
-| **`operacao-db` `L100` (48 cached VMs benchmark)** | 2,040 MiB *(98 MiB RWX)* | **846 MiB** *(1.88 MiB RWX)* | **`-58.5%` RSS · `-98.1%` RWX · `7.08×` warm** |
-| **`Loja do Mago PROD`** (`35 GB` physical) | 3,075 MiB | **1,221 MiB** | **`-60.3%`** (`0` errors) |
-| **`operacao-db` PROD** (`116` modules, V8 → Kodra) | 740 MiB *(V8)* | **231 MiB** | **`-68.8%`** (`0` V8 fallbacks) |
-| **`comercial` PROD** (`30 GB`, `2.23M` docs + `Triggers`) | 1,109 MiB | **482 MiB** | **`-56.5%`** (`0` errors) |
-| **`Prime` PROD** (`21 GB` blobs) | 579 MiB | **206 MiB** | **`-64.4%`** (`0` errors) |
-| **`home-disney` PROD** | 317 MiB | **35 MiB** | **`-89.1%`** (`0` errors) |
+| **116-Module ERP `L100` (48 cached VMs benchmark)** | 2,040 MiB *(98 MiB RWX)* | **846 MiB** *(1.88 MiB RWX)* | **`-58.5%` RSS · `-98.1%` RWX · `7.08×` warm** |
+| **E-Commerce PROD** (`35 GB` physical) | 3,075 MiB | **1,221 MiB** | **`-60.3%`** (`0` errors) |
+| **116-Module ERP PROD** (V8 → Kodra) | 740 MiB *(V8)* | **231 MiB** | **`-68.8%`** (`0` V8 fallbacks) |
+| **Commercial ERP PROD** (`30 GB`, `2.23M` docs + `Triggers`) | 1,109 MiB | **482 MiB** | **`-56.5%`** (`0` errors) |
+| **Media & Blobs PROD** (`21 GB` blobs) | 579 MiB | **206 MiB** | **`-64.4%`** (`0` errors) |
+| **Retail App PROD** | 317 MiB | **35 MiB** | **`-89.1%`** (`0` errors) |
 
-*Full 14-database production fleet breakdown and E2E crash/durability gates in [`benchmarks/RESULTS_V013.md`](benchmarks/RESULTS_V013.md).*
+*Full 14-database `v0.13.0` baseline breakdown and E2E crash/durability gates in [`benchmarks/RESULTS_V013.md`](benchmarks/RESULTS_V013.md).*
 
 ---
 
@@ -143,11 +152,13 @@ A 14-crate pure-Rust workspace (~340k src / 434k total LOC, `0` circular depende
 ## Reproducing & Documentation
 
 ```bash
-cargo nextest run --release --workspace        # 1,509 / 1,509 workspace tests
-./benchmarks/bench_report.sh --no-interp       # 01..20 + cold JS/TS startup vs Node & Bun
-./benchmarks/bench_realworld.sh --strict-parity # R1..R6 npm libs + L1..L6 steady-state
-./benchmarks/bench_blind.sh --strict-parity    # B1..B6 blind npm libraries
-./target/release/kodra-test262                 # Official TC39 Test262 (Core 18)
+cargo nextest run --release --workspace                        # Full workspace test suite
+node benchmarks/convex_invariants.mjs --edge                   # Differential edge invariants vs Node
+node benchmarks/convex_invariants.mjs --seed=20261231 --rows=384 # Multi-tier differential matrix
+./benchmarks/bench_report.sh --no-interp                       # 01..20 + cold JS/TS startup vs Node & Bun
+./benchmarks/bench_realworld.sh --strict-parity                # R1..R6 npm libs + L1..L6 steady-state
+./benchmarks/bench_blind.sh --strict-parity                    # B1..B6 blind npm libraries
+./target/release/kodra-test262                                 # Official TC39 Test262 (Core 18)
 ```
 
 - **Full Benchmark & Production Reports:** [**`v0.13.0`**](benchmarks/RESULTS_V013.md) · [`v0.12.0`](benchmarks/RESULTS_V012.md) · [`v0.11.0`](benchmarks/RESULTS_V011.md) · [`v0.10.0`](benchmarks/RESULTS_V010.md)
