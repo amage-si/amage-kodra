@@ -2160,9 +2160,20 @@ impl<'a> FastCheckCtx<'a> {
         if shape.lookup(self.to_json_atom).is_some() {
             return false;
         }
+        let mut seen_non_index = false;
+        let mut prev_index: Option<u32> = None;
         for &atom in shape.prop_order.iter() {
-            if self.interner.resolve(atom).starts_with('\x01') {
+            let k = self.interner.resolve(atom);
+            if k.starts_with('\x01') {
                 return false;
+            }
+            if let Some(idx) = crate::vm::parse_canonical_array_index(k) {
+                if seen_non_index || prev_index.is_some_and(|p| idx <= p) {
+                    return false;
+                }
+                prev_index = Some(idx);
+            } else {
+                seen_non_index = true;
             }
         }
         unsafe { *self.clean_shapes.get_unchecked_mut(slot) = shape_id };
@@ -2414,9 +2425,15 @@ fn write_json_obj_checked(
                 out.extend_from_slice(b"[]");
                 return Ok(());
             }
+            if arr[0] == Value::EMPTY {
+                return Err(JsonStringifyFastErr::Fallback);
+            }
             out.push(b'[');
             write_json_value_checked(arr[0], heap, interner, keys, ctx, out, depth + 1)?;
             for (idx, &elem) in arr[1..].iter().enumerate() {
+                if elem == Value::EMPTY {
+                    return Err(JsonStringifyFastErr::Fallback);
+                }
                 if (idx & 255) == 255 && out.len() > ctx.out_limit {
                     return Err(JsonStringifyFastErr::Circular(stringify_limit_err_msg(
                         heap,
@@ -2845,37 +2862,59 @@ fn write_json_obj(
                 out.extend_from_slice(b"{}");
                 return Ok(());
             }
-            out.push(b'{');
-            let mut first = true;
-            let inline_n = n.min(INLINE_SLOTS);
-            for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+            // Check ECMA-262 `[[OwnPropertyKeys]]` order: canonical array indices `0..=4294967294`
+            // ascending first, then other string keys in insertion order.
+            let mut needs_reorder = false;
+            let mut seen_non_index = false;
+            let mut prev_index: Option<u32> = None;
+            for (slot_idx, &atom) in prop_order.iter().enumerate() {
                 if !shape.is_enumerable(slot_idx as u16) {
                     continue;
                 }
-                let v = obj.inline_slots[slot_idx];
-                write_json_object_prop(
-                    atom,
-                    v,
-                    heap,
-                    interner,
-                    keys,
-                    out,
-                    depth,
-                    &mut first,
-                    out_limit,
-                    is_heap_oom,
-                )?;
+                let k = interner.resolve(atom);
+                if let Some(idx) = crate::vm::parse_canonical_array_index(k) {
+                    if seen_non_index || prev_index.is_some_and(|p| idx <= p) {
+                        needs_reorder = true;
+                        break;
+                    }
+                    prev_index = Some(idx);
+                } else {
+                    seen_non_index = true;
+                }
             }
-            if n > INLINE_SLOTS {
-                let ov = &heap.overflow_slots[obj.overflow as usize];
-                for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
-                    if !shape.is_enumerable((INLINE_SLOTS + ov_idx) as u16) {
+            out.push(b'{');
+            let mut first = true;
+            if needs_reorder {
+                let mut indices: Vec<(u32, usize, Atom)> = Vec::new();
+                let mut strings: Vec<(usize, Atom)> = Vec::with_capacity(n);
+                for (slot_idx, &atom) in prop_order.iter().enumerate() {
+                    if !shape.is_enumerable(slot_idx as u16) {
                         continue;
                     }
-                    if (ov_idx & 63) == 63 && out.len() > out_limit {
+                    let k = interner.resolve(atom);
+                    if let Some(idx) = crate::vm::parse_canonical_array_index(k) {
+                        indices.push((idx, slot_idx, atom));
+                    } else {
+                        strings.push((slot_idx, atom));
+                    }
+                }
+                if indices.len() > 1 {
+                    indices.sort_unstable_by_key(|&(idx, _, _)| idx);
+                }
+                let ov = if n > INLINE_SLOTS {
+                    Some(&heap.overflow_slots[obj.overflow as usize])
+                } else {
+                    None
+                };
+                for (ord_idx, (_, slot_idx, atom)) in indices.into_iter().enumerate() {
+                    if (ord_idx & 63) == 63 && out.len() > out_limit {
                         return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
                     }
-                    let v = ov[ov_idx];
+                    let v = if slot_idx < INLINE_SLOTS {
+                        obj.inline_slots[slot_idx]
+                    } else {
+                        ov.unwrap()[slot_idx - INLINE_SLOTS]
+                    };
                     write_json_object_prop(
                         atom,
                         v,
@@ -2888,6 +2927,72 @@ fn write_json_obj(
                         out_limit,
                         is_heap_oom,
                     )?;
+                }
+                for (ord_idx, (slot_idx, atom)) in strings.into_iter().enumerate() {
+                    if (ord_idx & 63) == 63 && out.len() > out_limit {
+                        return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+                    }
+                    let v = if slot_idx < INLINE_SLOTS {
+                        obj.inline_slots[slot_idx]
+                    } else {
+                        ov.unwrap()[slot_idx - INLINE_SLOTS]
+                    };
+                    write_json_object_prop(
+                        atom,
+                        v,
+                        heap,
+                        interner,
+                        keys,
+                        out,
+                        depth,
+                        &mut first,
+                        out_limit,
+                        is_heap_oom,
+                    )?;
+                }
+            } else {
+                let inline_n = n.min(INLINE_SLOTS);
+                for (slot_idx, &atom) in prop_order[..inline_n].iter().enumerate() {
+                    if !shape.is_enumerable(slot_idx as u16) {
+                        continue;
+                    }
+                    let v = obj.inline_slots[slot_idx];
+                    write_json_object_prop(
+                        atom,
+                        v,
+                        heap,
+                        interner,
+                        keys,
+                        out,
+                        depth,
+                        &mut first,
+                        out_limit,
+                        is_heap_oom,
+                    )?;
+                }
+                if n > INLINE_SLOTS {
+                    let ov = &heap.overflow_slots[obj.overflow as usize];
+                    for (ov_idx, &atom) in prop_order[INLINE_SLOTS..].iter().enumerate() {
+                        if !shape.is_enumerable((INLINE_SLOTS + ov_idx) as u16) {
+                            continue;
+                        }
+                        if (ov_idx & 63) == 63 && out.len() > out_limit {
+                            return Err(stringify_limit_err_msg(heap, out.len(), is_heap_oom));
+                        }
+                        let v = ov[ov_idx];
+                        write_json_object_prop(
+                            atom,
+                            v,
+                            heap,
+                            interner,
+                            keys,
+                            out,
+                            depth,
+                            &mut first,
+                            out_limit,
+                            is_heap_oom,
+                        )?;
+                    }
                 }
             }
             out.push(b'}');
