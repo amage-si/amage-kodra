@@ -134,6 +134,11 @@ impl SharedTurboPool {
         found
     }
 
+    #[inline]
+    pub fn compiles_count(&self) -> usize {
+        self.stats.compiles.load(Ordering::Relaxed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn insert_or_get(
         &self,
@@ -429,7 +434,8 @@ impl TurboEngine {
                 let cidx = cidx_u32 as usize;
                 if cidx >= vm.program.chunks.len()
                     || vm.is_request_chunk(cidx)
-                    || vm.has_jit_entry(cidx)
+                    || vm.jit_tier(cidx) >= kodra_vm::JIT_TIER_TURBO
+                    || self.compiled.contains_key(&cidx)
                 {
                     continue;
                 }

@@ -49,6 +49,7 @@ struct Slab {
 /// Bump-allocating executable code buffer backed by `mmap` slabs.
 pub struct ExecMem {
     slabs: Vec<Slab>,
+    initial_slab_bytes: usize,
     max_bytes: usize,
 }
 
@@ -70,8 +71,18 @@ impl ExecMem {
 
     /// Create an `ExecMem` allocator with a custom hard byte cap (rounded down to page multiples).
     pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_progressive_slabs(SLAB_SIZE, max_bytes)
+    }
+
+    /// Create an `ExecMem` allocator whose first slab starts at `initial_slab_bytes` (aligned to
+    /// `PAGE_SIZE`, capped at `SLAB_SIZE`) and grows progressively (`4x` per slab up to `SLAB_SIZE`)
+    /// up to `max_bytes`. Ideal for private per-VM fallback allocators when a shared pool handles
+    /// normal code emission so rare trampolines map 64 KiB instead of 2 MiB per VM.
+    pub fn with_progressive_slabs(initial_slab_bytes: usize, max_bytes: usize) -> Self {
+        let init = align_up(initial_slab_bytes.max(PAGE_SIZE), PAGE_SIZE).min(SLAB_SIZE);
         Self {
             slabs: Vec::new(),
+            initial_slab_bytes: init,
             max_bytes,
         }
     }
@@ -129,7 +140,13 @@ impl ExecMem {
                 self.max_bytes
             ));
         }
-        let slab_len = SLAB_SIZE.min(remaining_pages).max(min_slab);
+        let target_slab = match self.slabs.len() {
+            0 => self.initial_slab_bytes,
+            1 => self.initial_slab_bytes.saturating_mul(4).min(SLAB_SIZE),
+            2 => self.initial_slab_bytes.saturating_mul(16).min(SLAB_SIZE),
+            _ => SLAB_SIZE,
+        };
+        let slab_len = target_slab.min(remaining_pages).max(min_slab);
         let mapped = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -203,5 +220,17 @@ mod tests {
         // Next allocation must fail cleanly with Err rather than panicking or growing unbounded.
         let err = mem.emit_code(&chunk).expect_err("cap must reject overflow");
         assert!(err.contains("cap exceeded"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn exec_mem_progressive_slabs_start_small_and_grow() {
+        let mut mem = ExecMem::with_progressive_slabs(64 * 1024, MAX_EXEC_MEM_BYTES);
+        let tiny = [0xC3u8; 64];
+        assert!(mem.emit_code(&tiny).is_ok());
+        assert_eq!(mem.mapped_bytes(), 64 * 1024);
+        // Overflow first 64 KiB slab -> second slab maps 256 KiB (total 320 KiB).
+        let big = vec![0x90u8; 64 * 1024];
+        assert!(mem.emit_code(&big).is_ok());
+        assert_eq!(mem.mapped_bytes(), (64 + 256) * 1024);
     }
 }

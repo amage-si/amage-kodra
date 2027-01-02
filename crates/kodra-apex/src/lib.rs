@@ -127,6 +127,19 @@ impl SharedJitCodePool {
             used_exec_bytes,
         }
     }
+
+    /// Monotonic publication counter across all 3 tiers (`3` relaxed atomic loads, ~2 ns).
+    /// Used by pooled VMs to skip redundant re-hydration passes in O(1) when unchanged.
+    #[inline]
+    pub fn generation(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.baseline
+            .stats
+            .compiles
+            .load(Relaxed)
+            .wrapping_add(self.loop_pool.compiles_count())
+            .wrapping_add(self.turbo.compiles_count())
+    }
 }
 
 /// Telemetry for observability & head-to-head benchmarking.
@@ -217,7 +230,10 @@ impl ApexEngine {
     pub fn with_shared_pool(pool: &Arc<SharedJitCodePool>) -> Self {
         Self {
             #[cfg(all(target_arch = "x86_64", unix))]
-            exec_mem: ExecMem::new(),
+            exec_mem: ExecMem::with_progressive_slabs(
+                64 * 1024,
+                kodra_baseline::exec_mem::MAX_EXEC_MEM_BYTES,
+            ),
             tables: FxHashMap::default(),
             loop_compiler: loop_compiler::LoopCompilerState::with_shared_pool(Arc::clone(
                 &pool.loop_pool,
@@ -867,6 +883,8 @@ pub struct ApexBackend {
     baseline: BaselineJit,
     pub apex: Box<ApexEngine>,
     shared_pool: Option<Arc<SharedJitCodePool>>,
+    last_hydrated_gen: usize,
+    last_hydrated_fp: Option<kodra_vm::BundleSnapshotFp>,
     last_fn1: Option<JitFn1>,
     last_cmp2: Option<JitCmp2Fn>,
     last_compiled_osr: Option<JitOsrFn>,
@@ -888,6 +906,8 @@ impl ApexBackend {
             baseline: BaselineJit::new(),
             apex: Box::new(ApexEngine::new()),
             shared_pool: None,
+            last_hydrated_gen: 0,
+            last_hydrated_fp: None,
             last_fn1: None,
             last_cmp2: None,
             last_compiled_osr: None,
@@ -906,6 +926,8 @@ impl ApexBackend {
             baseline: BaselineJit::with_shared_pool(Arc::clone(&pool.baseline)),
             apex,
             shared_pool: Some(pool),
+            last_hydrated_gen: 0,
+            last_hydrated_fp: None,
             last_fn1: None,
             last_cmp2: None,
             last_compiled_osr: None,
@@ -1135,10 +1157,24 @@ impl JitBackend for ApexBackend {
     }
 
     fn hydrate_shared_entries(&mut self, vm: &mut Vm) -> usize {
+        let Some(pool) = self.shared_pool.as_ref() else {
+            return 0;
+        };
+        let cur_gen = pool.generation();
+        let cur_fp = vm.last_ckpt_fp();
+        if cur_gen == 0 || (cur_gen == self.last_hydrated_gen && cur_fp == self.last_hydrated_fp) {
+            return 0;
+        }
         // Hydrate highest tier first: Tier-3 Turbo > Tier-2 Loop > Tier-1 Baseline.
         let n_turbo = self.apex.turbo.hydrate_from_shared_pool(vm);
         let n_loop = self.apex.loop_compiler.hydrate_from_shared_pool(vm);
         let n_base = self.baseline.hydrate_from_shared_pool(vm);
+        // Record generation only when Loop/Turbo were eligible to hydrate (clean checkpoint state);
+        // if a transient mid-request GC skipped Loop/Turbo, allow a future clean pass to catch up!
+        if !vm.gc_ran_since_checkpoint() && vm.is_proto_clean_for_checkpoint() {
+            self.last_hydrated_gen = cur_gen;
+            self.last_hydrated_fp = cur_fp;
+        }
         n_turbo + n_loop + n_base
     }
 }

@@ -2561,7 +2561,7 @@ impl Vm {
             *h ^= v;
             *h = h.wrapping_mul(0x0100_0000_01b3);
         };
-        for ch in &self.program.chunks {
+        for (cidx, ch) in self.program.chunks.iter().enumerate() {
             if std::sync::Arc::strong_count(&ch.shared) >= 2 {
                 mix(&mut h, std::sync::Arc::as_ptr(&ch.shared) as u64);
             } else {
@@ -2580,6 +2580,22 @@ impl Vm {
                 }
             }
             mix(&mut h, ch.chunk_base as u64);
+            // Mix any embedder-redirected `prop_ics` atoms (e.g. Convex `install_return_converters`)
+            // so Loop/Turbo sharing stays 100% sound if redirects differ while sharing identical redirects.
+            if !ch.prop_ics.is_empty() {
+                for (ic_i, (ic, &orig)) in ch
+                    .prop_ics
+                    .iter()
+                    .zip(ch.shared.prop_ic_atoms.iter())
+                    .enumerate()
+                {
+                    if ic.atom != orig {
+                        mix(&mut h, 0x5052_4f50_4f56_5244u64);
+                        mix(&mut h, ((cidx as u64) << 32) | (ic_i as u64));
+                        mix(&mut h, ic.atom.0 as u64);
+                    }
+                }
+            }
         }
         BundleSnapshotFp {
             chunks_len: self.program.chunks.len() as u32,
@@ -2640,8 +2656,15 @@ impl Vm {
         };
         let n = backend.hydrate_shared_entries(self);
         self.jit = Some(backend);
-        self.sync_jit_ptrs();
+        if n > 0 {
+            self.sync_jit_ptrs();
+        }
         n
+    }
+
+    #[inline]
+    pub fn jit_tier(&self, chunk_idx: usize) -> u8 {
+        self.jit_tiers.get(chunk_idx).copied().unwrap_or(JIT_TIER_NONE)
     }
 
     #[inline]

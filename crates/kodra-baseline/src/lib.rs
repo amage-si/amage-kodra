@@ -41,6 +41,8 @@ pub struct SharedBaselineKey {
     pub chunk_idx: u32,
     pub chunk_base: u32,
     pub is_gen: bool,
+    /// FNV-1a signature of any embedder-redirected `prop_ics` atoms (`0` when unmodified).
+    pub prop_ic_atoms_sig: u64,
 }
 
 /// Atomic observability counters for [`SharedBaselinePool`].
@@ -74,6 +76,8 @@ pub struct SharedBaselineChunk {
     pub has_ic_slab: bool,
     pub ic_template: Box<[u8]>,
     pub fused_ys_offsets: Box<[u32]>,
+    /// Exact `(ic_idx, atom_id)` overrides for embedder-redirected `prop_ics` (empty when unmodified).
+    pub prop_ic_overrides: Box<[(u32, u32)]>,
     /// Immutable `const_indices` arrays referenced by `StrSwitchCell.const_indices_ptr` inside
     /// `ic_template`; pinned on the heap for the full lifetime of this shared artifact.
     _str_switch_consts: Box<[Box<[u32]>]>,
@@ -147,12 +151,16 @@ impl SharedBaselinePool {
         &self,
         key: SharedBaselineKey,
         chunk_code: Arc<ChunkCode>,
+        prop_ic_overrides: Box<[(u32, u32)]>,
         assembled: compiler::AssembledBaselineChunk,
     ) -> Result<Arc<SharedBaselineChunk>, String> {
         let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
-            self.stats.dedup_races.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(existing));
+            if *existing.prop_ic_overrides == *prop_ic_overrides {
+                self.stats.dedup_races.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(existing));
+            }
+            return Err("prop_ic_override_hash_collision".to_string());
         }
         let code_bytes = assembled.code.len();
         let entry_ptr = {
@@ -167,6 +175,7 @@ impl SharedBaselinePool {
             has_ic_slab: assembled.has_ic_slab,
             ic_template: assembled.ic_template,
             fused_ys_offsets: assembled.fused_ys_offsets,
+            prop_ic_overrides,
             _str_switch_consts: assembled.str_switch_consts,
             gen_num_regs: 0,
             gen_code_len: 0,
@@ -187,12 +196,16 @@ impl SharedBaselinePool {
         &self,
         key: SharedBaselineKey,
         chunk_code: Arc<ChunkCode>,
+        prop_ic_overrides: Box<[(u32, u32)]>,
         assembled: compiler::AssembledGenChunk,
     ) -> Result<Arc<SharedBaselineChunk>, String> {
         let mut map = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
-            self.stats.dedup_races.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(existing));
+            if *existing.prop_ic_overrides == *prop_ic_overrides {
+                self.stats.dedup_races.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(existing));
+            }
+            return Err("prop_ic_override_hash_collision".to_string());
         }
         let code_bytes = assembled.assembled.code.len();
         let entry_ptr = {
@@ -207,6 +220,7 @@ impl SharedBaselinePool {
             has_ic_slab: assembled.assembled.has_ic_slab,
             ic_template: assembled.assembled.ic_template,
             fused_ys_offsets: assembled.assembled.fused_ys_offsets,
+            prop_ic_overrides,
             _str_switch_consts: assembled.assembled.str_switch_consts,
             gen_num_regs: assembled.num_regs,
             gen_code_len: assembled.code_len,
@@ -326,13 +340,67 @@ fn vm_ascii_sids_shareable(vm: &Vm) -> bool {
 
 #[cfg(all(target_arch = "x86_64", unix))]
 #[inline]
-fn chunk_prop_ic_atoms_unmodified(chunk: &Chunk) -> bool {
-    chunk.prop_ics.is_empty()
-        || chunk
-            .prop_ics
-            .iter()
-            .zip(chunk.shared.prop_ic_atoms.iter())
-            .all(|(ic, &a)| ic.atom == a)
+fn chunk_prop_ic_atoms_sig(chunk: &Chunk) -> u64 {
+    if chunk.prop_ics.is_empty() {
+        return 0;
+    }
+    let mut modified = false;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, (ic, &orig)) in chunk
+        .prop_ics
+        .iter()
+        .zip(chunk.shared.prop_ic_atoms.iter())
+        .enumerate()
+    {
+        if ic.atom != orig {
+            modified = true;
+            h ^= ((i as u64) << 32) | (ic.atom.0 as u64);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if modified { h.max(1) } else { 0 }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+fn chunk_prop_ic_overrides(chunk: &Chunk) -> Box<[(u32, u32)]> {
+    if chunk.prop_ics.is_empty() {
+        return Box::new([]);
+    }
+    let mut out = Vec::new();
+    for (i, (ic, &orig)) in chunk
+        .prop_ics
+        .iter()
+        .zip(chunk.shared.prop_ic_atoms.iter())
+        .enumerate()
+    {
+        if ic.atom != orig {
+            out.push((i as u32, ic.atom.0));
+        }
+    }
+    out.into_boxed_slice()
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+#[inline]
+fn chunk_matches_prop_ic_overrides(chunk: &Chunk, overrides: &[(u32, u32)]) -> bool {
+    if chunk.prop_ics.is_empty() {
+        return overrides.is_empty();
+    }
+    let mut ov_idx = 0usize;
+    for (i, (ic, &orig)) in chunk
+        .prop_ics
+        .iter()
+        .zip(chunk.shared.prop_ic_atoms.iter())
+        .enumerate()
+    {
+        if ic.atom != orig {
+            match overrides.get(ov_idx) {
+                Some(&(oi, oa)) if oi as usize == i && oa == ic.atom.0 => ov_idx += 1,
+                _ => return false,
+            }
+        }
+    }
+    ov_idx == overrides.len()
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
@@ -344,9 +412,7 @@ fn is_chunk_shareable_baseline(vm: &Vm, chunk_idx: usize) -> bool {
     let Some(ch) = vm.program.chunks.get(chunk_idx) else {
         return false;
     };
-    Arc::strong_count(&ch.shared) >= 2
-        && vm_ascii_sids_shareable(vm)
-        && chunk_prop_ic_atoms_unmodified(ch)
+    Arc::strong_count(&ch.shared) >= 2 && vm_ascii_sids_shareable(vm)
 }
 
 /// Tier-1 direct native baseline JIT compiler.
@@ -380,6 +446,10 @@ impl BaselineJit {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             Self {
+                exec_mem: exec_mem::ExecMem::with_progressive_slabs(
+                    64 * 1024,
+                    exec_mem::MAX_EXEC_MEM_BYTES,
+                ),
                 shared_pool: Some(pool),
                 ..Self::default()
             }
@@ -439,7 +509,7 @@ impl BaselineJit {
                 let ch = &vm.program.chunks[cidx];
                 if (Arc::as_ptr(&ch.shared) as usize) != art.key.chunk_code_ptr
                     || ch.chunk_base != art.key.chunk_base
-                    || !chunk_prop_ic_atoms_unmodified(ch)
+                    || !chunk_matches_prop_ic_overrides(ch, &art.prop_ic_overrides)
                 {
                     continue;
                 }
@@ -509,26 +579,30 @@ impl BaselineJit {
             if let Some(pool) = self.shared_pool.as_ref().map(Arc::clone) {
                 if is_chunk_shareable_baseline(vm, chunk_idx) {
                     let ch = &vm.program.chunks[chunk_idx];
+                    let prop_ic_atoms_sig = chunk_prop_ic_atoms_sig(ch);
                     let key = SharedBaselineKey {
                         chunk_code_ptr: Arc::as_ptr(&ch.shared) as usize,
                         chunk_idx: chunk_idx as u32,
                         chunk_base: ch.chunk_base,
                         is_gen: false,
+                        prop_ic_atoms_sig,
                     };
                     if let Some(art) = pool.get(&key) {
-                        pool.stats.hits.fetch_add(1, Ordering::Relaxed);
-                        self.ic_store.install_slab(
-                            chunk_idx,
-                            art.has_ic_slab,
-                            &art.ic_template,
-                            &art.fused_ys_offsets,
-                        );
-                        let func: JitFn =
-                            unsafe { std::mem::transmute::<usize, JitFn>(art.entry_ptr) };
-                        return JitCompileOutcome::Compiled {
-                            func,
-                            tier: JitTier::Baseline,
-                        };
+                        if chunk_matches_prop_ic_overrides(ch, &art.prop_ic_overrides) {
+                            pool.stats.hits.fetch_add(1, Ordering::Relaxed);
+                            self.ic_store.install_slab(
+                                chunk_idx,
+                                art.has_ic_slab,
+                                &art.ic_template,
+                                &art.fused_ys_offsets,
+                            );
+                            let func: JitFn =
+                                unsafe { std::mem::transmute::<usize, JitFn>(art.entry_ptr) };
+                            return JitCompileOutcome::Compiled {
+                                func,
+                                tier: JitTier::Baseline,
+                            };
+                        }
                     }
                     let assembled = match compiler::compile_chunk_to_bytes(
                         &mut self.scratch,
@@ -543,9 +617,15 @@ impl BaselineJit {
                             return JitCompileOutcome::Failed(m)
                         }
                     };
+                    let overrides = if prop_ic_atoms_sig == 0 {
+                        Box::new([])
+                    } else {
+                        chunk_prop_ic_overrides(ch)
+                    };
                     let art = match pool.get_or_publish_normal(
                         key,
                         Arc::clone(&ch.shared),
+                        overrides,
                         assembled,
                     ) {
                         Ok(a) => a,
@@ -623,42 +703,51 @@ impl BaselineJit {
             if let Some(pool) = self.shared_pool.as_ref().map(Arc::clone) {
                 if is_chunk_shareable_baseline(vm, chunk_idx) {
                     let ch = &vm.program.chunks[chunk_idx];
+                    let prop_ic_atoms_sig = chunk_prop_ic_atoms_sig(ch);
                     let key = SharedBaselineKey {
                         chunk_code_ptr: Arc::as_ptr(&ch.shared) as usize,
                         chunk_idx: chunk_idx as u32,
                         chunk_base: ch.chunk_base,
                         is_gen: true,
+                        prop_ic_atoms_sig,
                     };
                     if let Some(art) = pool.get(&key) {
-                        pool.stats.hits.fetch_add(1, Ordering::Relaxed);
-                        self.ic_store.install_slab(
-                            chunk_idx,
-                            art.has_ic_slab,
-                            &art.ic_template,
-                            &art.fused_ys_offsets,
-                        );
-                        let func: BaselineGenFn =
-                            unsafe { std::mem::transmute::<usize, BaselineGenFn>(art.entry_ptr) };
-                        if !art.gen_is_async {
-                            self.gen_reg_tokens.push(helpers::register_gen_entry(
-                                vm,
+                        if chunk_matches_prop_ic_overrides(ch, &art.prop_ic_overrides) {
+                            pool.stats.hits.fetch_add(1, Ordering::Relaxed);
+                            self.ic_store.install_slab(
                                 chunk_idx,
+                                art.has_ic_slab,
+                                &art.ic_template,
+                                &art.fused_ys_offsets,
+                            );
+                            let func: BaselineGenFn =
+                                unsafe { std::mem::transmute::<usize, BaselineGenFn>(art.entry_ptr) };
+                            if !art.gen_is_async {
+                                self.gen_reg_tokens.push(helpers::register_gen_entry(
+                                    vm,
+                                    chunk_idx,
+                                    func,
+                                    art.gen_num_regs,
+                                    art.gen_has_yield_star,
+                                ));
+                            }
+                            return Ok(BaselineGenCode {
                                 func,
-                                art.gen_num_regs,
-                                art.gen_has_yield_star,
-                            ));
+                                num_regs: art.gen_num_regs,
+                                code_len: art.gen_code_len,
+                                has_bailouts: art.gen_has_bailouts,
+                            });
                         }
-                        return Ok(BaselineGenCode {
-                            func,
-                            num_regs: art.gen_num_regs,
-                            code_len: art.gen_code_len,
-                            has_bailouts: art.gen_has_bailouts,
-                        });
                     }
                     let assembled =
                         gen_compiler::assemble_generator_chunk(&mut self.scratch, vm, chunk_idx)?;
+                    let overrides = if prop_ic_atoms_sig == 0 {
+                        Box::new([])
+                    } else {
+                        chunk_prop_ic_overrides(ch)
+                    };
                     let art = pool
-                        .get_or_publish_gen(key, Arc::clone(&ch.shared), assembled)
+                        .get_or_publish_gen(key, Arc::clone(&ch.shared), overrides, assembled)
                         .map_err(|_| "gen_exec_mem_failed")?;
                     self.ic_store.install_slab(
                         chunk_idx,

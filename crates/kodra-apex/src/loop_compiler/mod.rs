@@ -178,6 +178,11 @@ impl SharedLoopPool {
         }
     }
 
+    #[inline]
+    pub fn compiles_count(&self) -> usize {
+        self.compiles.load(Ordering::Relaxed)
+    }
+
     #[cfg(all(target_arch = "x86_64", unix))]
     fn lookup(&self, key: &SharedLoopKey) -> Option<Arc<x64_impl::SharedLoopChunk>> {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
@@ -431,8 +436,9 @@ impl LoopCompilerState {
                     if !Arc::ptr_eq(&ch.shared, &shared._chunk_code) {
                         continue;
                     }
-                    // Respect higher-tier hydration (Tier-3 Turbo) or already-installed entries.
-                    if vm.jit_entries.get(cidx).copied().flatten().is_some() {
+                    // Respect higher-or-equal tier hydration (Tier-2 Opt / Tier-3 Turbo / Rejected)
+                    // while allowing Tier-1 Baseline entries to upgrade cleanly to Tier-2 Loop!
+                    if vm.jit_tier(cidx) >= kodra_vm::JIT_TIER_OPT {
                         continue;
                     }
                     if self.compiled_chunks.contains_key(&cidx) {
