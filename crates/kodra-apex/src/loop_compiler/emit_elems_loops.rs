@@ -391,7 +391,7 @@ impl<'a> LoopEmitter<'a> {
         /// Preserves `Rsi` & `Rdx` on all miss/slow exits.
         fn emit_str_elem_3way_branchless(
             &mut self,
-            str_cell_ptr: usize,
+            str_cell_off: usize,
             str_ov_hit: Label,
             str_miss: Label,
             slow: Label,
@@ -405,7 +405,7 @@ impl<'a> LoopEmitter<'a> {
             let not_plain = self.a.create_label();
             self.a.jcc(Cc::Ne, not_plain);
 
-            self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, str_cell_off);
             self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
             self.a.cmp_rm64(Reg::Rax, Reg::R8, 0);
             self.a.jcc(Cc::Ne, str_miss);
@@ -441,7 +441,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(not_plain);
             self.a.cmp_m8_i(Reg::Rcx, 4, ObjKind::Array as u8);
             self.a.jcc(Cc::Ne, slow);
-            self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, str_cell_off);
             self.a.jmp(str_miss);
             self.a.bind_label(done_inline);
         }
@@ -455,7 +455,7 @@ impl<'a> LoopEmitter<'a> {
         /// Preserves `Rsi`, `Rdx`, `Rcx`.
         fn emit_set_str_elem_3way_branchless(
             &mut self,
-            set_str_cell_ptr: usize,
+            set_str_cell_off: usize,
             str_trans: Label,
             str_miss: Label,
             slow: Label,
@@ -468,7 +468,7 @@ impl<'a> LoopEmitter<'a> {
             let not_plain = self.a.create_label();
             self.a.jcc(Cc::Ne, not_plain);
 
-            self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R10, set_str_cell_off);
             self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
             self.a.shl_ri(Reg::R9, 32);
             self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
@@ -508,7 +508,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(not_plain);
             self.a.cmp_m8_i(Reg::R8, 4, ObjKind::Array as u8);
             self.a.jcc(Cc::Ne, slow);
-            self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R10, set_str_cell_off);
             self.a.jmp(str_miss);
             self.a.bind_label(done_inline);
         }
@@ -526,7 +526,7 @@ impl<'a> LoopEmitter<'a> {
         /// Expects `Rsi = obj_bits` (`TAG_OBJ`), `Rdx = key_bits`, `Rcx = key_bits >> 48`.
         fn emit_sym_elem_fast_cold(
             &mut self,
-            sym_cell_ptr: usize,
+            sym_cell_off: usize,
             sym_key: Label,
             done: Label,
             slow: Label,
@@ -555,7 +555,7 @@ impl<'a> LoopEmitter<'a> {
 
             // Keep `R11` = `obj.shape` (zero-extended) & `R8` = `sym_cell_ptr` intact through fallback!
             self.a.mov_rm32(Reg::R11, Reg::Rcx, 0);
-            self.a.mov_r_imm64(Reg::R8, sym_cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, sym_cell_off);
             self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
             self.a.cmp_rm64(Reg::Rax, Reg::R8, 0);
             self.a.jcc(Cc::Ne, sym_fallback);
@@ -611,9 +611,7 @@ impl<'a> LoopEmitter<'a> {
                     self.a.mov32_rr(Reg::Rax, Reg::Rdx);
                     self.a.cmp32_ri(Reg::Rax, tag_info.sym_id as i32);
                     self.a.jcc(Cc::Ne, sym_universal_stub);
-                    self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                    self.a.mov_r_imm64(Reg::R10, tag_info.proto_epoch);
-                    self.a.cmp_rr(Reg::Rax, Reg::R10);
+                    self.emit_cmp_proto_epoch(Reg::Rax, Reg::R10, tag_info.proto_epoch);
                     self.a.jcc(Cc::Ne, sym_universal_stub);
 
                     for sh_opt in [
@@ -623,13 +621,14 @@ impl<'a> LoopEmitter<'a> {
                         tag_info.regexp_root_shape,
                     ] {
                         if let Some(sh) = sh_opt {
-                            self.a.cmp32_ri(Reg::R11, sh as i32);
+                            self.emit_cmp_shape_reg(Reg::R11, sh, Reg::Rax);
                             self.a.jcc(Cc::E, sym_missing);
                         }
                     }
                     if let Some((msh, mproto, moff)) = tag_info.map_root {
+                        self.check_share_oid(mproto);
                         let not_map = self.a.create_label();
-                        self.a.cmp32_ri(Reg::R11, msh as i32);
+                        self.emit_cmp_shape_reg(Reg::R11, msh, Reg::Rax);
                         self.a.jcc(Cc::Ne, not_map);
                         self.a.mov_r_imm32(Reg::R10, mproto);
                         self.a.shl_ri(Reg::R10, 6);
@@ -639,8 +638,9 @@ impl<'a> LoopEmitter<'a> {
                         self.a.bind_label(not_map);
                     }
                     if let Some((ssh, sproto, soff)) = tag_info.set_root {
+                        self.check_share_oid(sproto);
                         let not_set = self.a.create_label();
-                        self.a.cmp32_ri(Reg::R11, ssh as i32);
+                        self.emit_cmp_shape_reg(Reg::R11, ssh, Reg::Rax);
                         self.a.jcc(Cc::Ne, not_set);
                         self.a.mov_r_imm32(Reg::R10, sproto);
                         self.a.shl_ri(Reg::R10, 6);
@@ -1551,12 +1551,10 @@ impl<'a> LoopEmitter<'a> {
                 self.active_ta_hoist(pc)
             };
             let (str_cell_ptr, sym_cell_ptr) = if pkey.is_none() {
-                debug_assert!(self.str_elem_arena_idx < self.str_elem_arena_len);
-                debug_assert!(self.sym_elem_arena_idx < self.sym_elem_arena_len);
-                let sp =
-                    unsafe { self.str_elem_arena_ptr.add(self.str_elem_arena_idx) } as usize;
-                let yp =
-                    unsafe { self.sym_elem_arena_ptr.add(self.sym_elem_arena_idx) } as usize;
+                debug_assert!(self.str_elem_arena_idx < self.slab_layout.n_str_elem);
+                debug_assert!(self.sym_elem_arena_idx < self.slab_layout.n_sym_elem);
+                let sp = self.str_elem_cell_off(self.str_elem_arena_idx);
+                let yp = self.sym_elem_cell_off(self.sym_elem_arena_idx);
                 self.str_elem_arena_idx += 1;
                 self.sym_elem_arena_idx += 1;
                 (sp, yp)
@@ -2527,11 +2525,8 @@ impl<'a> LoopEmitter<'a> {
             };
             let skip_arr_wb = self.is_statically_non_gc_ref(pc, val_reg);
             let set_str_cell_ptr = if pkey.is_none() {
-                debug_assert!(self.set_str_elem_arena_idx < self.set_str_elem_arena_len);
-                let p = unsafe {
-                    self.set_str_elem_arena_ptr
-                        .add(self.set_str_elem_arena_idx)
-                } as usize;
+                debug_assert!(self.set_str_elem_arena_idx < self.slab_layout.n_set_str_elem);
+                let p = self.set_str_elem_cell_off(self.set_str_elem_arena_idx);
                 self.set_str_elem_arena_idx += 1;
                 p
             } else {

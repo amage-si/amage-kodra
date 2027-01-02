@@ -83,6 +83,17 @@ impl JitBackend for LoopOnlyBackend {
     fn take_last_compiled_osr(&mut self) -> Option<JitOsrFn> {
         self.state.take_last_compiled_osr()
     }
+
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        let (p_set, p_str, p_set_str) = self.state.stub_ptrs();
+        kodra_vm::JitBackendVmPtrs {
+            loop_ic_bases_ptr: self.state.ic_bases_ptr(),
+            set_prop_stub_ptr: p_set,
+            str_elem_stub_ptr: p_str,
+            set_str_elem_stub_ptr: p_set_str,
+            ..kodra_vm::JitBackendVmPtrs::default()
+        }
+    }
 }
 
 fn find_chunk(vm: &Vm, name: &str) -> usize {

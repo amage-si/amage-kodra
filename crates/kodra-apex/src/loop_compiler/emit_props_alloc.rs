@@ -182,12 +182,17 @@
                         Some(sid)
                     })
                     .unwrap_or(u32::MAX);
-                debug_assert!(self.obj_lit_arena_idx < self.obj_lit_arena_len);
-                let cell =
-                    unsafe { &mut *self.obj_lit_arena_ptr.add(self.obj_lit_arena_idx) };
+                debug_assert!(self.obj_lit_arena_idx < self.slab_layout.n_obj_lit);
+                let obj_lit_idx = self.obj_lit_arena_idx;
+                let cell_off = self.obj_lit_cell_off(obj_lit_idx);
                 self.obj_lit_arena_idx += 1;
-                cell.shape = pre_shape;
-                let cell_ptr = (cell as *mut LoopObjLitIcCell) as usize;
+                let pre_shape_ref = self.shape_ref_for_preseed(pre_shape);
+                if !matches!(pre_shape_ref, ShapeRef::None) {
+                    self.slab_layout.inits.push(SlabCellInit::ObjLit {
+                        idx: obj_lit_idx,
+                        shape: pre_shape_ref,
+                    });
+                }
 
                 let resolve_shape = self.a.create_label();
                 let have_shape = self.a.create_label();
@@ -195,7 +200,7 @@
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.emit_load_ic_ptr(Reg::R8, cell_off);
                 self.a.mov_rm32(Reg::R9, Reg::R8, 0);
                 self.a.cmp32_ri(Reg::R9, -1);
                 self.a.jcc(Cc::E, resolve_shape);
@@ -301,9 +306,9 @@
         }
 
         fn emit_get_prop(&mut self, pc: usize, dst: u16, obj_reg: u16, ic_idx: u16) {
-            debug_assert!(self.prop_arena_idx < self.prop_arena_len);
-            let cell_ref = unsafe { &mut *self.prop_arena_ptr.add(self.prop_arena_idx) };
-            let cell_ptr = (cell_ref as *mut LoopPropIcCell) as usize;
+            debug_assert!(self.prop_arena_idx < self.slab_layout.n_prop);
+            let prop_cell_idx = self.prop_arena_idx;
+            let cell_off = self.prop_cell_off(prop_cell_idx);
             self.prop_arena_idx += 1;
 
             let prop_ic = self.active_chunk().prop_ic_or_empty(ic_idx as usize);
@@ -346,6 +351,7 @@
                 if let Some(sh) = self.vm.heap.shapes.shapes.get(hint_sh as usize) {
                     if !sh.may_have_own_accessor(atom) {
                         if let Some(slot) = sh.lookup(atom) {
+                            let sref = self.shape_ref_for_preseed(hint_sh);
                             if (slot as usize) < INLINE_SLOTS {
                                 let byte_off = 16 + (slot as i32) * 8;
                                 let adaptive = sh.prop_order.len() >= INLINE_SLOTS;
@@ -354,8 +360,17 @@
                                     byte_off,
                                     adaptive,
                                 };
-                                cell_ref.mono_enc = byte_off as u32;
-                                cell_ref.insert_mru(hint_sh, byte_off as u32, u32::MAX, 0);
+                                self.slab_layout.inits.push(SlabCellInit::PropMonoEnc {
+                                    idx: prop_cell_idx,
+                                    mono_enc: byte_off as u32,
+                                });
+                                self.slab_layout.inits.push(SlabCellInit::PropMru {
+                                    idx: prop_cell_idx,
+                                    shape: sref,
+                                    off: byte_off as u32,
+                                    proto_oid: u32::MAX,
+                                    use_ic_epoch: false,
+                                });
                             } else {
                                 let ov_idx = (slot as usize - INLINE_SLOTS) as u32;
                                 let byte_off = (ov_idx * 8) as i32;
@@ -365,15 +380,33 @@
                                     ov_idx,
                                     byte_off,
                                 };
-                                cell_ref.mono_enc = enc;
-                                cell_ref.insert_mru(hint_sh, enc, u32::MAX, 0);
+                                self.slab_layout.inits.push(SlabCellInit::PropMonoEnc {
+                                    idx: prop_cell_idx,
+                                    mono_enc: enc,
+                                });
+                                self.slab_layout.inits.push(SlabCellInit::PropMru {
+                                    idx: prop_cell_idx,
+                                    shape: sref,
+                                    off: enc,
+                                    proto_oid: u32::MAX,
+                                    use_ic_epoch: false,
+                                });
                             }
                         } else if !is_special_prop {
                             if let Some((poid, slot)) =
                                 resolve_proto_slot_clean(self.vm, hint_sh, atom)
                             {
                                 let enc = 0x4000_0000 | (slot as u32);
-                                cell_ref.insert_mru(hint_sh, enc, poid, self.vm.ic_valid_epoch);
+                                self.check_share_oid(poid);
+                                self.check_share_proto_epoch(self.plan.snapshot_proto_epoch);
+                                let sref = self.shape_ref_for_preseed(hint_sh);
+                                self.slab_layout.inits.push(SlabCellInit::PropMru {
+                                    idx: prop_cell_idx,
+                                    shape: sref,
+                                    off: enc,
+                                    proto_oid: poid,
+                                    use_ic_epoch: true,
+                                });
                                 if (slot as usize) < INLINE_SLOTS {
                                     mono_fast = MonoGetFast::ProtoInline {
                                         shape: hint_sh,
@@ -398,6 +431,7 @@
             } else if prop_ic.state == 1 && prop_ic.shape_id != u32::MAX {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
                 if !sh.may_have_own_accessor(atom) && sh.lookup(atom) == Some(prop_ic.slot) {
+                    let sref = self.shape_ref_for_preseed(prop_ic.shape_id);
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         let adaptive = sh.prop_order.len() >= INLINE_SLOTS;
@@ -406,8 +440,17 @@
                             byte_off,
                             adaptive,
                         };
-                        cell_ref.mono_enc = byte_off as u32;
-                        cell_ref.insert_mru(prop_ic.shape_id, byte_off as u32, u32::MAX, 0);
+                        self.slab_layout.inits.push(SlabCellInit::PropMonoEnc {
+                            idx: prop_cell_idx,
+                            mono_enc: byte_off as u32,
+                        });
+                        self.slab_layout.inits.push(SlabCellInit::PropMru {
+                            idx: prop_cell_idx,
+                            shape: sref,
+                            off: byte_off as u32,
+                            proto_oid: u32::MAX,
+                            use_ic_epoch: false,
+                        });
                     } else {
                         let ov_idx = (prop_ic.slot as usize - INLINE_SLOTS) as u32;
                         let byte_off = (ov_idx * 8) as i32;
@@ -417,8 +460,17 @@
                             ov_idx,
                             byte_off,
                         };
-                        cell_ref.mono_enc = enc;
-                        cell_ref.insert_mru(prop_ic.shape_id, enc, u32::MAX, 0);
+                        self.slab_layout.inits.push(SlabCellInit::PropMonoEnc {
+                            idx: prop_cell_idx,
+                            mono_enc: enc,
+                        });
+                        self.slab_layout.inits.push(SlabCellInit::PropMru {
+                            idx: prop_cell_idx,
+                            shape: sref,
+                            off: enc,
+                            proto_oid: u32::MAX,
+                            use_ic_epoch: false,
+                        });
                     }
                 }
             } else if prop_ic.state == 3
@@ -433,12 +485,16 @@
                     {
                         if poid == prop_ic.proto_obj && slot == prop_ic.slot {
                             let enc = 0x4000_0000 | (slot as u32);
-                            cell_ref.insert_mru(
-                                prop_ic.shape_id,
-                                enc,
-                                poid,
-                                self.vm.ic_valid_epoch,
-                            );
+                            self.check_share_oid(poid);
+                            self.check_share_proto_epoch(self.plan.snapshot_proto_epoch);
+                            let sref = self.shape_ref_for_preseed(prop_ic.shape_id);
+                            self.slab_layout.inits.push(SlabCellInit::PropMru {
+                                idx: prop_cell_idx,
+                                shape: sref,
+                                off: enc,
+                                proto_oid: poid,
+                                use_ic_epoch: true,
+                            });
                             if (slot as usize) < INLINE_SLOTS {
                                 mono_fast = MonoGetFast::ProtoInline {
                                     shape: prop_ic.shape_id,
@@ -466,12 +522,14 @@
             {
                 let sh = self.vm.heap.shapes.get(prop_ic.shape_id);
                 if !sh.may_have_own_accessor(atom) && sh.lookup(atom).is_none() {
-                    cell_ref.insert_mru(
-                        prop_ic.shape_id,
-                        0x4000_0000,
-                        PROP_STUB_MISSING,
-                        self.vm.ic_valid_epoch,
-                    );
+                    let sref = self.shape_ref_for_preseed(prop_ic.shape_id);
+                    self.slab_layout.inits.push(SlabCellInit::PropMru {
+                        idx: prop_cell_idx,
+                        shape: sref,
+                        off: 0x4000_0000,
+                        proto_oid: PROP_STUB_MISSING,
+                        use_ic_epoch: true,
+                    });
                     mono_fast = MonoGetFast::Missing;
                 }
             } else if prop_ic.state == 4 {
@@ -502,7 +560,14 @@
                             let bo = (oi * 8) as i32;
                             (0x8000_0000 | (oi * 8), true, oi, bo)
                         };
-                        cell_ref.insert_mru(e.shape_id, enc, u32::MAX, 0);
+                        let sref = self.shape_ref_for_preseed(e.shape_id);
+                        self.slab_layout.inits.push(SlabCellInit::PropMru {
+                            idx: prop_cell_idx,
+                            shape: sref,
+                            off: enc,
+                            proto_oid: u32::MAX,
+                            use_ic_epoch: false,
+                        });
                         if poly_clean && poly_n < 3 {
                             poly_entries[poly_n] = PolyOwnEntry {
                                 shape: e.shape_id,
@@ -522,12 +587,20 @@
                             resolve_proto_slot_clean(self.vm, e.shape_id, atom)
                         {
                             if poid == e.proto_obj && slot == e.slot {
-                                cell_ref.insert_mru(
-                                    e.shape_id,
-                                    0x4000_0000 | (slot as u32),
-                                    poid,
-                                    self.vm.ic_valid_epoch,
-                                );
+                                // Only pre-seed proto entry when `poid` is share-safe (or private).
+                                let poid_safe = self
+                                    .share_fp
+                                    .is_none_or(|fp| poid < fp.objects_len);
+                                if poid_safe {
+                                    let sref = self.shape_ref_for_preseed(e.shape_id);
+                                    self.slab_layout.inits.push(SlabCellInit::PropMru {
+                                        idx: prop_cell_idx,
+                                        shape: sref,
+                                        off: 0x4000_0000 | (slot as u32),
+                                        proto_oid: poid,
+                                        use_ic_epoch: true,
+                                    });
+                                }
                             }
                         }
                     } else if e.kind == 2
@@ -537,12 +610,14 @@
                         && sh.lookup(atom).is_none()
                     {
                         poly_clean = false;
-                        cell_ref.insert_mru(
-                            e.shape_id,
-                            0x4000_0000,
-                            PROP_STUB_MISSING,
-                            self.vm.ic_valid_epoch,
-                        );
+                        let sref = self.shape_ref_for_preseed(e.shape_id);
+                        self.slab_layout.inits.push(SlabCellInit::PropMru {
+                            idx: prop_cell_idx,
+                            shape: sref,
+                            off: 0x4000_0000,
+                            proto_oid: PROP_STUB_MISSING,
+                            use_ic_epoch: true,
+                        });
                     } else {
                         poly_clean = false;
                     }
@@ -648,11 +723,20 @@
                 && start_poly_info.is_none()
                 && atom != atoms::LENGTH
             {
-                resolve_str_proto_native_clean(self.vm, atom).map(|(method_bits, is_str_only)| {
-                    cell_ref.str_val = method_bits;
-                    cell_ref.str_epoch = self.vm.ic_valid_epoch;
-                    is_str_only
-                })
+                resolve_str_proto_native_clean(self.vm, atom).and_then(
+                    |(method_bits, is_str_only)| {
+                        if let Some(oid) = Value::from_bits(method_bits).as_obj_id() {
+                            if self.share_fp.is_some_and(|fp| oid >= fp.objects_len) {
+                                return None;
+                            }
+                        }
+                        self.slab_layout.inits.push(SlabCellInit::PropStrMethod {
+                            idx: prop_cell_idx,
+                            method_bits,
+                        });
+                        Some(is_str_only)
+                    },
+                )
             } else {
                 None
             };
@@ -660,7 +744,7 @@
             // handles Ways 0..3, 2-way `PropStubCache`, proto, getter, `TAG_STR`, & C fill!
             let cold_miss = self.a.create_label();
             let done = self.a.create_label();
-            let mut cse_group_cell_ptr: Option<*mut LoopCseGroupCell> = None;
+            let mut cse_group_cell_off: Option<usize> = None;
 
             let use_cached_self_nop = use_cached_info.is_some_and(|(_, src_reg)| src_reg == dst);
             if let Some((slot_off, src_reg)) = use_cached_info {
@@ -762,10 +846,7 @@
                 self.a.test_rr(Reg::Rdx, Reg::Rdx);
                 self.a.jcc(Cc::E, cold_miss);
                 if needs_proto_epoch {
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                    self.a
-                        .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
-                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.emit_cmp_proto_epoch(Reg::Rcx, Reg::R8, self.plan.snapshot_proto_epoch);
                     self.a.jcc(Cc::Ne, cold_miss);
                 }
                 match kind {
@@ -790,6 +871,7 @@
                         proto_oid,
                         byte_off,
                     } => {
+                        self.check_share_oid(proto_oid);
                         self.a.mov_r_imm32(Reg::Rax, proto_oid);
                         self.a.shl_ri(Reg::Rax, 6);
                         self.a.add_rr(Reg::Rax, Reg::R12);
@@ -800,6 +882,7 @@
                         ov_idx,
                         byte_off,
                     } => {
+                        self.check_share_oid(proto_oid);
                         self.a.mov_r_imm32(Reg::Rax, proto_oid);
                         self.a.shl_ri(Reg::Rax, 6);
                         self.a.add_rr(Reg::Rax, Reg::R12);
@@ -831,7 +914,7 @@
                         let check_obj = self.a.create_label();
                         self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                         self.a.jcc(Cc::Ne, check_obj);
-                        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                        self.emit_load_ic_ptr(Reg::R8, cell_off);
                         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
                         self.a.cmp_rm64(Reg::Rcx, Reg::R8, 64);
                         self.a.jcc(Cc::Ne, cold_miss);
@@ -861,14 +944,19 @@
                 {
                     let (map_clean, set_clean) = check_map_set_size_clean(self.vm);
                     if map_clean || set_clean {
+                        self.check_share_proto_epoch(self.plan.snapshot_proto_epoch);
                         let not_ms = self.a.create_label();
                         let try_set = self.a.create_label();
                         let do_ms_size = self.a.create_label();
                         if map_clean {
                             self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Map as u8);
                             self.a.jcc(Cc::Ne, if set_clean { try_set } else { not_ms });
-                            self.a
-                                .cmp_m32_i(Reg::Rdx, 0, self.vm.heap.map_root_shape as i32);
+                            self.emit_cmp_shape_mem(
+                                Reg::Rdx,
+                                0,
+                                self.vm.heap.map_root_shape,
+                                Reg::R8,
+                            );
                             self.a.jcc(Cc::Ne, cold_miss);
                             self.a.test_m8_i(Reg::Rdx, 5, FLAG_HAS_OWN_META);
                             self.a.jcc(Cc::Ne, cold_miss);
@@ -878,17 +966,22 @@
                             self.a.bind_label(try_set);
                             self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Set as u8);
                             self.a.jcc(Cc::Ne, not_ms);
-                            self.a
-                                .cmp_m32_i(Reg::Rdx, 0, self.vm.heap.set_root_shape as i32);
+                            self.emit_cmp_shape_mem(
+                                Reg::Rdx,
+                                0,
+                                self.vm.heap.set_root_shape,
+                                Reg::R8,
+                            );
                             self.a.jcc(Cc::Ne, cold_miss);
                             self.a.test_m8_i(Reg::Rdx, 5, FLAG_HAS_OWN_META);
                             self.a.jcc(Cc::Ne, cold_miss);
                         }
                         self.a.bind_label(do_ms_size);
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a
-                            .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
-                        self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                        self.emit_cmp_proto_epoch(
+                            Reg::Rcx,
+                            Reg::R8,
+                            self.plan.snapshot_proto_epoch,
+                        );
                         self.a.jcc(Cc::Ne, cold_miss);
                         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.a.mov32_rr(Reg::Rsi, Reg::Rsi); // arg2: oid
@@ -921,7 +1014,7 @@
                         self.a.create_label(),
                     ];
                     for i in 0..n {
-                        self.a.cmp32_ri(Reg::R9, shapes[i] as i32);
+                        self.emit_cmp_shape_reg(Reg::R9, shapes[i], Reg::R8);
                         self.a.jcc(Cc::E, wlbls[i]);
                     }
                     self.a.jmp(cold_miss);
@@ -961,17 +1054,16 @@
                             adaptive,
                         } => {
                             if let Some((slot_off, _, cache_ov)) = start_group_slot {
-                                debug_assert!(self.cse_group_arena_idx < self.cse_group_arena_len);
-                                let gcell = unsafe {
-                                    &mut *self.cse_group_arena_ptr.add(self.cse_group_arena_idx)
-                                };
+                                debug_assert!(
+                                    self.cse_group_arena_idx < self.slab_layout.n_cse_group
+                                );
+                                let gidx = self.cse_group_arena_idx;
+                                let goff = self.cse_group_cell_off(gidx);
                                 self.cse_group_arena_idx += 1;
-                                gcell.valid_shape = shape;
-                                gcell.desc_ptr = std::ptr::null();
-                                let gcell_ptr = gcell as *mut LoopCseGroupCell;
-                                cse_group_cell_ptr = Some(gcell_ptr);
-                                self.pending_cse_groups.push((pc, gcell_ptr));
-                                self.a.mov_r_imm64(Reg::R8, gcell_ptr as u64);
+                                let sref = self.shape_ref_for_preseed(shape);
+                                cse_group_cell_off = Some(goff);
+                                self.pending_cse_groups.push((pc, gidx, sref));
+                                self.emit_load_ic_ptr(Reg::R8, goff);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
@@ -994,13 +1086,13 @@
                                 }
                             } else if adaptive {
                                 // Large (>= 6 props) object: 1-load self-adaptive `mono_shape` check!
-                                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                                self.emit_load_ic_ptr(Reg::R8, cell_off);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 72);
                                 self.a.jcc(Cc::Ne, cold_miss);
                             } else {
                                 // Compact (< 6 props) object: 3-instruction zero-cell-load hot path!
-                                self.a.cmp_m32_i(Reg::Rdx, 0, shape as i32);
+                                self.emit_cmp_shape_mem(Reg::Rdx, 0, shape, Reg::R8);
                                 self.a.jcc(Cc::Ne, cold_miss);
                             }
                             self.a.mov_rm64(Reg::Rax, Reg::Rdx, byte_off);
@@ -1014,22 +1106,21 @@
                         } => {
                             // Straight-line self-adaptive overflow slot load (+ optional ov_data_ptr CSE cache!)
                             if start_group_slot.is_some() {
-                                debug_assert!(self.cse_group_arena_idx < self.cse_group_arena_len);
-                                let gcell = unsafe {
-                                    &mut *self.cse_group_arena_ptr.add(self.cse_group_arena_idx)
-                                };
+                                debug_assert!(
+                                    self.cse_group_arena_idx < self.slab_layout.n_cse_group
+                                );
+                                let gidx = self.cse_group_arena_idx;
+                                let goff = self.cse_group_cell_off(gidx);
                                 self.cse_group_arena_idx += 1;
-                                gcell.valid_shape = shape;
-                                gcell.desc_ptr = std::ptr::null();
-                                let gcell_ptr = gcell as *mut LoopCseGroupCell;
-                                cse_group_cell_ptr = Some(gcell_ptr);
-                                self.pending_cse_groups.push((pc, gcell_ptr));
-                                self.a.mov_r_imm64(Reg::R8, gcell_ptr as u64);
+                                let sref = self.shape_ref_for_preseed(shape);
+                                cse_group_cell_off = Some(goff);
+                                self.pending_cse_groups.push((pc, gidx, sref));
+                                self.emit_load_ic_ptr(Reg::R8, goff);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
                             } else {
-                                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                                self.emit_load_ic_ptr(Reg::R8, cell_off);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 72);
                                 self.a.jcc(Cc::Ne, cold_miss);
@@ -1065,25 +1156,26 @@
                             byte_off,
                         } => {
                             // Straight-line self-adaptive prototype inline load
+                            self.check_share_oid(proto_oid);
                             if let Some((slot_off, _, cache_ov)) = start_group_slot {
-                                debug_assert!(self.cse_group_arena_idx < self.cse_group_arena_len);
-                                let gcell = unsafe {
-                                    &mut *self.cse_group_arena_ptr.add(self.cse_group_arena_idx)
-                                };
+                                debug_assert!(
+                                    self.cse_group_arena_idx < self.slab_layout.n_cse_group
+                                );
+                                let gidx = self.cse_group_arena_idx;
+                                let goff = self.cse_group_cell_off(gidx);
                                 self.cse_group_arena_idx += 1;
-                                gcell.valid_shape = shape;
-                                gcell.desc_ptr = std::ptr::null();
-                                let gcell_ptr = gcell as *mut LoopCseGroupCell;
-                                cse_group_cell_ptr = Some(gcell_ptr);
-                                self.pending_cse_groups.push((pc, gcell_ptr));
-                                self.a.mov_r_imm64(Reg::R8, gcell_ptr as u64);
+                                let sref = self.shape_ref_for_preseed(shape);
+                                cse_group_cell_off = Some(goff);
+                                self.pending_cse_groups.push((pc, gidx, sref));
+                                self.emit_load_ic_ptr(Reg::R8, goff);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
-                                self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                                self.a
-                                    .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
-                                self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                                self.emit_cmp_proto_epoch(
+                                    Reg::Rcx,
+                                    Reg::R8,
+                                    self.plan.snapshot_proto_epoch,
+                                );
                                 self.a.jcc(Cc::Ne, cold_miss);
                                 if let Some(max_ov_idx) = cache_ov {
                                     self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
@@ -1103,7 +1195,7 @@
                                     self.a.mov_mr64(Reg::Rsp, slot_off, Reg::Rdx);
                                 }
                             } else {
-                                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                                self.emit_load_ic_ptr(Reg::R8, cell_off);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
@@ -1130,25 +1222,26 @@
                             byte_off,
                         } => {
                             // Straight-line self-adaptive prototype overflow load
+                            self.check_share_oid(proto_oid);
                             if let Some((slot_off, _, cache_ov)) = start_group_slot {
-                                debug_assert!(self.cse_group_arena_idx < self.cse_group_arena_len);
-                                let gcell = unsafe {
-                                    &mut *self.cse_group_arena_ptr.add(self.cse_group_arena_idx)
-                                };
+                                debug_assert!(
+                                    self.cse_group_arena_idx < self.slab_layout.n_cse_group
+                                );
+                                let gidx = self.cse_group_arena_idx;
+                                let goff = self.cse_group_cell_off(gidx);
                                 self.cse_group_arena_idx += 1;
-                                gcell.valid_shape = shape;
-                                gcell.desc_ptr = std::ptr::null();
-                                let gcell_ptr = gcell as *mut LoopCseGroupCell;
-                                cse_group_cell_ptr = Some(gcell_ptr);
-                                self.pending_cse_groups.push((pc, gcell_ptr));
-                                self.a.mov_r_imm64(Reg::R8, gcell_ptr as u64);
+                                let sref = self.shape_ref_for_preseed(shape);
+                                cse_group_cell_off = Some(goff);
+                                self.pending_cse_groups.push((pc, gidx, sref));
+                                self.emit_load_ic_ptr(Reg::R8, goff);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
-                                self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                                self.a
-                                    .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
-                                self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                                self.emit_cmp_proto_epoch(
+                                    Reg::Rcx,
+                                    Reg::R8,
+                                    self.plan.snapshot_proto_epoch,
+                                );
                                 self.a.jcc(Cc::Ne, cold_miss);
                                 if let Some(max_ov_idx) = cache_ov {
                                     self.a.mov_rm32(Reg::Rax, Reg::Rdx, 12);
@@ -1168,7 +1261,7 @@
                                     self.a.mov_mr64(Reg::Rsp, slot_off, Reg::Rdx);
                                 }
                             } else {
-                                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                                self.emit_load_ic_ptr(Reg::R8, cell_off);
                                 self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                                 self.a.jcc(Cc::Ne, cold_miss);
@@ -1200,7 +1293,7 @@
                         }
                         MonoGetFast::Missing => {
                             // Self-adaptive monomorphic negative lookup (`undefined`, 0 thunk call!)
-                            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                            self.emit_load_ic_ptr(Reg::R8, cell_off);
                             self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
                             self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                             self.a.jcc(Cc::Ne, cold_miss);
@@ -1236,7 +1329,7 @@
                                 }
                             }
                             for i in 0..n {
-                                self.a.cmp32_ri(Reg::R9, entries[i].shape as i32);
+                                self.emit_cmp_shape_reg(Reg::R9, entries[i].shape, Reg::R8);
                                 self.a.jcc(Cc::E, uniq[etgt[i]].3);
                             }
                             self.a.jmp(cold_miss);
@@ -1279,7 +1372,7 @@
                             };
 
                             self.a.mov_rm32(Reg::R9, Reg::Rdx, 0);
-                            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                            self.emit_load_ic_ptr(Reg::R8, cell_off);
                             self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                             self.a.jcc(Cc::Ne, cold_miss);
                             self.a.mov_rm32(Reg::Rcx, Reg::R8, 16);
@@ -1291,7 +1384,7 @@
                                 self.a.bind_label(try_str);
                                 self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                                 self.a.jcc(Cc::Ne, cold_miss);
-                                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                                self.emit_load_ic_ptr(Reg::R8, cell_off);
                                 self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
                                 self.a.cmp_rm64(Reg::Rcx, Reg::R8, 64);
                                 self.a.jcc(Cc::Ne, cold_miss);
@@ -1333,10 +1426,10 @@
                     self.a.mov_mi64_sext(Reg::Rsp, slot_off + 8, 0);
                 }
             }
-            if let Some(gcell_ptr) = cse_group_cell_ptr {
+            if let Some(goff) = cse_group_cell_off {
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                 // Rsi already holds canonical `obj_bits` on StartGroup cold_miss!
-                self.a.mov_r_imm64(Reg::Rdx, gcell_ptr as u64);
+                self.emit_load_ic_ptr(Reg::Rdx, goff);
                 self.a
                     .call_abs(loop_try_heal_cse_group as *const () as usize);
                 // Reload canonical `obj_bits` into Rsi (cold-safe!).
@@ -1369,7 +1462,7 @@
                 } else {
                     0
                 };
-            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, cell_off);
             self.a.mov_r_imm32(Reg::Rdx, packed_ic_flags);
             self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
             self.a.mov_r_imm32(Reg::R9, atom.0);
@@ -1425,9 +1518,9 @@
         }
 
         fn emit_set_prop(&mut self, pc: usize, obj_reg: u16, val_reg: u16, ic_idx: u16) {
-            debug_assert!(self.set_arena_idx < self.set_arena_len);
-            let cell_ref = unsafe { &mut *self.set_arena_ptr.add(self.set_arena_idx) };
-            let cell_ptr = (cell_ref as *mut LoopSetPropIcCell) as usize;
+            debug_assert!(self.set_arena_idx < self.slab_layout.n_set);
+            let set_cell_idx = self.set_arena_idx;
+            let cell_off = self.set_cell_off(set_cell_idx);
             self.set_arena_idx += 1;
 
             let prop_ic = self.active_chunk().prop_ic_or_empty(ic_idx as usize);
@@ -1515,6 +1608,7 @@
                     if !sh.may_have_own_accessor(atom) {
                         if let Some(slot) = sh.lookup(atom) {
                             if sh.is_writable(slot) {
+                                let sref = self.shape_ref_for_preseed(hint_sh);
                                 if (slot as usize) < INLINE_SLOTS {
                                     let byte_off = 16 + (slot as i32) * 8;
                                     let adaptive = sh.prop_order.len() >= INLINE_SLOTS;
@@ -1523,15 +1617,33 @@
                                         byte_off,
                                         adaptive,
                                     };
-                                    cell_ref.mono_enc = byte_off as u32;
-                                    cell_ref.insert_mru(hint_sh, hint_sh, byte_off as u32, 0);
+                                    self.slab_layout.inits.push(SlabCellInit::SetMonoEnc {
+                                        idx: set_cell_idx,
+                                        mono_enc: byte_off as u32,
+                                    });
+                                    self.slab_layout.inits.push(SlabCellInit::SetMru {
+                                        idx: set_cell_idx,
+                                        shape: sref,
+                                        new_shape: sref,
+                                        off: byte_off as u32,
+                                        use_proto_epoch: false,
+                                    });
                                 } else {
                                     let ov_idx = (slot as usize - INLINE_SLOTS) as u32;
                                     let byte_off = (ov_idx * 8) as i32;
                                     let enc = 0x8000_0000 | (ov_idx * 8);
                                     mono_set = MonoSetFast::OwnOverflow { ov_idx, byte_off };
-                                    cell_ref.mono_enc = enc;
-                                    cell_ref.insert_mru(hint_sh, hint_sh, enc, 0);
+                                    self.slab_layout.inits.push(SlabCellInit::SetMonoEnc {
+                                        idx: set_cell_idx,
+                                        mono_enc: enc,
+                                    });
+                                    self.slab_layout.inits.push(SlabCellInit::SetMru {
+                                        idx: set_cell_idx,
+                                        shape: sref,
+                                        new_shape: sref,
+                                        off: enc,
+                                        use_proto_epoch: false,
+                                    });
                                 }
                             }
                         }
@@ -1543,6 +1655,7 @@
                     && sh.lookup(atom) == Some(prop_ic.slot)
                     && sh.is_writable(prop_ic.slot)
                 {
+                    let sref = self.shape_ref_for_preseed(prop_ic.shape_id);
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         let adaptive = sh.prop_order.len() >= INLINE_SLOTS;
@@ -1551,20 +1664,33 @@
                             byte_off,
                             adaptive,
                         };
-                        cell_ref.mono_enc = byte_off as u32;
-                        cell_ref.insert_mru(
-                            prop_ic.shape_id,
-                            prop_ic.shape_id,
-                            byte_off as u32,
-                            0,
-                        );
+                        self.slab_layout.inits.push(SlabCellInit::SetMonoEnc {
+                            idx: set_cell_idx,
+                            mono_enc: byte_off as u32,
+                        });
+                        self.slab_layout.inits.push(SlabCellInit::SetMru {
+                            idx: set_cell_idx,
+                            shape: sref,
+                            new_shape: sref,
+                            off: byte_off as u32,
+                            use_proto_epoch: false,
+                        });
                     } else {
                         let ov_idx = (prop_ic.slot as usize - INLINE_SLOTS) as u32;
                         let byte_off = (ov_idx * 8) as i32;
                         let enc = 0x8000_0000 | (ov_idx * 8);
                         mono_set = MonoSetFast::OwnOverflow { ov_idx, byte_off };
-                        cell_ref.mono_enc = enc;
-                        cell_ref.insert_mru(prop_ic.shape_id, prop_ic.shape_id, enc, 0);
+                        self.slab_layout.inits.push(SlabCellInit::SetMonoEnc {
+                            idx: set_cell_idx,
+                            mono_enc: enc,
+                        });
+                        self.slab_layout.inits.push(SlabCellInit::SetMru {
+                            idx: set_cell_idx,
+                            shape: sref,
+                            new_shape: sref,
+                            off: enc,
+                            use_proto_epoch: false,
+                        });
                     }
                 }
             } else if prop_ic.state == 2
@@ -1583,15 +1709,18 @@
                     && new_sh.is_writable(prop_ic.slot)
                     && proto_chain_clean_for_transition(self.vm, prop_ic.shape_id, atom)
                 {
+                    let old_ref = self.shape_ref_for_preseed(prop_ic.shape_id);
+                    let new_ref = self.shape_ref_for_preseed(prop_ic.target_shape_id);
                     if (prop_ic.slot as usize) < INLINE_SLOTS {
                         let byte_off = 16 + (prop_ic.slot as i32) * 8;
                         let enc = 0x4000_0000 | (byte_off as u32);
-                        cell_ref.insert_mru(
-                            prop_ic.shape_id,
-                            prop_ic.target_shape_id,
-                            enc,
-                            self.vm.proto_epoch,
-                        );
+                        self.slab_layout.inits.push(SlabCellInit::SetMru {
+                            idx: set_cell_idx,
+                            shape: old_ref,
+                            new_shape: new_ref,
+                            off: enc,
+                            use_proto_epoch: true,
+                        });
                         mono_set = MonoSetFast::TransitionInline {
                             old_shape: prop_ic.shape_id,
                             new_shape: prop_ic.target_shape_id,
@@ -1601,12 +1730,13 @@
                     } else {
                         let ov_idx = (prop_ic.slot as usize - INLINE_SLOTS) as u32;
                         let enc = 0xC000_0000 | (ov_idx * 8);
-                        cell_ref.insert_mru(
-                            prop_ic.shape_id,
-                            prop_ic.target_shape_id,
-                            enc,
-                            self.vm.proto_epoch,
-                        );
+                        self.slab_layout.inits.push(SlabCellInit::SetMru {
+                            idx: set_cell_idx,
+                            shape: old_ref,
+                            new_shape: new_ref,
+                            off: enc,
+                            use_proto_epoch: true,
+                        });
                     }
                 }
             } else if prop_ic.state == 4 {
@@ -1637,7 +1767,14 @@
                             let bo = (oi * 8) as i32;
                             (0x8000_0000 | (oi * 8), true, oi, bo)
                         };
-                        cell_ref.insert_mru(e.shape_id, e.shape_id, enc, 0);
+                        let sref = self.shape_ref_for_preseed(e.shape_id);
+                        self.slab_layout.inits.push(SlabCellInit::SetMru {
+                            idx: set_cell_idx,
+                            shape: sref,
+                            new_shape: sref,
+                            off: enc,
+                            use_proto_epoch: false,
+                        });
                         if poly_clean && poly_n < 3 {
                             poly_entries[poly_n] = PolySetOwnEntry {
                                 shape: e.shape_id,
@@ -1721,8 +1858,7 @@
                 let not_re = self.a.create_label();
                 self.a.cmp_m8_i(Reg::Rax, 4, ObjKind::RegExp as u8);
                 self.a.jcc(Cc::Ne, not_re);
-                self.a
-                    .cmp_m32_i(Reg::Rax, 0, self.vm.heap.regexp_root_shape as i32);
+                self.emit_cmp_shape_mem(Reg::Rax, 0, self.vm.heap.regexp_root_shape, Reg::R8);
                 self.a.jcc(Cc::Ne, cold_miss);
                 self.a.test_m8_i(Reg::Rax, 5, FLAG_FROZEN | FLAG_HAS_OWN_META);
                 self.a.jcc(Cc::Ne, cold_miss);
@@ -1756,13 +1892,13 @@
                 } => {
                     if adaptive {
                         // Large (>= 6 props) object: 1-load self-adaptive `mono_shape` check!
-                        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                        self.emit_load_ic_ptr(Reg::R8, cell_off);
                         self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
                         self.a.cmp_rm32(Reg::R9, Reg::R8, 56);
                         self.a.jcc(Cc::Ne, cold_miss);
                     } else {
                         // Compact (< 6 props) object: 0-cell-load direct shape compare!
-                        self.a.cmp_m32_i(Reg::Rax, 0, shape as i32);
+                        self.emit_cmp_shape_mem(Reg::Rax, 0, shape, Reg::R8);
                         self.a.jcc(Cc::Ne, cold_miss);
                     }
                     self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
@@ -1778,7 +1914,7 @@
                 }
                 MonoSetFast::OwnOverflow { ov_idx, byte_off } => {
                     // 1-load self-adaptive `mono_shape` overflow overwrite (`S_old -> S_new`)!
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.emit_load_ic_ptr(Reg::R8, cell_off);
                     self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 56);
                     self.a.jcc(Cc::Ne, cold_miss);
@@ -1811,15 +1947,12 @@
                     byte_off,
                 } => {
                     // Ultra-fast straight-line monomorphic inline shape transition on hot page!
-                    self.a.cmp_m32_i(Reg::Rax, 0, old_shape as i32);
+                    self.emit_cmp_shape_mem(Reg::Rax, 0, old_shape, Reg::R8);
                     self.a.jcc(Cc::Ne, cold_miss);
-                    self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                    self.a
-                        .mov_r_imm64(Reg::R8, self.plan.snapshot_proto_epoch);
-                    self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                    self.emit_cmp_proto_epoch(Reg::Rcx, Reg::R8, self.plan.snapshot_proto_epoch);
                     self.a.jcc(Cc::Ne, cold_miss);
                     self.a.mov_mr64(Reg::Rax, byte_off, Reg::Rdx);
-                    self.a.mov_mi32(Reg::Rax, 0, new_shape as i32);
+                    self.emit_store_shape_mem(Reg::Rax, 0, new_shape, Reg::R8);
                     self.a.mov_r_imm32(Reg::Rcx, (slot as u32) + 1);
                     self.a.mov_mr16(Reg::Rax, 6, Reg::Rcx);
                     self.emit_write_barrier_for_val(
@@ -1856,7 +1989,7 @@
                         }
                     }
                     for i in 0..n {
-                        self.a.cmp32_ri(Reg::R9, entries[i].shape as i32);
+                        self.emit_cmp_shape_reg(Reg::R9, entries[i].shape, Reg::R8);
                         self.a.jcc(Cc::E, uniq[etgt[i]].3);
                     }
                     self.a.jmp(cold_miss);
@@ -1899,7 +2032,7 @@
                     // `set_prop_thunk` returns `Eax = 0` on Way 0..3 / `SetPropStubEntry` overwrites so
                     // active `BB-ShapeCSE` slots stay 100% preserved!).
                     self.a.mov_rm32(Reg::R9, Reg::Rax, 0);
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.emit_load_ic_ptr(Reg::R8, cell_off);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                     self.a.jcc(Cc::Ne, cold_miss);
                     self.a.mov_rm32(Reg::Rcx, Reg::R8, 32);
@@ -1941,7 +2074,7 @@
                 };
             self.a.mov_r_imm64(Reg::Rcx, packed_atom_ic);
             self.a.mov_r_imm64(Reg::R8, self.site_val(pc));
-            self.a.mov_r_imm64(Reg::R9, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R9, cell_off);
             if self.cold_thunks.set_prop_thunk != 0 {
                 self.a
                     .mov_r_imm64(Reg::R11, self.cold_thunks.set_prop_thunk as u64);

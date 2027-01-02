@@ -39,6 +39,13 @@ impl JitBackend for TestTurboBackend {
             .map(|(f, _)| f)
     }
 
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            turbo_ic_bases_ptr: self.turbo.ic_bases_ptr(),
+            ..Default::default()
+        }
+    }
+
     fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         match self.compile_chunk(vm, chunk_idx) {
             Some(func) => JitCompileOutcome::Compiled {
@@ -105,6 +112,7 @@ fn assert_turbo_parity(
         vm.jit_entries[idx] = Some(jit_fn);
         vm.jit_tiers[idx] = JIT_TIER_TURBO;
     }
+    vm.turbo_ic_bases_ptr = backend.turbo.ic_bases_ptr();
     let actual = call_str(&mut vm, driver_fn);
     assert_eq!(
         actual, expected,
@@ -243,10 +251,11 @@ function run() {
     for r in roots1 {
         vm.push_host_root(r);
     }
+    vm.turbo_ic_bases_ptr = turbo.ic_bases_ptr();
     vm.jit_entries[cidx] = Some(f1);
     vm.jit_tiers[cidx] = JIT_TIER_TURBO;
 
-    // First run triggers 1 deopt at PC A (`"str_" + 5`), recorded in `TurboDeoptLog`.
+    // First run triggers 1 deopt at PC A (`"str_" + 5`), recorded in `Vm::turbo_deopt_logs`.
     let out1 = call_str(&mut vm, "run");
     assert_eq!(out1, expected);
 
@@ -255,6 +264,7 @@ function run() {
     for r in roots2 {
         vm.push_host_root(r);
     }
+    vm.turbo_ic_bases_ptr = turbo.ic_bases_ptr();
     vm.jit_entries[cidx] = Some(f2);
     vm.jit_tiers[cidx] = JIT_TIER_TURBO;
 

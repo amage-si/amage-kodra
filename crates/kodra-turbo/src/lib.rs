@@ -24,9 +24,11 @@ pub mod pea;
 pub mod regalloc;
 pub mod verify;
 
-use kodra_vm::{JitFn, Value, Vm};
+use kodra_vm::{BundleSnapshotFp, CanonicalShapeRecipe, JitFn, Value, Vm};
 use kodra_x64::exec_mem::ExecMem;
 use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// Telemetry counters for Tier-3 (`kodra-turbo`).
@@ -50,31 +52,323 @@ pub struct TurboCompiledChunk {
     pub compiled_proto_epoch: Option<u64>,
 }
 
-/// Per-chunk ring buffer of bytecode PCs that triggered a Tier-3 deopt (written directly by
-/// cold deopt tails without modifying `kodra-vm`!). Enables surgical per-PC deopt bailout on
-/// recompile instead of globally disabling speculation across the entire function.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct TurboDeoptLog {
-    pub count: u32,
-    pub pcs: [u32; 16],
+/// Key identifying a shareable Tier-3 Turbo compiled artifact across pooled VMs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SharedTurboKey {
+    pub fp: BundleSnapshotFp,
+    pub chunk_code_ptr: usize,
+    pub chunk_idx: u32,
+    pub deopt_sig: u64,
 }
 
-/// Top-level Tier-3 whole-function CFG-SSA compiler engine (owns compiled entries, shared
-/// register-preserving IC stubs, per-chunk pinned IC arenas freed once `Vm` drains evicted chunk
-/// indices via `take_evicted_jit_chunks`, and telemetry).
+/// Observability counters for [`SharedTurboPool`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SharedTurboStatsSnapshot {
+    pub compiles: usize,
+    pub hits: usize,
+    pub hydrated: usize,
+    pub dedup_races: usize,
+    pub code_bytes: usize,
+    pub entries: usize,
+}
+
+/// Immutable, `Send + Sync` Tier-3 Turbo native artifact shared across pooled VMs.
+/// All per-VM IC cells and post-checkpoint resolved `ShapeId`s live exclusively in each VM's
+/// private [`codegen::TurboIcSlab`] addressed through `[Rsp + OFF_IC_BASE]`.
+pub struct SharedTurboChunk {
+    pub func: JitFn,
+    pub code_bytes: usize,
+    pub slab_layout: Arc<codegen::TurboIcSlabLayout>,
+    pub shape_alloc_required: Arc<[bool]>,
+    pub roots: Arc<[Value]>,
+    pub max_obj_id: Option<u32>,
+    pub max_str_id: Option<u32>,
+    pub max_uv_id: Option<u32>,
+    pub compiled_proto_epoch: Option<u64>,
+    _deopt_table: Option<Arc<codegen::CompiledDeoptTable>>,
+    _chunk_code: Arc<kodra_bytecode::ChunkCode>,
+}
+
+// SAFETY: `func` points into immutable executable machine code pinned by `SharedTurboPool`'s
+// `Arc<Mutex<ExecMem>>`; `_deopt_table` is immutable (`Sync`); `_chunk_code` prevents pointer-ABA.
+unsafe impl Send for SharedTurboChunk {}
+unsafe impl Sync for SharedTurboChunk {}
+
+#[derive(Default)]
+struct SharedTurboStats {
+    compiles: AtomicUsize,
+    hits: AtomicUsize,
+    hydrated: AtomicUsize,
+    dedup_races: AtomicUsize,
+    code_bytes: AtomicUsize,
+}
+
+/// Process-wide thread-safe (`Send + Sync`) Tier-3 Turbo machine-code pool shared across pooled
+/// VMs executing the same bundle snapshot.
+///
+/// Field drop order is significant: `exec_mem` is declared before `entries` so executable slabs
+/// drop before pinned immutable `CompiledDeoptTable` / `ChunkCode` allocations.
+pub struct SharedTurboPool {
+    exec_mem: Arc<Mutex<ExecMem>>,
+    entries: RwLock<FxHashMap<SharedTurboKey, Arc<SharedTurboChunk>>>,
+    hydrate_index: RwLock<FxHashMap<BundleSnapshotFp, Vec<(u32, usize, Arc<SharedTurboChunk>)>>>,
+    stats: SharedTurboStats,
+}
+
+impl SharedTurboPool {
+    pub fn with_exec_mem(exec_mem: Arc<Mutex<ExecMem>>) -> Self {
+        Self {
+            exec_mem,
+            entries: RwLock::new(FxHashMap::default()),
+            hydrate_index: RwLock::new(FxHashMap::default()),
+            stats: SharedTurboStats::default(),
+        }
+    }
+
+    pub fn lookup(&self, key: &SharedTurboKey) -> Option<Arc<SharedTurboChunk>> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let found = guard.get(key).cloned();
+        if found.is_some() {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_or_get(
+        &self,
+        key: SharedTurboKey,
+        assembled: codegen::AssembledTurbo,
+        shape_alloc_required: Vec<bool>,
+        roots: Vec<Value>,
+        max_obj_id: Option<u32>,
+        max_str_id: Option<u32>,
+        max_uv_id: Option<u32>,
+        compiled_proto_epoch: Option<u64>,
+        chunk_code: Arc<kodra_bytecode::ChunkCode>,
+    ) -> Result<(Arc<SharedTurboChunk>, bool), String> {
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = entries.get(&key) {
+            self.stats.dedup_races.fetch_add(1, Ordering::Relaxed);
+            return Ok((Arc::clone(existing), false));
+        }
+        let code_bytes = assembled.code.len();
+        let ptr = {
+            let mut mem = self.exec_mem.lock().unwrap_or_else(|e| e.into_inner());
+            mem.emit_code(&assembled.code)
+                .map_err(|e| format!("Shared ExecMem Turbo emit failed: {e}"))?
+        };
+        let func: JitFn = unsafe { std::mem::transmute(ptr) };
+        let entry = Arc::new(SharedTurboChunk {
+            func,
+            code_bytes,
+            slab_layout: assembled.slab_layout,
+            shape_alloc_required: Arc::from(shape_alloc_required),
+            roots: Arc::from(roots),
+            max_obj_id,
+            max_str_id,
+            max_uv_id,
+            compiled_proto_epoch,
+            _deopt_table: assembled.deopt_table,
+            _chunk_code: chunk_code,
+        });
+        entries.insert(key, Arc::clone(&entry));
+        drop(entries);
+
+        {
+            let mut hi = self.hydrate_index.write().unwrap_or_else(|e| e.into_inner());
+            let list = hi.entry(key.fp).or_default();
+            if let Some(slot) = list
+                .iter_mut()
+                .find(|(cidx, cptr, _)| *cidx == key.chunk_idx && *cptr == key.chunk_code_ptr)
+            {
+                slot.2 = Arc::clone(&entry);
+            } else {
+                list.push((key.chunk_idx, key.chunk_code_ptr, Arc::clone(&entry)));
+            }
+        }
+        self.stats.compiles.fetch_add(1, Ordering::Relaxed);
+        self.stats.code_bytes.fetch_add(code_bytes, Ordering::Relaxed);
+        Ok((entry, true))
+    }
+
+    pub fn entries_for_fp(&self, fp: BundleSnapshotFp) -> Vec<(u32, usize, Arc<SharedTurboChunk>)> {
+        let hi = self.hydrate_index.read().unwrap_or_else(|e| e.into_inner());
+        hi.get(&fp).cloned().unwrap_or_default()
+    }
+
+    pub fn record_hydrated(&self, n: usize) {
+        if n > 0 {
+            self.stats.hydrated.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    pub fn stats_snapshot(&self) -> SharedTurboStatsSnapshot {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner()).len();
+        SharedTurboStatsSnapshot {
+            compiles: self.stats.compiles.load(Ordering::Relaxed),
+            hits: self.stats.hits.load(Ordering::Relaxed),
+            hydrated: self.stats.hydrated.load(Ordering::Relaxed),
+            dedup_races: self.stats.dedup_races.load(Ordering::Relaxed),
+            code_bytes: self.stats.code_bytes.load(Ordering::Relaxed),
+            entries,
+        }
+    }
+}
+
+/// Canonical order-insensitive hash of a chunk's recorded Turbo deopt PCs (`0` when empty).
+fn compute_deopt_sig(pcs: &[u32]) -> u64 {
+    if pcs.is_empty() {
+        return 0;
+    }
+    let mut sorted = [0u32; 16];
+    let n = pcs.len().min(sorted.len());
+    sorted[..n].copy_from_slice(&pcs[..n]);
+    sorted[..n].sort_unstable();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut prev = u32::MAX;
+    for &pc in &sorted[..n] {
+        if pc != prev {
+            prev = pc;
+            h ^= pc as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Per-VM contiguous IC slab store indexed by `chunk_idx`, keeping replaced/evicted slabs alive
+/// until `reclaim_retired()` runs once `Vm` clears `jit_entries` at `jit_depth == 0`.
+#[derive(Default)]
+struct TurboIcStore {
+    bases: Vec<*mut u8>,
+    slabs: Vec<Option<codegen::TurboIcSlab>>,
+    retired_slabs: Vec<codegen::TurboIcSlab>,
+    retired_chunks: Vec<usize>,
+    /// Private (non-shared) per-chunk deopt side-tables (kept alive until `reclaim_retired()`).
+    private_deopt_tables: FxHashMap<usize, Vec<Arc<codegen::CompiledDeoptTable>>>,
+    retired_deopt_tables: Vec<Arc<codegen::CompiledDeoptTable>>,
+}
+
+impl TurboIcStore {
+    #[inline]
+    fn bases_ptr(&self) -> *const *mut u8 {
+        if self.bases.is_empty() {
+            std::ptr::null()
+        } else {
+            self.bases.as_ptr()
+        }
+    }
+
+    fn install(
+        &mut self,
+        chunk_idx: usize,
+        mut slab: codegen::TurboIcSlab,
+        private_deopt: Option<Arc<codegen::CompiledDeoptTable>>,
+    ) {
+        if chunk_idx >= self.bases.len() {
+            let new_len = chunk_idx + 1;
+            self.bases.resize(new_len, std::ptr::null_mut());
+            self.slabs.resize_with(new_len, || None);
+        }
+        if let Some(old) = self.slabs[chunk_idx].take() {
+            self.retired_slabs.push(old);
+        }
+        self.bases[chunk_idx] = slab.base_ptr();
+        self.slabs[chunk_idx] = Some(slab);
+        if let Some(dt) = private_deopt {
+            self.private_deopt_tables
+                .entry(chunk_idx)
+                .or_default()
+                .push(dt);
+        }
+    }
+
+    fn evict_chunk(&mut self, chunk_idx: usize) {
+        if let Some(slot) = self.slabs.get_mut(chunk_idx) {
+            if let Some(mut old) = slot.take() {
+                old.scrub(0, false, true);
+                self.retired_slabs.push(old);
+                self.retired_chunks.push(chunk_idx);
+            }
+        }
+        if let Some(dts) = self.private_deopt_tables.remove(&chunk_idx) {
+            self.retired_deopt_tables.extend(dts);
+        }
+    }
+
+    fn scrub_active(&mut self, obj_wm: usize, prefix_intact: bool) {
+        for slab in self.slabs.iter_mut().flatten() {
+            slab.scrub(obj_wm, prefix_intact, false);
+        }
+        for slab in &mut self.retired_slabs {
+            slab.scrub(0, false, true);
+        }
+    }
+
+    fn forget_chunks_from(&mut self, chunks_len: usize) {
+        if self.slabs.len() > chunks_len {
+            for slot in &mut self.slabs[chunks_len..] {
+                if let Some(mut old) = slot.take() {
+                    old.scrub(0, false, true);
+                    self.retired_slabs.push(old);
+                }
+            }
+            self.slabs.truncate(chunks_len);
+            self.bases.truncate(chunks_len);
+        }
+        let to_retire: Vec<usize> = self
+            .private_deopt_tables
+            .keys()
+            .copied()
+            .filter(|&c| c >= chunks_len)
+            .collect();
+        for c in to_retire {
+            if let Some(dts) = self.private_deopt_tables.remove(&c) {
+                self.retired_deopt_tables.extend(dts);
+            }
+        }
+        if self.private_deopt_tables.capacity() > 64
+            && self.private_deopt_tables.len() * 4 < self.private_deopt_tables.capacity()
+        {
+            self.private_deopt_tables.shrink_to_fit();
+        }
+    }
+
+    fn reclaim_retired(&mut self) {
+        for cidx in self.retired_chunks.drain(..) {
+            if cidx < self.bases.len() && self.slabs.get(cidx).is_none_or(|s| s.is_none()) {
+                self.bases[cidx] = std::ptr::null_mut();
+            }
+        }
+        self.retired_slabs.clear();
+        self.retired_deopt_tables.clear();
+        if self.retired_slabs.capacity() > 64 {
+            self.retired_slabs.shrink_to_fit();
+        }
+        if self.retired_deopt_tables.capacity() > 64 {
+            self.retired_deopt_tables.shrink_to_fit();
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.slabs.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// Top-level Tier-3 whole-function CFG-SSA compiler engine (owns compiled metadata, per-VM
+/// contiguous IC slabs, optional handle to a process-wide [`SharedTurboPool`], and telemetry).
 #[derive(Default)]
 pub struct TurboEngine {
     compiled: FxHashMap<usize, TurboCompiledChunk>,
-    shared_stubs: Option<codegen::TurboSharedStubs>,
-    chunk_arenas: FxHashMap<usize, codegen::TurboChunkArenas>,
-    /// Per-chunk pinned deopt PC rings (68 B each, cleared in `forget_chunks_from`).
-    deopt_logs: FxHashMap<usize, Box<TurboDeoptLog>>,
-    /// Arenas belonging to chunks evicted during checkpoint restore / `proto_epoch` bump.
-    /// Kept alive & scrubbed until `reclaim_evicted_arenas()` is called once `Vm` takes
-    /// `evicted_jit_chunks` and clears `vm.jit_entries[cidx]`, preventing UAF if a caller
-    /// does not drain `take_evicted_jit_chunks()`.
-    pending_evicted_arenas: Vec<codegen::TurboChunkArenas>,
+    ic_store: TurboIcStore,
+    shared_pool: Option<Arc<SharedTurboPool>>,
+    /// Keeps adopted shared chunks pinned on this engine until drop.
+    adopted_shared: Vec<Arc<SharedTurboChunk>>,
     pub stats: TurboStats,
 }
 
@@ -83,13 +377,115 @@ impl TurboEngine {
         Self::default()
     }
 
+    pub fn with_shared_pool(pool: Arc<SharedTurboPool>) -> Self {
+        Self {
+            shared_pool: Some(pool),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn ic_bases_ptr(&self) -> *const *mut u8 {
+        self.ic_store.bases_ptr()
+    }
+
     #[inline]
     pub fn is_supported(&self) -> bool {
         cfg!(all(target_arch = "x86_64", unix))
     }
 
+    /// Hydrate pre-compiled Tier-3 Turbo entries from the attached [`SharedTurboPool`] into `vm`
+    /// right after `capture_request_checkpoint()`, resolving any post-checkpoint canonical shapes
+    /// into this VM's `ShapeTable` and installing per-VM IC slabs so Request #1 runs native x86-64.
+    pub fn hydrate_from_shared_pool(&mut self, vm: &mut Vm) -> usize {
+        let Some(pool) = self.shared_pool.clone() else {
+            return 0;
+        };
+        if vm.gc_ran_since_checkpoint() || !vm.is_proto_clean_for_checkpoint() {
+            return 0;
+        }
+        let Some(cfp) = vm.last_ckpt_fp() else {
+            return 0;
+        };
+        let mut candidate_fps: [Option<BundleSnapshotFp>; 2] = [None, None];
+        let mut n_fps = 0usize;
+        if let Some(bfp) = vm.base_snapshot_fp() {
+            if cfp.proto_epoch == bfp.proto_epoch {
+                candidate_fps[n_fps] = Some(bfp);
+                n_fps += 1;
+            }
+        }
+        if candidate_fps[0] != Some(cfp) {
+            candidate_fps[n_fps] = Some(cfp);
+            n_fps += 1;
+        }
+        if n_fps == 0 {
+            return 0;
+        }
+        let mut hydrated = 0usize;
+        for fp in candidate_fps[..n_fps].iter().flatten().copied() {
+            let entries = pool.entries_for_fp(fp);
+            for (cidx_u32, cptr, shared) in entries {
+                let cidx = cidx_u32 as usize;
+                if cidx >= vm.program.chunks.len()
+                    || vm.is_request_chunk(cidx)
+                    || vm.has_jit_entry(cidx)
+                {
+                    continue;
+                }
+                let ch = &vm.program.chunks[cidx];
+                if Arc::as_ptr(&ch.shared) as usize != cptr {
+                    continue;
+                }
+                if shared
+                    .compiled_proto_epoch
+                    .is_some_and(|ep| ep != u64::MAX && ep != vm.proto_epoch)
+                {
+                    continue;
+                }
+                let mut slab = codegen::TurboIcSlab::from_layout(&shared.slab_layout);
+                if !shared.slab_layout.shape_recipes.is_empty() {
+                    let dst = slab.local_shapes_mut();
+                    for (i, recipe) in shared.slab_layout.shape_recipes.iter().enumerate() {
+                        vm.mark_checkpoint_proto_durable(recipe.proto_oid);
+                        dst[i] = vm.heap.shapes.resolve_canonical_recipe(recipe);
+                    }
+                }
+                self.ic_store.install(cidx, slab, None);
+                self.compiled.insert(
+                    cidx,
+                    TurboCompiledChunk {
+                        func: shared.func,
+                        code_bytes: shared.code_bytes,
+                        max_obj_id: shared.max_obj_id,
+                        max_str_id: shared.max_str_id,
+                        max_uv_id: shared.max_uv_id,
+                        after_gc: false,
+                        compiled_proto_epoch: shared.compiled_proto_epoch,
+                    },
+                );
+                for &r in shared.roots.iter() {
+                    vm.push_jit_trace_root(r);
+                }
+                vm.install_hydrated_chunk(
+                    cidx,
+                    shared.func,
+                    kodra_vm::JIT_TIER_TURBO,
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                self.adopted_shared.push(shared);
+                hydrated += 1;
+            }
+        }
+        pool.record_hydrated(hydrated);
+        hydrated
+    }
+
     /// Compile `chunk_idx` through the full Tier-3 pipeline (SSA Build -> Whole-Function Opt ->
-    /// Linear Scan RegAlloc -> x86-64 Codegen) into `exec_mem`.
+    /// Linear Scan RegAlloc -> x86-64 Codegen) into `exec_mem` (or the attached [`SharedTurboPool`]).
     pub fn compile_chunk(
         &mut self,
         exec_mem: &mut ExecMem,
@@ -100,26 +496,103 @@ impl TurboEngine {
             return Err("unsupported_arch");
         }
         let t0 = Instant::now();
-        let (deopt_log_ptr, deopt_pcs_buf, deopt_pcs_len) = {
-            let log = self
-                .deopt_logs
-                .entry(chunk_idx)
-                .or_insert_with(|| Box::new(TurboDeoptLog::default()));
-            let ptr = &mut **log as *mut TurboDeoptLog as usize;
-            let len = (log.count as usize).min(log.pcs.len());
-            (ptr, log.pcs, len)
-        };
-        let (mut func, mut roots) = match builder::SsaBuilder::build_with_deopt_pcs(
-            vm,
-            chunk_idx,
-            &deopt_pcs_buf[..deopt_pcs_len],
-        ) {
-            Ok(v) => v,
-            Err(why) => {
-                self.stats.rejected_chunks += 1;
-                return Err(why);
+        let deopt_pcs = vm.turbo_deopt_pcs(chunk_idx as u32);
+        let deopt_sig = compute_deopt_sig(deopt_pcs);
+
+        // Check if this chunk is a candidate for the shared Tier-3 pool.
+        let proto_clean = vm.is_proto_clean_for_checkpoint();
+        let base_fp_opt = vm.base_snapshot_fp().filter(|bfp| {
+            chunk_idx < bfp.chunks_len as usize
+                && proto_clean
+                && vm
+                    .last_ckpt_fp()
+                    .is_some_and(|cfp| cfp.proto_epoch == bfp.proto_epoch)
+        });
+        let shared_ctx = self.shared_pool.as_ref().and_then(|pool| {
+            let ch = vm.program.chunks.get(chunk_idx)?;
+            if vm.is_request_chunk(chunk_idx) || Arc::strong_count(&ch.shared) < 2 {
+                return None;
             }
-        };
+            let fp = vm.last_ckpt_fp()?;
+            if vm.gc_ran_since_checkpoint() || !proto_clean {
+                return None;
+            }
+            let key = SharedTurboKey {
+                fp,
+                chunk_code_ptr: Arc::as_ptr(&ch.shared) as usize,
+                chunk_idx: chunk_idx as u32,
+                deopt_sig,
+            };
+            Some((Arc::clone(pool), fp, key, Arc::clone(&ch.shared)))
+        });
+
+        // Fast-path pool HIT (base image prefix first, then full bundle checkpoint) BEFORE SSA!
+        if let Some((ref pool, _, key, _)) = shared_ctx {
+            let hit = base_fp_opt
+                .filter(|bfp| *bfp != key.fp)
+                .and_then(|bfp| {
+                    let bkey = SharedTurboKey { fp: bfp, ..key };
+                    pool.lookup(&bkey)
+                })
+                .or_else(|| pool.lookup(&key));
+            if let Some(shared) = hit {
+                if shared
+                    .compiled_proto_epoch
+                    .is_none_or(|ep| ep == u64::MAX || ep == vm.proto_epoch)
+                {
+                    let mut slab = codegen::TurboIcSlab::from_layout(&shared.slab_layout);
+                    let mut shapes_ok = true;
+                    if !shared.slab_layout.shape_recipes.is_empty() {
+                        let dst = slab.local_shapes_mut();
+                        for (i, recipe) in shared.slab_layout.shape_recipes.iter().enumerate() {
+                            match vm.heap.shapes.find_canonical_recipe(recipe) {
+                                Some(sid) => dst[i] = sid,
+                                None => {
+                                    if shared
+                                        .shape_alloc_required
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        shapes_ok = false;
+                                        break;
+                                    }
+                                    dst[i] = u32::MAX;
+                                }
+                            }
+                        }
+                    }
+                    if shapes_ok {
+                        self.ic_store.install(chunk_idx, slab, None);
+                        self.compiled.insert(
+                            chunk_idx,
+                            TurboCompiledChunk {
+                                func: shared.func,
+                                code_bytes: shared.code_bytes,
+                                max_obj_id: shared.max_obj_id,
+                                max_str_id: shared.max_str_id,
+                                max_uv_id: shared.max_uv_id,
+                                after_gc: false,
+                                compiled_proto_epoch: shared.compiled_proto_epoch,
+                            },
+                        );
+                        let roots = shared.roots.to_vec();
+                        let func = shared.func;
+                        self.adopted_shared.push(shared);
+                        return Ok((func, roots));
+                    }
+                }
+            }
+        }
+
+        let (mut func, mut roots) =
+            match builder::SsaBuilder::build_with_deopt_pcs(vm, chunk_idx, deopt_pcs) {
+                Ok(v) => v,
+                Err(why) => {
+                    self.stats.rejected_chunks += 1;
+                    return Err(why);
+                }
+            };
 
         let pre_insts: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
         opt::optimize(&mut func);
@@ -132,42 +605,328 @@ impl TurboEngine {
         }
         let post_insts: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
         let ra = regalloc::allocate_registers(&func);
-        let stubs = match self.shared_stubs {
-            Some(s) => s,
-            None => {
-                let s = match codegen::emit_shared_ic_stubs(exec_mem) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        self.stats.rejected_chunks += 1;
-                        return Err("stub_emit_failed");
-                    }
-                };
-                self.shared_stubs = Some(s);
-                s
+        let stubs = match codegen::global_shared_ic_stubs() {
+            Ok(s) => s,
+            Err(_) => {
+                self.stats.rejected_chunks += 1;
+                return Err("stub_emit_failed");
             }
         };
-        let compiled = match codegen::compile_to_x64_with_deopt_log(
-            exec_mem,
-            stubs,
-            vm,
-            &func,
-            &ra,
-            deopt_log_ptr,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
-                    eprintln!("[TURBO] codegen failed chunk={chunk_idx}: {e}");
-                }
-                self.stats.rejected_chunks += 1;
-                return Err("codegen_failed");
+
+        // Scan final live IR + builder roots BEFORE codegen to capture EVERY embedded object,
+        // string, upvalue, atom, chunk_idx, shape_id, and `proto_epoch` assumption!
+        let mut max_oid: Option<u32> = None;
+        let mut max_sid: Option<u32> = None;
+        let mut max_uv: Option<u32> = None;
+        let mut max_atom: Option<u32> = None;
+        let mut max_chunk_ref: Option<u32> = None;
+        let mut has_unshareable_prim = false;
+        let mut compiled_proto_epoch: Option<u64> = None;
+        let mut shape_slot_map: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut shape_recipes: Vec<CanonicalShapeRecipe> = Vec::new();
+        let mut shape_local_ids: Vec<u32> = Vec::new();
+        let mut shape_alloc_required: Vec<bool> = Vec::new();
+        let mut shapes_shareable = shared_ctx.is_some();
+
+        let shared_fp = shared_ctx.as_ref().map(|(_, fp, _, _)| *fp);
+
+        for &r in &roots {
+            if let Some(o) = r.as_obj_id() {
+                max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
+            } else if let Some(s) = r.as_str_id() {
+                max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
+            } else if r.as_sym_id().is_some() || r.as_bigint_id().is_some() {
+                has_unshareable_prim = true;
             }
+        }
+
+        let mut max_direct_shape: Option<u32> = None;
+        let mut register_shape = |sid: u32, is_alloc: bool| {
+            let Some(fp) = shared_fp else {
+                return;
+            };
+            if !shapes_shareable {
+                return;
+            }
+            if sid < fp.shapes_len {
+                max_direct_shape = Some(max_direct_shape.map_or(sid, |m| m.max(sid)));
+                return;
+            }
+            if let Some(&slot) = shape_slot_map.get(&sid) {
+                if is_alloc {
+                    shape_alloc_required[slot as usize] = true;
+                }
+                return;
+            }
+            match vm.heap.shapes.extract_canonical_recipe(
+                sid,
+                fp.objects_len as usize,
+                fp.interner_len as usize,
+            ) {
+                Some(recipe) => {
+                    let slot = shape_recipes.len() as u32;
+                    shape_slot_map.insert(sid, slot);
+                    shape_recipes.push(recipe);
+                    shape_local_ids.push(sid);
+                    shape_alloc_required.push(is_alloc);
+                }
+                None => {
+                    shapes_shareable = false;
+                }
+            }
+        };
+
+        for &bb in &ra.block_order {
+            for &iid in &func.blocks[bb.idx()].insts {
+                match func.insts[iid.idx()].op {
+                    ir::Op::ConstTagged(bits)
+                    | ir::Op::GuardExactBits { expected: bits, .. }
+                    | ir::Op::CallDirectChunk {
+                        callee_bits: bits, ..
+                    } => {
+                        if let ir::Op::CallDirectChunk { chunk_idx: ci, .. } =
+                            func.insts[iid.idx()].op
+                        {
+                            max_chunk_ref = Some(max_chunk_ref.map_or(ci, |m| m.max(ci)));
+                        }
+                        let v = Value::from_bits(bits);
+                        if let Some(o) = v.as_obj_id() {
+                            max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
+                            if !roots.contains(&v) {
+                                roots.push(v);
+                            }
+                        } else if let Some(s) = v.as_str_id() {
+                            max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
+                            if !roots.contains(&v) {
+                                roots.push(v);
+                            }
+                        } else if v.as_sym_id().is_some() || v.as_bigint_id().is_some() {
+                            has_unshareable_prim = true;
+                        }
+                    }
+                    ir::Op::CallFastNative { expected_oid, .. } => {
+                        max_oid = Some(max_oid.map_or(expected_oid, |m| m.max(expected_oid)));
+                        let v = Value::from_obj_id(expected_oid);
+                        if !roots.contains(&v) {
+                            roots.push(v);
+                        }
+                    }
+                    ir::Op::LoadProtoInline { proto_oid, .. }
+                    | ir::Op::LoadProtoOverflow { proto_oid, .. } => {
+                        max_oid = Some(max_oid.map_or(proto_oid, |m| m.max(proto_oid)));
+                        let v = Value::from_obj_id(proto_oid);
+                        if !roots.contains(&v) {
+                            roots.push(v);
+                        }
+                    }
+                    ir::Op::LoadClosedUpvalue { uv_id } => {
+                        max_uv = Some(max_uv.map_or(uv_id, |m| m.max(uv_id)));
+                    }
+                    ir::Op::GuardProtoEpoch { expected, .. } => {
+                        compiled_proto_epoch = Some(expected);
+                    }
+                    ir::Op::LoadGlobal { atom, .. }
+                    | ir::Op::StoreGlobal { atom, .. }
+                    | ir::Op::DefinePropGeneric { atom, .. } => {
+                        max_atom = Some(max_atom.map_or(atom.0, |m| m.max(atom.0)));
+                    }
+                    ir::Op::GetPropGeneric {
+                        atom, chunk_idx: ci, ..
+                    }
+                    | ir::Op::SetPropGeneric {
+                        atom, chunk_idx: ci, ..
+                    } => {
+                        max_atom = Some(max_atom.map_or(atom.0, |m| m.max(atom.0)));
+                        max_chunk_ref = Some(max_chunk_ref.map_or(ci, |m| m.max(ci)));
+                    }
+                    ir::Op::LoadConstStr { chunk_idx: ci, .. }
+                    | ir::Op::NewRegExp { chunk_idx: ci, .. }
+                    | ir::Op::GuardClosureChunk { chunk_idx: ci, .. } => {
+                        max_chunk_ref = Some(max_chunk_ref.map_or(ci, |m| m.max(ci)));
+                    }
+                    ir::Op::CreateClosure { target_chunk } => {
+                        max_chunk_ref =
+                            Some(max_chunk_ref.map_or(target_chunk, |m| m.max(target_chunk)));
+                    }
+                    ir::Op::GuardShape { shape_id, .. } => {
+                        register_shape(shape_id, false);
+                    }
+                    ir::Op::ShapeSwitch { cases, .. } => {
+                        for c in func.shape_case_slice(cases) {
+                            register_shape(c.shape_id, false);
+                        }
+                    }
+                    ir::Op::NewObjectLiteral {
+                        shape_id,
+                        chunk_idx: ci,
+                        fields,
+                        ..
+                    } => {
+                        max_chunk_ref = Some(max_chunk_ref.map_or(ci, |m| m.max(ci)));
+                        if shape_id != u32::MAX
+                            && func.value_list(fields).len() <= kodra_vm::INLINE_SLOTS
+                        {
+                            register_shape(shape_id, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Check lazy deopt materialization plans for any post-checkpoint chunk_idx references.
+        for did in 0..func.deopts.len() {
+            for obj in func.deopt_mat_plan(ir::DeoptId(did as u32)) {
+                if let ir::VirtualDeoptKind::ObjectLiteral { chunk_idx: ci, .. } = obj.kind {
+                    max_chunk_ref = Some(max_chunk_ref.map_or(ci, |m| m.max(ci)));
+                }
+            }
+        }
+
+        let can_share_base = base_fp_opt.is_some_and(|bfp| {
+            shapes_shareable
+                && !has_unshareable_prim
+                && max_oid.is_none()
+                && max_sid.is_none()
+                && max_uv.is_none()
+                && max_atom.is_none_or(|a| a < bfp.interner_len)
+                && max_chunk_ref.is_none_or(|c| c < bfp.chunks_len)
+                && compiled_proto_epoch.is_none_or(|ep| ep == vm.proto_epoch)
+                && max_direct_shape.is_none_or(|s| s < bfp.shapes_len)
+                && shape_recipes.iter().all(|r| {
+                    (r.proto_oid == kodra_vm::shape::INVALID_OBJ
+                        || r.proto_oid == bfp.object_proto
+                        || r.proto_oid == bfp.array_proto
+                        || r.proto_oid == bfp.string_proto)
+                        && r.prop_order.iter().all(|a| a.0 < bfp.interner_len)
+                })
+        });
+        let can_share = shared_ctx.as_ref().is_some_and(|(_, fp, _, _)| {
+            shapes_shareable
+                && !has_unshareable_prim
+                && max_oid.is_none_or(|o| o < fp.objects_len)
+                && max_sid.is_none_or(|s| s < fp.strings_len)
+                && max_uv.is_none_or(|u| u < fp.upvalues_len)
+                && max_atom.is_none_or(|a| a < fp.interner_len)
+                && max_chunk_ref.is_none_or(|c| c < fp.chunks_len)
+                && compiled_proto_epoch.is_none_or(|ep| ep == vm.proto_epoch)
+        });
+
+        let mut stored_proto_epoch = compiled_proto_epoch;
+        let (jit_fn, code_bytes) = if can_share {
+            let (pool, _, mut key, chunk_code) = shared_ctx.unwrap();
+            if can_share_base {
+                if let Some(bfp) = base_fp_opt {
+                    key.fp = bfp;
+                }
+            }
+            let assembled = match codegen::assemble_to_x64(
+                stubs,
+                vm,
+                &func,
+                &ra,
+                &shape_slot_map,
+                shape_recipes,
+                true,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
+                        eprintln!("[TURBO] shared codegen failed chunk={chunk_idx}: {e}");
+                    }
+                    self.stats.rejected_chunks += 1;
+                    return Err("codegen_failed");
+                }
+            };
+            let shared_proto_epoch = compiled_proto_epoch.map(|_| u64::MAX);
+            let (shared, inserted) = match pool.insert_or_get(
+                key,
+                assembled,
+                shape_alloc_required,
+                roots.clone(),
+                max_oid,
+                max_sid,
+                max_uv,
+                shared_proto_epoch,
+                chunk_code,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
+                        eprintln!("[TURBO] shared pool emit failed chunk={chunk_idx}: {e}");
+                    }
+                    self.stats.rejected_chunks += 1;
+                    return Err("codegen_failed");
+                }
+            };
+            let mut slab = codegen::TurboIcSlab::from_layout(&shared.slab_layout);
+            let mut shapes_ok = true;
+            if !shared.slab_layout.shape_recipes.is_empty() {
+                let dst = slab.local_shapes_mut();
+                if inserted && dst.len() == shape_local_ids.len() {
+                    dst.copy_from_slice(&shape_local_ids);
+                } else {
+                    for (i, recipe) in shared.slab_layout.shape_recipes.iter().enumerate() {
+                        match vm.heap.shapes.find_canonical_recipe(recipe) {
+                            Some(sid) => dst[i] = sid,
+                            None => {
+                                if shared
+                                    .shape_alloc_required
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    shapes_ok = false;
+                                    break;
+                                }
+                                dst[i] = u32::MAX;
+                            }
+                        }
+                    }
+                }
+            }
+            if shapes_ok {
+                self.ic_store.install(chunk_idx, slab, None);
+                let f = shared.func;
+                let cb = shared.code_bytes;
+                roots = shared.roots.to_vec();
+                stored_proto_epoch = shared.compiled_proto_epoch;
+                self.adopted_shared.push(shared);
+                (f, cb)
+            } else {
+                let compiled = match codegen::compile_to_x64(exec_mem, stubs, vm, &func, &ra) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
+                            eprintln!("[TURBO] private fallback failed chunk={chunk_idx}: {e}");
+                        }
+                        self.stats.rejected_chunks += 1;
+                        return Err("codegen_failed");
+                    }
+                };
+                self.ic_store
+                    .install(chunk_idx, compiled.slab, compiled.deopt_table);
+                (compiled.func, compiled.code_bytes)
+            }
+        } else {
+            let compiled = match codegen::compile_to_x64(exec_mem, stubs, vm, &func, &ra) {
+                Ok(c) => c,
+                Err(e) => {
+                    if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
+                        eprintln!("[TURBO] codegen failed chunk={chunk_idx}: {e}");
+                    }
+                    self.stats.rejected_chunks += 1;
+                    return Err("codegen_failed");
+                }
+            };
+            self.ic_store
+                .install(chunk_idx, compiled.slab, compiled.deopt_table);
+            (compiled.func, compiled.code_bytes)
         };
 
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.stats.compiled_chunks += 1;
         self.stats.total_compile_us += elapsed_us;
-        self.stats.total_code_bytes += compiled.code_bytes;
+        self.stats.total_code_bytes += code_bytes;
 
         if std::env::var_os("KODRA_TURBO_DEBUG").is_some() {
             let name = vm.program.chunks[chunk_idx]
@@ -175,12 +934,12 @@ impl TurboEngine {
                 .map(|a| vm.interner.resolve(a))
                 .unwrap_or("<anon>");
             eprintln!(
-                "[TURBO] COMPILED chunk={chunk_idx} ({name}) blocks={} insts={}->{} spills={} code={}B time={}us",
+                "[TURBO] COMPILED chunk={chunk_idx} ({name}) shared={can_share} blocks={} insts={}->{} spills={} code={}B time={}us",
                 func.blocks.len(),
                 pre_insts,
                 post_insts,
                 ra.num_spill_slots,
-                compiled.code_bytes,
+                code_bytes,
                 elapsed_us
             );
             if std::env::var_os("KODRA_TURBO_DUMP").is_some() {
@@ -211,158 +970,36 @@ impl TurboEngine {
             }
         }
 
-        // Scan final live IR + builder roots to capture EVERY embedded object, string, upvalue,
-        // and `proto_epoch` assumption for sound GC rooting & `RequestCheckpoint` eviction!
-        let mut max_oid: Option<u32> = None;
-        let mut max_sid: Option<u32> = None;
-        let mut max_uv: Option<u32> = None;
-        let mut compiled_proto_epoch: Option<u64> = None;
-        for &r in &roots {
-            if let Some(o) = r.as_obj_id() {
-                max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
-            } else if let Some(s) = r.as_str_id() {
-                max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
-            }
-        }
-        for &bb in &ra.block_order {
-            for &iid in &func.blocks[bb.idx()].insts {
-                match func.insts[iid.idx()].op {
-                    ir::Op::ConstTagged(bits)
-                    | ir::Op::GuardExactBits { expected: bits, .. }
-                    | ir::Op::CallDirectChunk {
-                        callee_bits: bits, ..
-                    } => {
-                        let v = Value::from_bits(bits);
-                        if let Some(o) = v.as_obj_id() {
-                            max_oid = Some(max_oid.map_or(o, |m| m.max(o)));
-                            if !roots.contains(&v) {
-                                roots.push(v);
-                            }
-                        } else if let Some(s) = v.as_str_id() {
-                            max_sid = Some(max_sid.map_or(s, |m| m.max(s)));
-                            if !roots.contains(&v) {
-                                roots.push(v);
-                            }
-                        }
-                    }
-                    ir::Op::CallFastNative { expected_oid, .. } => {
-                        max_oid = Some(max_oid.map_or(expected_oid, |m| m.max(expected_oid)));
-                        let v = Value::from_obj_id(expected_oid);
-                        if !roots.contains(&v) {
-                            roots.push(v);
-                        }
-                    }
-                    ir::Op::LoadProtoInline { proto_oid, .. }
-                    | ir::Op::LoadProtoOverflow { proto_oid, .. } => {
-                        max_oid = Some(max_oid.map_or(proto_oid, |m| m.max(proto_oid)));
-                        let v = Value::from_obj_id(proto_oid);
-                        if !roots.contains(&v) {
-                            roots.push(v);
-                        }
-                    }
-                    ir::Op::LoadClosedUpvalue { uv_id } => {
-                        max_uv = Some(max_uv.map_or(uv_id, |m| m.max(uv_id)));
-                    }
-                    ir::Op::GuardProtoEpoch { expected, .. } => {
-                        compiled_proto_epoch = Some(expected);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.chunk_arenas
-            .entry(chunk_idx)
-            .or_default()
-            .extend(compiled.arenas);
         self.compiled.insert(
             chunk_idx,
             TurboCompiledChunk {
-                func: compiled.func,
-                code_bytes: compiled.code_bytes,
+                func: jit_fn,
+                code_bytes,
                 max_obj_id: max_oid,
                 max_str_id: max_sid,
                 max_uv_id: max_uv,
                 after_gc: vm.gc_ran_since_checkpoint(),
-                compiled_proto_epoch,
+                compiled_proto_epoch: stored_proto_epoch,
             },
         );
-        Ok((compiled.func, roots))
+        Ok((jit_fn, roots))
     }
 
-    /// Forget code compiled for chunks `>= chunks_len`, freeing their pinned IC arenas.
+    /// Forget code compiled for chunks `>= chunks_len`, staging their pinned IC slabs for reclaim.
     pub fn forget_chunks_from(&mut self, chunks_len: usize) {
         self.compiled.retain(|&c, _| c < chunks_len);
-        self.chunk_arenas.retain(|&c, _| c < chunks_len);
-        self.deopt_logs.retain(|&c, _| c < chunks_len);
-        if self.chunk_arenas.capacity() > 64 && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity() {
-            self.chunk_arenas.shrink_to_fit();
-        }
+        self.ic_store.forget_chunks_from(chunks_len);
     }
 
-    /// Scrub an arena's mutable IC slots (keeping monotonic own-property `TurboPropIc` slots hot
-    /// when `scrub_all == false`, or resetting every IC slot when a chunk is being evicted).
-    fn scrub_arena(
-        arenas: &mut codegen::TurboChunkArenas,
-        obj_wm: usize,
-        prefix_intact: bool,
-        scrub_all: bool,
-    ) {
-        let clear_proto = |is_set_ic: bool, slot: &mut codegen::TurboPropIcSlot| {
-            // SetProp `kind == 3` (`InlineTransition`) and `kind == 4` (`OverflowTransition`)
-            // cache a `post_sh` ShapeId in `proto_oid`; GetProp `kind == 5` (`Absent`) depends on
-            // `watched_proto_atoms` and `kind == 6` (`ProtoGetter`) caches a getter closure OID +
-            // chunk index — always scrub on restore!
-            if scrub_all
-                || (is_set_ic && matches!(slot.kind, 3 | 4))
-                || (!is_set_ic && matches!(slot.kind, 5 | 6))
-                || (matches!(slot.kind, 3 | 4)
-                    && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
-            {
-                slot.shape_and_kind = u64::MAX;
-                slot.kind = 0;
-            }
-        };
-        for arena in &mut arenas.prop_ics {
-            for cell in arena.iter_mut() {
-                let is_set = (cell.s0.flags & codegen::PROP_IC_FLAG_IS_SET) != 0;
-                clear_proto(is_set, &mut cell.s0);
-                clear_proto(is_set, &mut cell.s1);
-            }
-        }
-        for arena in &mut arenas.call_ics {
-            for cell in arena.iter_mut() {
-                *cell = codegen::TurboCallIc::EMPTY;
-            }
-        }
-        for arena in &mut arenas.str_elem_ics {
-            for cell in arena.iter_mut() {
-                *cell = codegen::TurboStrElemIc::EMPTY;
-            }
-        }
-        for arena in &mut arenas.instanceof_ics {
-            for cell in arena.iter_mut() {
-                *cell = kodra_vm::InstanceofIcCell::EMPTY;
-            }
-        }
-        for arena in &mut arenas.const_str_ics {
-            for cell in arena.iter_mut() {
-                *cell = codegen::TurboConstStrIc::EMPTY;
-            }
-        }
-    }
-
-    /// Free arenas queued by previous evictions once `Vm` has drained `take_evicted_jit_chunks()`
-    /// and is clearing `vm.jit_entries[cidx]` with `jit_depth == 0`.
+    /// Free slabs & private deopt tables queued by previous evictions once `Vm` has drained
+    /// `take_evicted_jit_chunks()` and cleared `vm.jit_entries[cidx]` with `jit_depth == 0`.
     pub fn reclaim_evicted_arenas(&mut self) {
-        self.pending_evicted_arenas.clear();
-        if self.pending_evicted_arenas.capacity() > 64 {
-            self.pending_evicted_arenas.shrink_to_fit();
-        }
+        self.ic_store.reclaim_retired();
     }
 
     /// Evict compiled Tier-3 entries that reference post-checkpoint heap objects/strings/upvalues
     /// (or post-GC recycled IDs when `!prefix_intact || after_gc`), scrubbing & staging their IC
-    /// arenas for reclamation once `Vm` clears `jit_entries` via `take_evicted_jit_chunks()`!
+    /// slabs for reclamation once `Vm` clears `jit_entries` via `take_evicted_jit_chunks()`!
     pub fn evict_above_watermarks_ex(
         &mut self,
         obj_wm: usize,
@@ -375,6 +1012,7 @@ impl TurboEngine {
             let embeds_any_id =
                 e.max_obj_id.is_some() || e.max_str_id.is_some() || e.max_uv_id.is_some();
             let stale = ((e.after_gc || !prefix_intact) && embeds_any_id)
+                || (!prefix_intact && obj_wm == 0 && e.compiled_proto_epoch == Some(u64::MAX))
                 || e.max_obj_id.is_some_and(|o| (o as usize) >= obj_wm)
                 || e.max_str_id.is_some_and(|s| (s as usize) >= str_wm)
                 || e.max_uv_id.is_some_and(|u| (u as usize) >= uv_wm);
@@ -386,22 +1024,9 @@ impl TurboEngine {
             }
         });
         for &cidx in &evicted {
-            if let Some(mut arena) = self.chunk_arenas.remove(&cidx) {
-                Self::scrub_arena(&mut arena, 0, false, true);
-                self.pending_evicted_arenas.push(arena);
-            }
+            self.ic_store.evict_chunk(cidx);
         }
-        if self.chunk_arenas.capacity() > 64
-            && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity()
-        {
-            self.chunk_arenas.shrink_to_fit();
-        }
-        for arenas in self.chunk_arenas.values_mut() {
-            Self::scrub_arena(arenas, obj_wm, prefix_intact, false);
-        }
-        for arenas in &mut self.pending_evicted_arenas {
-            Self::scrub_arena(arenas, 0, false, true);
-        }
+        self.ic_store.scrub_active(obj_wm, prefix_intact);
         evicted
     }
 
@@ -412,12 +1037,14 @@ impl TurboEngine {
         self.evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact)
     }
 
-    /// Evict compiled Tier-3 chunks guarded by a stale `proto_epoch != epoch`, staging their arenas
+    /// Evict compiled Tier-3 chunks guarded by a stale `proto_epoch != epoch`, staging their slabs
     /// for reclamation once `Vm` clears `jit_entries[cidx]`.
     pub fn evict_stale_epoch(&mut self, epoch: u64) -> Vec<usize> {
         let mut evicted = Vec::new();
         self.compiled.retain(|&cidx, e| {
-            if e.compiled_proto_epoch.is_some_and(|ep| ep != epoch) {
+            if e.compiled_proto_epoch
+                .is_some_and(|ep| ep != u64::MAX && ep != epoch)
+            {
                 evicted.push(cidx);
                 false
             } else {
@@ -425,22 +1052,14 @@ impl TurboEngine {
             }
         });
         for &cidx in &evicted {
-            if let Some(mut arena) = self.chunk_arenas.remove(&cidx) {
-                Self::scrub_arena(&mut arena, 0, false, true);
-                self.pending_evicted_arenas.push(arena);
-            }
-        }
-        if self.chunk_arenas.capacity() > 64
-            && self.chunk_arenas.len() * 4 < self.chunk_arenas.capacity()
-        {
-            self.chunk_arenas.shrink_to_fit();
+            self.ic_store.evict_chunk(cidx);
         }
         evicted
     }
 
-    /// Number of chunk arena buckets currently allocated (telemetry / leak testing).
+    /// Number of active per-chunk IC slabs currently allocated (telemetry / leak testing).
     pub fn chunk_arena_count(&self) -> usize {
-        self.chunk_arenas.len()
+        self.ic_store.active_count()
     }
 }
 
@@ -478,6 +1097,13 @@ mod tests {
                     tier: kodra_diag::JitTier::BoxedOpt,
                 },
                 None => JitCompileOutcome::Ineligible("skip"),
+            }
+        }
+
+        fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+            kodra_vm::JitBackendVmPtrs {
+                turbo_ic_bases_ptr: self.turbo.ic_bases_ptr(),
+                ..Default::default()
             }
         }
     }
@@ -774,6 +1400,7 @@ globalThis.__arrWithC = arrWithC;
         for r in roots {
             vm.push_host_root(r);
         }
+        vm.turbo_ic_bases_ptr = turbo.ic_bases_ptr();
         vm.jit_entries[agg_idx] = Some(jit_fn);
         vm.jit_tiers[agg_idx] = kodra_vm::JIT_TIER_TURBO;
 

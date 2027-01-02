@@ -43,6 +43,13 @@ impl JitBackend for TargetedTurboBackend {
             .map(|(f, _)| f)
     }
 
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            turbo_ic_bases_ptr: self.turbo.ic_bases_ptr(),
+            ..Default::default()
+        }
+    }
+
     fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         match self.compile_chunk(vm, chunk_idx) {
             Some(func) => JitCompileOutcome::Compiled {

@@ -13,7 +13,7 @@ fn run_in_memory(files: &[(&str, &str)], entry: &str) -> Vec<String> {
     vm.module_state.loader = Some(Box::new(loader));
     kodra_vm::modules::eval_module(&mut vm, entry)
         .unwrap_or_else(|e| panic!("eval_module('{entry}') failed: {e}"));
-    vm.output_lines
+    std::mem::take(&mut vm.output_lines)
 }
 
 fn eval_in_memory_err(files: &[(&str, &str)], entry: &str) -> String {

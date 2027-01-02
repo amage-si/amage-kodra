@@ -214,14 +214,14 @@ fn check_source(
             Ok(_) => {
                 return FileCheckOutput {
                     diags: Vec::new(),
-                    sources: vm.sources,
+                    sources: std::mem::replace(&mut vm.sources, SourceTable::new()),
                 };
             }
             Err(e) => {
                 let diag = vm.runtime_error_to_diagnostic(&e);
                 return FileCheckOutput {
                     diags: vec![diag],
-                    sources: vm.sources,
+                    sources: std::mem::replace(&mut vm.sources, SourceTable::new()),
                 };
             }
         }

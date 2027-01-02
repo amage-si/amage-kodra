@@ -42,6 +42,13 @@ impl JitBackend for AsyncBaselineBackend {
         self.baseline.is_supported()
     }
 
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            baseline_ic_bases_ptr: self.baseline.ic_bases_ptr(),
+            ..Default::default()
+        }
+    }
+
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         let out = self.baseline.compile_chunk(vm, chunk_idx);
         if matches!(out, JitCompileOutcome::Compiled { .. }) {

@@ -13,8 +13,8 @@
 
 use crate::exec_mem::ExecMem;
 use crate::gen_compiler::{
-    BaselineGenCode, BaselineGenFn, GenChunkPlan, GEN_STATUS_AWAIT, GEN_STATUS_BAILOUT,
-    GEN_STATUS_EXCEPTION, GEN_STATUS_RETURN, GEN_STATUS_TAIL_YIELD, GEN_STATUS_YIELD,
+    GenChunkPlan, GEN_STATUS_AWAIT, GEN_STATUS_BAILOUT, GEN_STATUS_EXCEPTION, GEN_STATUS_RETURN,
+    GEN_STATUS_TAIL_YIELD, GEN_STATUS_YIELD,
 };
 use crate::helpers::{
     baseline_add_slow, baseline_async_await, baseline_bit_op, baseline_call_ic_resolve_native,
@@ -35,18 +35,16 @@ use crate::helpers::{
     baseline_super_call_spread,
     baseline_throw_const_assign, baseline_throw_derived_return_type, baseline_throw_stack_overflow,
     baseline_throw_super_twice, baseline_throw_tdz, baseline_throw_this_uninit, baseline_to_number,
-    baseline_wrap_promise, register_gen_entry, CallIcCell, FusedYsIcCell, GenRegToken,
-    ObjLitIcCell, PropIcCell, SetPropIcCell, SetStrElemIcCell, StrConstCell, StrElemIcCell,
-    StrIterCleanCell, StrSwitchCell, AWAIT_STATUS_SUSPEND, CALL_IC_FLAG_JS_SAFE_THIS,
-    CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS, CALL_IC_FLAG_NATIVE, FUSED_YS_BAILOUT_AT_YS,
-    FUSED_YS_FALLBACK, FUSED_YS_FLAG_HAS_MASKS, FUSED_YS_FLAG_STRICT_OR_ARROW, FUSED_YS_YIELD,
-    GET_PROP_KIND_FLAGS_MASK, INLINE_YS_MAX_REGS, SET_PROP_KIND_FLAGS_MASK,
-    STRING_PROTO_SENTINEL_SHAPE, YS_STATUS_BAILOUT, YS_STATUS_YIELD,
+    baseline_wrap_promise, CallIcCell, FusedYsIcCell, ObjLitIcCell, PropIcCell, SetPropIcCell,
+    SetStrElemIcCell, StrConstCell, StrElemIcCell, StrSwitchCell, AWAIT_STATUS_SUSPEND,
+    CALL_IC_FLAG_JS_SAFE_THIS, CALL_IC_FLAG_JS_SLOPPY_OBJ_THIS, CALL_IC_FLAG_NATIVE,
+    FUSED_YS_BAILOUT_AT_YS, FUSED_YS_FALLBACK, FUSED_YS_FLAG_HAS_MASKS,
+    FUSED_YS_FLAG_STRICT_OR_ARROW, FUSED_YS_YIELD, GET_PROP_KIND_FLAGS_MASK, INLINE_YS_MAX_REGS,
+    SET_PROP_KIND_FLAGS_MASK, STRING_PROTO_SENTINEL_SHAPE, YS_STATUS_BAILOUT, YS_STATUS_YIELD,
 };
 use crate::x64::{Assembler, Cc, Label, Reg, Xmm};
 use kodra_ast::atoms;
 use kodra_bytecode::{Chunk, Constant, Op};
-use kodra_diag::JitTier;
 use kodra_vm::heap::{
     ArrayHeader, ClosureHeader, Heap, JsObject, JsStr, ObjKind, UpvalueState, STR_INTERN_MAX_LEN,
 };
@@ -58,14 +56,16 @@ use kodra_vm::jit_fastpaths::{
 };
 use kodra_vm::jit_v06_helpers;
 use kodra_vm::{
-    jit_helpers, ConstructIcCell, InstanceofIcCell, JitCompileOutcome, JitFn, PropStubEntry, Value,
-    Vm, FLAG_FROZEN, FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
+    jit_helpers, ConstructIcCell, InstanceofIcCell, PropStubEntry, Value, Vm, FLAG_FROZEN,
+    FLAG_HAS_OWN_META, FLAG_NON_EXTENSIBLE, FLAG_SEALED, INLINE_SLOTS,
     JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL,
     JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS, PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT,
     PROP_STUB_MISSING, TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, VM_ARRAY_ITER_CLEAN_EPOCH_OFF,
-    VM_ASCII_CHAR_SIDS_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_GC_UNWIND_GEN_CALL_DST_OFF,
-    VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
+    VM_ASCII_CHAR_SIDS_PTR_OFF, VM_BASELINE_IC_BASES_PTR_OFF, VM_DIRTY_CARDS_PTR_OFF,
+    VM_GC_UNWIND_GEN_CALL_DST_OFF, VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF,
+    VM_STR_ITER_CLEAN_CELL_OFF,
 };
+use std::sync::OnceLock;
 
 /// Compile-time detection of `kodra_vm::prop_stub_index` layout:
 /// - `false` (1-way `h & 0xFFF` or 2-way `h & 0xFFE`): probing `idx` then `idx ^ 1` hits BOTH
@@ -223,14 +223,38 @@ enum CompileMode {
     Generator,
 }
 
-/// Process/instance-shared cold out-of-line x86-64 thunks emitted ONCE per `BaselineJit` into
-/// `ExecMem`. Dramatically slashes per-chunk Baseline compile time and JIT I-cache footprint by
-/// hoisting ~90 cold instructions per `GetProp` site and ~90 cold instructions per `Call`/`CallThis`
-/// site into 2 shared routines.
+/// Process-wide stateless cold out-of-line x86-64 thunks emitted ONCE per process into a tiny
+/// shared `ExecMem` slab. Contains zero per-VM pointers (all state flows via `RBX=vm` and
+/// `R8=cell_ptr`), saving ~2 MiB VA + 4 KiB RWX RSS per VM even in private mode.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct BaselineSharedThunks {
     pub get_prop_cold: usize,
     pub call_ic_miss: usize,
+}
+
+struct GlobalBaselineThunks {
+    _exec_mem: ExecMem,
+    thunks: BaselineSharedThunks,
+}
+
+// SAFETY: `_exec_mem` is initialized once inside `OnceLock` and never mutated or unmapped for
+// the lifetime of the process; `thunks` stores immutable executable code entry addresses.
+unsafe impl Sync for GlobalBaselineThunks {}
+
+pub(crate) fn global_shared_thunks() -> Result<BaselineSharedThunks, String> {
+    static GLOBAL: OnceLock<Result<GlobalBaselineThunks, String>> = OnceLock::new();
+    match GLOBAL.get_or_init(|| {
+        let mut exec_mem = ExecMem::with_max_bytes(64 * 1024);
+        let mut thunks = BaselineSharedThunks::default();
+        ensure_shared_thunks(&mut exec_mem, &mut thunks)?;
+        Ok(GlobalBaselineThunks {
+            _exec_mem: exec_mem,
+            thunks,
+        })
+    }) {
+        Ok(g) => Ok(g.thunks),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,25 +282,97 @@ pub(crate) struct CompileScratch {
     pub bb_cse: Vec<BbPropCse>,
 }
 
-/// Pinned runtime inline-cache cell pools owned by `BaselineJit`.
-/// Every IC family is allocated as 1 contiguous `Box<[Cell]>` arena per chunk to eliminate
-/// per-site heap allocations and pack a function's ICs densely into contiguous L1d cache lines.
-pub(crate) struct CompileIcStores<'a> {
-    pub thunks: &'a mut BaselineSharedThunks,
-    pub scratch: &'a mut CompileScratch,
-    pub str_iter_clean_cell: *mut StrIterCleanCell,
-    pub prop_ics: &'a mut Vec<Box<[PropIcCell]>>,
-    pub set_ics: &'a mut Vec<Box<[SetPropIcCell]>>,
-    pub str_const_cells: &'a mut Vec<Box<[StrConstCell]>>,
-    pub str_elem_ics: &'a mut Vec<Box<[StrElemIcCell]>>,
-    pub set_str_elem_ics: &'a mut Vec<Box<[SetStrElemIcCell]>>,
-    pub obj_lit_ics: &'a mut Vec<Box<[ObjLitIcCell]>>,
-    pub instanceof_ics: &'a mut Vec<Box<[InstanceofIcCell]>>,
-    pub construct_ics: &'a mut Vec<Box<[ConstructIcCell]>>,
-    pub call_ics: &'a mut Vec<Box<[CallIcCell]>>,
-    pub fused_ys_ics: &'a mut Vec<Box<[FusedYsIcCell]>>,
-    pub str_switch_cells: &'a mut Vec<Box<[StrSwitchCell]>>,
-    pub gen_reg_tokens: &'a mut Vec<GenRegToken>,
+/// Assembled VM-independent Baseline chunk ready to be emitted into either a per-VM private
+/// `ExecMem` or a process-wide `SharedBaselinePool`.
+pub(crate) struct AssembledBaselineChunk {
+    pub code: Vec<u8>,
+    pub has_ic_slab: bool,
+    pub ic_template: Box<[u8]>,
+    pub fused_ys_offsets: Box<[u32]>,
+    pub str_switch_consts: Box<[Box<[u32]>]>,
+}
+
+pub(crate) struct AssembledGenChunk {
+    pub assembled: AssembledBaselineChunk,
+    pub num_regs: u16,
+    pub code_len: u32,
+    pub has_bailouts: bool,
+    pub has_yield_star: bool,
+    pub is_async: bool,
+}
+
+pub(crate) enum AssembleOutcome {
+    Assembled(AssembledBaselineChunk),
+    Ineligible(&'static str),
+    Failed(String),
+}
+
+struct IcSlabBuilder {
+    has_ic_slab: bool,
+    template: Vec<u8>,
+    fused_ys_offsets: Vec<u32>,
+    str_switch_consts: Vec<Box<[u32]>>,
+}
+
+impl IcSlabBuilder {
+    fn new(has_ic_slab: bool, est_bytes: usize) -> Self {
+        Self {
+            has_ic_slab,
+            template: if has_ic_slab {
+                Vec::with_capacity(est_bytes)
+            } else {
+                Vec::new()
+            },
+            fused_ys_offsets: Vec::new(),
+            str_switch_consts: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_cell<T: Copy>(&mut self, val: &T) -> i32 {
+        debug_assert!(self.has_ic_slab, "IC cell allocated without Rbp IC slab");
+        let aligned = align_up(self.template.len(), 8);
+        if aligned > self.template.len() {
+            self.template.resize(aligned, 0);
+        }
+        let off = self.template.len() as i32;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(val as *const T as *const u8, std::mem::size_of::<T>())
+        };
+        self.template.extend_from_slice(bytes);
+        let end = align_up(self.template.len(), 8);
+        if end > self.template.len() {
+            self.template.resize(end, 0);
+        }
+        off
+    }
+
+    #[inline]
+    fn push_fused_ys(&mut self) -> i32 {
+        let off = self.push_cell(&FusedYsIcCell::EMPTY);
+        self.fused_ys_offsets.push(off as u32);
+        off
+    }
+
+    fn push_str_switch(&mut self, chunk_idx: u32, const_indices: &[u32]) -> i32 {
+        debug_assert!(
+            self.has_ic_slab,
+            "StrSwitchCell allocated without Rbp IC slab"
+        );
+        let boxed: Box<[u32]> = const_indices.to_vec().into_boxed_slice();
+        let ptr = boxed.as_ptr();
+        let n = boxed.len();
+        self.str_switch_consts.push(boxed);
+        let hdr = StrSwitchCell::new_header(chunk_idx, ptr, n);
+        let table_len = StrSwitchCell::table_len_for(n);
+        let off = self.push_cell(&hdr);
+        let empty_slot = u64::MAX.to_ne_bytes();
+        self.template.reserve(table_len * 8);
+        for _ in 0..table_len {
+            self.template.extend_from_slice(&empty_slot);
+        }
+        off
+    }
 }
 
 /// Read a static prototype property slot at compile time strictly as a pure code-layout hint
@@ -2785,22 +2881,21 @@ const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
 }
 
-/// Compile `chunk_idx` directly into x86-64 machine code using Deegen-style inline templates.
-pub(crate) fn compile_chunk(
-    exec_mem: &mut ExecMem,
-    ics: &mut CompileIcStores<'_>,
+/// Assemble `chunk_idx` directly into VM-independent x86-64 machine code bytes + IC slab template.
+pub(crate) fn compile_chunk_to_bytes(
+    scratch: &mut CompileScratch,
     vm: &Vm,
     chunk_idx: usize,
-) -> JitCompileOutcome {
+) -> AssembleOutcome {
     let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
-        return JitCompileOutcome::Ineligible("bad_chunk_idx");
+        return AssembleOutcome::Ineligible("bad_chunk_idx");
     };
     let plan = match analyze_eligibility(vm, chunk) {
         Ok(p) => p,
-        Err(reason) => return JitCompileOutcome::Ineligible(reason),
+        Err(reason) => return AssembleOutcome::Ineligible(reason),
     };
 
-    // Compute 16-byte aligned stack frame layout.
+    // Compute stack frame layout (aligned below once `has_ic_slab` is known).
     let mut off = FIXED_SPILL_BYTES;
     let entry_nt_off = off;
     if plan.needs_entry_nt {
@@ -2830,15 +2925,13 @@ pub(crate) fn compile_chunk(
     if plan.has_captured_locals {
         off = cells_off + align_up(plan.frame_regs.max(1) * 4, 8);
     }
-    let frame_bytes = align_up(off, 16);
-    let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
 
-    let thunks = match ensure_shared_thunks(exec_mem, ics.thunks) {
+    let thunks = match global_shared_thunks() {
         Ok(t) => t,
-        Err(msg) => return JitCompileOutcome::Failed(msg),
+        Err(msg) => return AssembleOutcome::Failed(msg),
     };
 
-    let mut blocked_pc = std::mem::take(&mut ics.scratch.blocked_pc);
+    let mut blocked_pc = std::mem::take(&mut scratch.blocked_pc);
     blocked_pc.clear();
     if !plan.fused_super_at.is_empty() {
         blocked_pc.resize(chunk.code.len(), false);
@@ -2863,9 +2956,9 @@ pub(crate) fn compile_chunk(
         plan.has_captured_locals,
         &plan.captured_locals,
         &blocked_pc,
-        ics.scratch,
+        scratch,
     );
-    ics.scratch.blocked_pc = blocked_pc;
+    scratch.blocked_pc = blocked_pc;
 
     let mut n_prop = 0usize;
     let mut n_set = 0usize;
@@ -2906,26 +2999,36 @@ pub(crate) fn compile_chunk(
             _ => {}
         }
     }
-    let mut prop_arena = vec![PropIcCell::EMPTY; n_prop].into_boxed_slice();
-    let mut set_arena = vec![SetPropIcCell::EMPTY; n_set].into_boxed_slice();
-    let mut call_arena = vec![CallIcCell::EMPTY; n_call].into_boxed_slice();
-    let mut str_const_arena = vec![StrConstCell::EMPTY; n_str_const].into_boxed_slice();
-    let mut str_elem_arena = vec![StrElemIcCell::EMPTY; n_str_elem].into_boxed_slice();
-    let mut set_str_elem_arena = vec![SetStrElemIcCell::EMPTY; n_set_str_elem].into_boxed_slice();
-    let mut obj_lit_arena = vec![ObjLitIcCell::EMPTY; n_obj_lit].into_boxed_slice();
-    let mut instanceof_arena = vec![InstanceofIcCell::EMPTY; n_instanceof].into_boxed_slice();
-    let mut construct_arena = vec![ConstructIcCell::EMPTY; n_construct].into_boxed_slice();
-    let mut str_switch_arena: Box<[StrSwitchCell]> = if fast_plan.n_str_switches > 0 {
-        fast_plan
-            .str_switches
-            .iter()
-            .flatten()
-            .map(|sw| StrSwitchCell::new(chunk_idx as u32, &sw.const_indices))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
+    let has_ic_slab = (n_prop
+        + n_set
+        + n_call
+        + n_str_const
+        + n_str_elem
+        + n_set_str_elem
+        + n_obj_lit
+        + n_instanceof
+        + n_construct
+        + fast_plan.n_str_switches)
+        > 0;
+    // Entry RSP % 16 == 8.
+    // Without `Rbp`: 5 pushes (40B) -> RSP % 16 == 0, `frame_bytes = align_up(off, 16)`.
+    // With `Rbp`:    6 pushes (48B) -> RSP % 16 == 8, `frame_bytes = align_up(off, 16) + 8` -> RSP % 16 == 0!
+    let frame_bytes = if has_ic_slab {
+        align_up(off, 16) + 8
     } else {
-        Vec::new().into_boxed_slice()
+        align_up(off, 16)
     };
+    let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
+    let est_ic_bytes = n_prop * 64
+        + n_set * 40
+        + n_call * 64
+        + n_str_const * 16
+        + n_str_elem * 56
+        + n_set_str_elem * 80
+        + n_obj_lit * 8
+        + n_instanceof * 24
+        + n_construct * 24
+        + fast_plan.n_str_switches * 128;
 
     let ascii_sids_identity = vm
         .heap
@@ -2934,13 +3037,14 @@ pub(crate) fn compile_chunk(
         .enumerate()
         .all(|(b, &sid)| sid == (b as u32) + 1);
     let chunk_has_prop_feedback = chunk.prop_ics.iter().any(|ic| ic.state != 0);
-    let mut pc_labels = std::mem::take(&mut ics.scratch.pc_labels);
+    let mut pc_labels = std::mem::take(&mut scratch.pc_labels);
     pc_labels.clear();
     let est_code_cap = 256 + chunk.code.len() * 64;
     let mut c = Emitter {
         a: Assembler::with_capacity(est_code_cap),
         thunks,
-        str_iter_clean_cell_ptr: ics.str_iter_clean_cell as usize,
+        has_ic_slab,
+        ic_slab: IcSlabBuilder::new(has_ic_slab, est_ic_bytes),
         ascii_sids_identity,
         chunk_has_prop_feedback,
         mode: CompileMode::Normal,
@@ -2975,39 +3079,6 @@ pub(crate) fn compile_chunk(
         gen_bailout_lbl: Label_placeholder(),
         gen_jmptbl_lbl: Label_placeholder(),
         pc_labels,
-        prop_arena_ptr: prop_arena.as_mut_ptr(),
-        prop_arena_idx: 0,
-        prop_arena_len: n_prop,
-        set_arena_ptr: set_arena.as_mut_ptr(),
-        set_arena_idx: 0,
-        set_arena_len: n_set,
-        call_arena_ptr: call_arena.as_mut_ptr(),
-        call_arena_idx: 0,
-        call_arena_len: n_call,
-        fused_ys_arena_ptr: std::ptr::null_mut(),
-        fused_ys_arena_idx: 0,
-        fused_ys_arena_len: 0,
-        str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
-        str_switch_arena_idx: 0,
-        str_switch_arena_len: str_switch_arena.len(),
-        str_const_arena_ptr: str_const_arena.as_mut_ptr(),
-        str_const_arena_idx: 0,
-        str_const_arena_len: n_str_const,
-        str_elem_arena_ptr: str_elem_arena.as_mut_ptr(),
-        str_elem_arena_idx: 0,
-        str_elem_arena_len: n_str_elem,
-        set_str_elem_arena_ptr: set_str_elem_arena.as_mut_ptr(),
-        set_str_elem_arena_idx: 0,
-        set_str_elem_arena_len: n_set_str_elem,
-        obj_lit_arena_ptr: obj_lit_arena.as_mut_ptr(),
-        obj_lit_arena_idx: 0,
-        obj_lit_arena_len: n_obj_lit,
-        instanceof_arena_ptr: instanceof_arena.as_mut_ptr(),
-        instanceof_arena_idx: 0,
-        instanceof_arena_len: n_instanceof,
-        construct_arena_ptr: construct_arena.as_mut_ptr(),
-        construct_arena_idx: 0,
-        construct_arena_len: n_construct,
         vm,
     };
     c.epilogue_lbl = c.a.create_label();
@@ -3027,55 +3098,23 @@ pub(crate) fn compile_chunk(
     c.emit_tails();
 
     // Return reusable scratch allocations before finishing!
-    ics.scratch.is_jump_target = c.fast_plan.is_jump_target;
-    ics.scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
-    ics.scratch.skip_pc = c.fast_plan.skip_pc;
-    ics.scratch.bb_cse = c.fast_plan.bb_cse;
-    ics.scratch.pc_labels = c.pc_labels;
+    scratch.is_jump_target = c.fast_plan.is_jump_target;
+    scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
+    scratch.skip_pc = c.fast_plan.skip_pc;
+    scratch.bb_cse = c.fast_plan.bb_cse;
+    scratch.pc_labels = c.pc_labels;
 
     let code = match c.a.finish() {
         Ok(bytes) => bytes,
-        Err(msg) => return JitCompileOutcome::Failed(msg),
+        Err(msg) => return AssembleOutcome::Failed(msg),
     };
-    let entry_ptr = match exec_mem.emit_code(&code) {
-        Ok(p) => p,
-        Err(msg) => return JitCompileOutcome::Failed(msg),
-    };
-    if !prop_arena.is_empty() {
-        ics.prop_ics.push(prop_arena);
-    }
-    if !set_arena.is_empty() {
-        ics.set_ics.push(set_arena);
-    }
-    if !call_arena.is_empty() {
-        ics.call_ics.push(call_arena);
-    }
-    if !str_const_arena.is_empty() {
-        ics.str_const_cells.push(str_const_arena);
-    }
-    if !str_elem_arena.is_empty() {
-        ics.str_elem_ics.push(str_elem_arena);
-    }
-    if !set_str_elem_arena.is_empty() {
-        ics.set_str_elem_ics.push(set_str_elem_arena);
-    }
-    if !obj_lit_arena.is_empty() {
-        ics.obj_lit_ics.push(obj_lit_arena);
-    }
-    if !instanceof_arena.is_empty() {
-        ics.instanceof_ics.push(instanceof_arena);
-    }
-    if !construct_arena.is_empty() {
-        ics.construct_ics.push(construct_arena);
-    }
-    if !str_switch_arena.is_empty() {
-        ics.str_switch_cells.push(str_switch_arena);
-    }
-    let func: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(entry_ptr) };
-    JitCompileOutcome::Compiled {
-        func,
-        tier: JitTier::Baseline,
-    }
+    AssembleOutcome::Assembled(AssembledBaselineChunk {
+        code,
+        has_ic_slab,
+        ic_template: c.ic_slab.template.into_boxed_slice(),
+        fused_ys_offsets: c.ic_slab.fused_ys_offsets.into_boxed_slice(),
+        str_switch_consts: c.ic_slab.str_switch_consts.into_boxed_slice(),
+    })
 }
 
 /// Conservative sound forward liveness check: returns `true` ONLY if `reg` is guaranteed
@@ -3479,15 +3518,14 @@ fn is_reg_dead_from_gen_buf(
     true
 }
 
-/// Compile synchronous generator `chunk_idx` directly into native x86-64 machine code (`BaselineGenFn`).
-pub(crate) fn compile_generator_chunk_inner(
-    exec_mem: &mut ExecMem,
-    ics: &mut CompileIcStores<'_>,
+/// Assemble synchronous generator `chunk_idx` directly into VM-independent x86-64 bytes + IC template.
+pub(crate) fn compile_generator_chunk_to_bytes(
+    scratch: &mut CompileScratch,
     vm: &Vm,
     chunk_idx: usize,
     gplan: GenChunkPlan,
-) -> Result<BaselineGenCode, &'static str> {
-    let thunks = ensure_shared_thunks(exec_mem, ics.thunks).map_err(|_| "thunk_emit_failed")?;
+) -> Result<AssembledGenChunk, &'static str> {
+    let thunks = global_shared_thunks().map_err(|_| "thunk_emit_failed")?;
     let chunk = &vm.program.chunks[chunk_idx];
     // Generator frames operate directly in-place on `GeneratorData.saved_regs` (`R13 = regs_ptr`),
     // so the native stack frame holds fixed spill slots, optional destructuring handlers,
@@ -3510,13 +3548,13 @@ pub(crate) fn compile_generator_chunk_inner(
 
     // Detect fusible `Call`/`CallThis` + `Op::YieldStar` pairs (`yield* this.sub(...)`).
     let code_len = chunk.code.len();
-    let mut fused_call_ys = std::mem::take(&mut ics.scratch.fused_call_ys);
+    let mut fused_call_ys = std::mem::take(&mut scratch.fused_call_ys);
     fused_call_ys.clear();
     let mut n_fused_ys = 0usize;
-    let mut blocked_pc = std::mem::take(&mut ics.scratch.blocked_pc);
+    let mut blocked_pc = std::mem::take(&mut scratch.blocked_pc);
     blocked_pc.clear();
     if gplan.has_yield_star && code_len >= 3 {
-        let mut is_jt = std::mem::take(&mut ics.scratch.is_jump_target);
+        let mut is_jt = std::mem::take(&mut scratch.is_jump_target);
         is_jt.clear();
         is_jt.resize(code_len, false);
         for ins in &chunk.code {
@@ -3578,9 +3616,9 @@ pub(crate) fn compile_generator_chunk_inner(
                     chunk,
                     pc + 2,
                     ins.dst,
-                    &mut ics.scratch.dead_visited,
-                    &mut ics.scratch.dead_stamp,
-                    &mut ics.scratch.dead_stack,
+                    &mut scratch.dead_visited,
+                    &mut scratch.dead_stamp,
+                    &mut scratch.dead_stack,
                     64,
                 )
             {
@@ -3590,7 +3628,7 @@ pub(crate) fn compile_generator_chunk_inner(
                 n_fused_ys += 1;
             }
         }
-        ics.scratch.is_jump_target = is_jt;
+        scratch.is_jump_target = is_jt;
     }
 
     let ys_out_off = align_up(off, 16);
@@ -3602,8 +3640,6 @@ pub(crate) fn compile_generator_chunk_inner(
         // +4 extra padding slots allow branchless 4-wide unrolled `UNDEFINED` zero-fill!
         off = ys_regs_off + (INLINE_YS_MAX_REGS + 4) * 8;
     }
-    let frame_bytes = align_up(off, 16);
-    let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
 
     let fast_plan = analyze_baseline_fast_paths(
         vm,
@@ -3612,9 +3648,9 @@ pub(crate) fn compile_generator_chunk_inner(
         gplan.has_captured_locals,
         &gplan.captured_locals,
         &blocked_pc,
-        ics.scratch,
+        scratch,
     );
-    ics.scratch.blocked_pc = blocked_pc;
+    scratch.blocked_pc = blocked_pc;
 
     let is_async_fn = gplan.is_async_fn;
     let plan = ChunkPlan {
@@ -3671,27 +3707,35 @@ pub(crate) fn compile_generator_chunk_inner(
             _ => {}
         }
     }
-    let mut prop_arena = vec![PropIcCell::EMPTY; n_prop].into_boxed_slice();
-    let mut set_arena = vec![SetPropIcCell::EMPTY; n_set].into_boxed_slice();
-    let mut call_arena = vec![CallIcCell::EMPTY; n_call].into_boxed_slice();
-    let mut fused_ys_arena = vec![FusedYsIcCell::EMPTY; n_fused_ys].into_boxed_slice();
-    let mut str_const_arena = vec![StrConstCell::EMPTY; n_str_const].into_boxed_slice();
-    let mut str_elem_arena = vec![StrElemIcCell::EMPTY; n_str_elem].into_boxed_slice();
-    let mut set_str_elem_arena = vec![SetStrElemIcCell::EMPTY; n_set_str_elem].into_boxed_slice();
-    let mut obj_lit_arena = vec![ObjLitIcCell::EMPTY; n_obj_lit].into_boxed_slice();
-    let mut instanceof_arena = vec![InstanceofIcCell::EMPTY; n_instanceof].into_boxed_slice();
-    let mut construct_arena = vec![ConstructIcCell::EMPTY; n_construct].into_boxed_slice();
-    let mut str_switch_arena: Box<[StrSwitchCell]> = if fast_plan.n_str_switches > 0 {
-        fast_plan
-            .str_switches
-            .iter()
-            .flatten()
-            .map(|sw| StrSwitchCell::new(chunk_idx as u32, &sw.const_indices))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
+    let has_ic_slab = (n_prop
+        + n_set
+        + n_call
+        + n_fused_ys
+        + n_str_const
+        + n_str_elem
+        + n_set_str_elem
+        + n_obj_lit
+        + n_instanceof
+        + n_construct
+        + fast_plan.n_str_switches)
+        > 0;
+    let frame_bytes = if has_ic_slab {
+        align_up(off, 16) + 8
     } else {
-        Vec::new().into_boxed_slice()
+        align_up(off, 16)
     };
+    let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
+    let est_ic_bytes = n_prop * 64
+        + n_set * 40
+        + n_call * 64
+        + n_fused_ys * 104
+        + n_str_const * 16
+        + n_str_elem * 56
+        + n_set_str_elem * 80
+        + n_obj_lit * 8
+        + n_instanceof * 24
+        + n_construct * 24
+        + fast_plan.n_str_switches * 128;
 
     let ascii_sids_identity = vm
         .heap
@@ -3700,13 +3744,14 @@ pub(crate) fn compile_generator_chunk_inner(
         .enumerate()
         .all(|(b, &sid)| sid == (b as u32) + 1);
     let chunk_has_prop_feedback = chunk.prop_ics.iter().any(|ic| ic.state != 0);
-    let mut pc_labels = std::mem::take(&mut ics.scratch.pc_labels);
+    let mut pc_labels = std::mem::take(&mut scratch.pc_labels);
     pc_labels.clear();
     let est_code_cap = 256 + chunk.code.len() * 64;
     let mut c = Emitter {
         a: Assembler::with_capacity(est_code_cap),
         thunks,
-        str_iter_clean_cell_ptr: ics.str_iter_clean_cell as usize,
+        has_ic_slab,
+        ic_slab: IcSlabBuilder::new(has_ic_slab, est_ic_bytes),
         ascii_sids_identity,
         chunk_has_prop_feedback,
         mode: CompileMode::Generator,
@@ -3741,39 +3786,6 @@ pub(crate) fn compile_generator_chunk_inner(
         gen_bailout_lbl: Label_placeholder(),
         gen_jmptbl_lbl: Label_placeholder(),
         pc_labels,
-        prop_arena_ptr: prop_arena.as_mut_ptr(),
-        prop_arena_idx: 0,
-        prop_arena_len: n_prop,
-        set_arena_ptr: set_arena.as_mut_ptr(),
-        set_arena_idx: 0,
-        set_arena_len: n_set,
-        call_arena_ptr: call_arena.as_mut_ptr(),
-        call_arena_idx: 0,
-        call_arena_len: n_call,
-        fused_ys_arena_ptr: fused_ys_arena.as_mut_ptr(),
-        fused_ys_arena_idx: 0,
-        fused_ys_arena_len: n_fused_ys,
-        str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
-        str_switch_arena_idx: 0,
-        str_switch_arena_len: str_switch_arena.len(),
-        str_const_arena_ptr: str_const_arena.as_mut_ptr(),
-        str_const_arena_idx: 0,
-        str_const_arena_len: n_str_const,
-        str_elem_arena_ptr: str_elem_arena.as_mut_ptr(),
-        str_elem_arena_idx: 0,
-        str_elem_arena_len: n_str_elem,
-        set_str_elem_arena_ptr: set_str_elem_arena.as_mut_ptr(),
-        set_str_elem_arena_idx: 0,
-        set_str_elem_arena_len: n_set_str_elem,
-        obj_lit_arena_ptr: obj_lit_arena.as_mut_ptr(),
-        obj_lit_arena_idx: 0,
-        obj_lit_arena_len: n_obj_lit,
-        instanceof_arena_ptr: instanceof_arena.as_mut_ptr(),
-        instanceof_arena_idx: 0,
-        instanceof_arena_len: n_instanceof,
-        construct_arena_ptr: construct_arena.as_mut_ptr(),
-        construct_arena_idx: 0,
-        construct_arena_len: n_construct,
         vm,
     };
     c.epilogue_lbl = c.a.create_label();
@@ -3798,79 +3810,41 @@ pub(crate) fn compile_generator_chunk_inner(
     c.emit_tails();
 
     // Return reusable scratch allocations before finishing!
-    ics.scratch.is_jump_target = c.fast_plan.is_jump_target;
-    ics.scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
-    ics.scratch.skip_pc = c.fast_plan.skip_pc;
-    ics.scratch.bb_cse = c.fast_plan.bb_cse;
-    ics.scratch.pc_labels = c.pc_labels;
-    ics.scratch.fused_call_ys = c.fused_call_ys;
+    scratch.is_jump_target = c.fast_plan.is_jump_target;
+    scratch.strict_eq_interned_str_pc = c.fast_plan.strict_eq_interned_str_pc;
+    scratch.skip_pc = c.fast_plan.skip_pc;
+    scratch.bb_cse = c.fast_plan.bb_cse;
+    scratch.pc_labels = c.pc_labels;
+    scratch.fused_call_ys = c.fused_call_ys;
 
     let code = c.a.finish().map_err(|_| "gen_assembler_error")?;
-    let entry_ptr = exec_mem
-        .emit_code(&code)
-        .map_err(|_| "gen_exec_mem_failed")?;
-    if !prop_arena.is_empty() {
-        ics.prop_ics.push(prop_arena);
-    }
-    if !set_arena.is_empty() {
-        ics.set_ics.push(set_arena);
-    }
-    if !call_arena.is_empty() {
-        ics.call_ics.push(call_arena);
-    }
-    if !fused_ys_arena.is_empty() {
-        ics.fused_ys_ics.push(fused_ys_arena);
-    }
-    if !str_const_arena.is_empty() {
-        ics.str_const_cells.push(str_const_arena);
-    }
-    if !str_elem_arena.is_empty() {
-        ics.str_elem_ics.push(str_elem_arena);
-    }
-    if !set_str_elem_arena.is_empty() {
-        ics.set_str_elem_ics.push(set_str_elem_arena);
-    }
-    if !obj_lit_arena.is_empty() {
-        ics.obj_lit_ics.push(obj_lit_arena);
-    }
-    if !instanceof_arena.is_empty() {
-        ics.instanceof_ics.push(instanceof_arena);
-    }
-    if !construct_arena.is_empty() {
-        ics.construct_ics.push(construct_arena);
-    }
-    if !str_switch_arena.is_empty() {
-        ics.str_switch_cells.push(str_switch_arena);
-    }
-    let func: BaselineGenFn = unsafe { std::mem::transmute::<*const u8, BaselineGenFn>(entry_ptr) };
-    let num_regs = gplan.frame_regs as u16;
-    if !is_async_fn {
-        ics.gen_reg_tokens.push(register_gen_entry(
-            vm,
-            chunk_idx,
-            func,
-            num_regs,
-            gplan.has_yield_star,
-        ));
-    }
-    Ok(BaselineGenCode {
-        func,
-        num_regs,
+    Ok(AssembledGenChunk {
+        assembled: AssembledBaselineChunk {
+            code,
+            has_ic_slab,
+            ic_template: c.ic_slab.template.into_boxed_slice(),
+            fused_ys_offsets: c.ic_slab.fused_ys_offsets.into_boxed_slice(),
+            str_switch_consts: c.ic_slab.str_switch_consts.into_boxed_slice(),
+        },
+        num_regs: gplan.frame_regs as u16,
         code_len: chunk.code.len() as u32,
         has_bailouts: gplan.has_bailouts,
+        has_yield_star: gplan.has_yield_star,
+        is_async: is_async_fn,
     })
 }
 
 #[allow(non_snake_case)]
 fn Label_placeholder() -> Label {
-    // Overwritten immediately before use in `compile_chunk` / `compile_generator_chunk_inner`.
+    // Overwritten immediately before use in `compile_chunk_to_bytes` / `compile_generator_chunk_to_bytes`.
     Assembler::with_capacity(0).create_label()
 }
 
 struct Emitter<'a> {
     a: Assembler,
     thunks: BaselineSharedThunks,
-    str_iter_clean_cell_ptr: usize,
+    has_ic_slab: bool,
+    ic_slab: IcSlabBuilder,
     ascii_sids_identity: bool,
     chunk_has_prop_feedback: bool,
     mode: CompileMode,
@@ -3905,39 +3879,6 @@ struct Emitter<'a> {
     gen_bailout_lbl: Label,
     gen_jmptbl_lbl: Label,
     pc_labels: Vec<Label>,
-    prop_arena_ptr: *mut PropIcCell,
-    prop_arena_idx: usize,
-    prop_arena_len: usize,
-    set_arena_ptr: *mut SetPropIcCell,
-    set_arena_idx: usize,
-    set_arena_len: usize,
-    call_arena_ptr: *mut CallIcCell,
-    call_arena_idx: usize,
-    call_arena_len: usize,
-    fused_ys_arena_ptr: *mut FusedYsIcCell,
-    fused_ys_arena_idx: usize,
-    fused_ys_arena_len: usize,
-    str_switch_arena_ptr: *mut StrSwitchCell,
-    str_switch_arena_idx: usize,
-    str_switch_arena_len: usize,
-    str_const_arena_ptr: *mut StrConstCell,
-    str_const_arena_idx: usize,
-    str_const_arena_len: usize,
-    str_elem_arena_ptr: *mut StrElemIcCell,
-    str_elem_arena_idx: usize,
-    str_elem_arena_len: usize,
-    set_str_elem_arena_ptr: *mut SetStrElemIcCell,
-    set_str_elem_arena_idx: usize,
-    set_str_elem_arena_len: usize,
-    obj_lit_arena_ptr: *mut ObjLitIcCell,
-    obj_lit_arena_idx: usize,
-    obj_lit_arena_len: usize,
-    instanceof_arena_ptr: *mut InstanceofIcCell,
-    instanceof_arena_idx: usize,
-    instanceof_arena_len: usize,
-    construct_arena_ptr: *mut ConstructIcCell,
-    construct_arena_idx: usize,
-    construct_arena_len: usize,
     vm: &'a Vm,
 }
 
@@ -4040,21 +3981,20 @@ impl<'a> Emitter<'a> {
 
     /// Guard that `String.prototype[Symbol.iterator]` and `%IteratorPrototype%` / `Object.prototype`
     /// `{next, return}` are verified unmodified for `(vm_id, ckpt_epoch, proto_epoch)`.
-    /// Clobbers ONLY `R10`, `R11`, `Rcx` (preserves `Rsi`, `Rdx`, `R8`, `R9`, `Rax`).
+    /// Clobbers ONLY `R11`, `Rcx` (preserves `Rsi`, `Rdx`, `R8`, `R9`, `R10`, `Rax`).
     #[inline]
     fn emit_guard_str_iter_clean(&mut self, miss_lbl: Label) {
-        self.a
-            .mov_r_imm64(Reg::R10, self.str_iter_clean_cell_ptr as u64);
+        let base = VM_STR_ITER_CLEAN_CELL_OFF as i32;
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-        self.a.cmp_rm64(Reg::Rcx, Reg::R10, 16); // cell.proto_epoch
+        self.a.cmp_rm64(Reg::Rcx, Reg::Rbx, base + 16); // cell.proto_epoch
         self.a.jcc(Cc::Ne, miss_lbl);
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_INSTANCE_ID_OFF);
-        self.a.cmp_rm64(Reg::Rcx, Reg::R10, 0); // cell.vm_id
+        self.a.cmp_rm64(Reg::Rcx, Reg::Rbx, base); // cell.vm_id
         self.a.jcc(Cc::Ne, miss_lbl);
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_CKPT_DELTA_OFF);
         self.a.mov_rm64(Reg::R11, Reg::Rbx, VM_CKPT_FULL_OFF);
         self.a.add_rr(Reg::Rcx, Reg::R11);
-        self.a.cmp_rm64(Reg::Rcx, Reg::R10, 8); // cell.ckpt_epoch
+        self.a.cmp_rm64(Reg::Rcx, Reg::Rbx, base + 8); // cell.ckpt_epoch
         self.a.jcc(Cc::Ne, miss_lbl);
     }
 
@@ -4154,16 +4094,26 @@ impl<'a> Emitter<'a> {
     /// Emit `emit_prologue`: save callee-saved regs, align stack, init locals/args/rest/cells/handlers,
     /// load `objs_ptr`, and decrement Tier-2 promotion counter.
     fn emit_prologue(&mut self) {
-        // Entry: rsp % 16 == 8. Push 5 callee-saved regs (40B) => rsp % 16 == 0!
+        // Entry: rsp % 16 == 8.
+        // Push 5 callee-saved regs (40B) + optional Rbp (8B) + `frame_bytes` => rsp % 16 == 0!
         self.a.push(Reg::Rbx);
         self.a.push(Reg::R12);
         self.a.push(Reg::R13);
         self.a.push(Reg::R14);
         self.a.push(Reg::R15);
+        if self.has_ic_slab {
+            self.a.push(Reg::Rbp);
+        }
         self.a.sub_ri(Reg::Rsp, self.frame_bytes);
 
         // Pin callee-saved registers
         self.a.mov_rr(Reg::Rbx, Reg::Rdi); // vm_ptr
+        if self.has_ic_slab {
+            self.a
+                .mov_rm64(Reg::Rbp, Reg::Rbx, VM_BASELINE_IC_BASES_PTR_OFF as i32);
+            self.a
+                .mov_rm64(Reg::Rbp, Reg::Rbp, (self.chunk_idx * 8) as i32);
+        }
         if self.chunk.is_derived_ctor {
             // ECMA-262 §10.2.1: derived constructors always begin with uninitialized `this` (TDZ sentinel).
             self.a.mov_r_imm64(Reg::R14, Value::EMPTY.bits());
@@ -4281,16 +4231,26 @@ impl<'a> Emitter<'a> {
     fn emit_gen_prologue(&mut self) {
         // SysV AMD64 entry (RSP % 16 == 8):
         // RDI=vm, RSI=regs_ptr, RDX=this_bits, ECX=resume_pc, R8=out_pc, R9=out_dst_reg, [RSP+8]=out_status.
-        // Push 5 callee-saved regs (40B) => RSP % 16 == 0, [RSP+48] = arg7 (out_status)!
+        // Push 5 callee-saved regs (40B) + optional Rbp (8B); arg7 sits at [RSP+48] or [RSP+56]!
         self.a.push(Reg::Rbx);
         self.a.push(Reg::R12);
         self.a.push(Reg::R13);
         self.a.push(Reg::R14);
         self.a.push(Reg::R15);
-        self.a.mov_rm64(Reg::R10, Reg::Rsp, 48); // out_status: *mut u32
+        if self.has_ic_slab {
+            self.a.push(Reg::Rbp);
+        }
+        let arg7_off = if self.has_ic_slab { 56 } else { 48 };
+        self.a.mov_rm64(Reg::R10, Reg::Rsp, arg7_off); // out_status: *mut u32
         self.a.sub_ri(Reg::Rsp, self.frame_bytes);
 
         self.a.mov_rr(Reg::Rbx, Reg::Rdi); // vm_ptr
+        if self.has_ic_slab {
+            self.a
+                .mov_rm64(Reg::Rbp, Reg::Rbx, VM_BASELINE_IC_BASES_PTR_OFF as i32);
+            self.a
+                .mov_rm64(Reg::Rbp, Reg::Rbp, (self.chunk_idx * 8) as i32);
+        }
         self.a.mov_rr(Reg::R13, Reg::Rsi); // regs_ptr (in-place GeneratorData.saved_regs!)
         self.a.mov_rr(Reg::R14, Reg::Rdx); // this_bits
         self.a.lea(Reg::R15, Reg::Rsp, self.args_off); // scratch_args
@@ -4837,9 +4797,7 @@ impl<'a> Emitter<'a> {
             self.a.mov_mr64(Reg::Rsp, TMP_SLOT_OFF, Reg::Rax);
         }
 
-        debug_assert!(self.call_arena_idx < self.call_arena_len);
-        let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
-        self.call_arena_idx += 1;
+        let cell_off = self.ic_slab.push_cell(&CallIcCell::EMPTY);
 
         let has_native = (is_method && argc <= 2) || (!is_method && argc == 1);
         let need_flag_check = is_method || has_native;
@@ -4955,7 +4913,7 @@ impl<'a> Emitter<'a> {
         let do_js_call = self.a.create_label();
 
         // Guard: vm.heap.total_gc_runs == cell.gc_gen (prevents stale OID / uv_ptr across GC!)
-        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+        self.a.lea(Reg::R8, Reg::Rbp, cell_off);
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
         self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
         self.a.jcc(Cc::Ne, ic_miss);
@@ -5336,7 +5294,7 @@ impl<'a> Emitter<'a> {
             self.a.jcc(Cc::E, slow_call_reload);
 
             // Way 0 populated with uniform native fastpath! Load `R11`=helper_fn, `RSI`=this
-            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.a.lea(Reg::R8, Reg::Rbp, cell_off);
             if is_method {
                 self.a.mov_rm64(Reg::Rsi, Reg::Rsp, TMP_SLOT2_OFF);
             }
@@ -5513,10 +5471,9 @@ impl<'a> Emitter<'a> {
 
     /// Emit O(1) open-addressed `str_id` hash jump table for interned-string `switch` chains.
     fn emit_str_switch(&mut self, ssw: &StrSwitchPlan) {
-        debug_assert!(self.str_switch_arena_idx < self.str_switch_arena_len);
-        let cell_ptr =
-            unsafe { self.str_switch_arena_ptr.add(self.str_switch_arena_idx) } as usize;
-        self.str_switch_arena_idx += 1;
+        let cell_off = self
+            .ic_slab
+            .push_str_switch(self.chunk_idx as u32, &ssw.const_indices);
 
         let default_lbl = self.pc_labels[ssw.default_pc];
         let init_lbl = self.a.create_label();
@@ -5534,13 +5491,13 @@ impl<'a> Emitter<'a> {
         self.a.mov32_rr(Reg::Rsi, Reg::Rax); // esi = str_id
 
         // 2. Verify `cell.gc_gen == vm.heap.total_gc_runs` (lazy init / post-GC / checkpoint refresh)
-        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+        self.a.lea(Reg::R8, Reg::Rbp, cell_off);
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
         self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
         self.a.jcc(Cc::Ne, init_lbl);
 
         self.a.bind_label(probe_ready);
-        self.a.mov_rm64(Reg::R9, Reg::R8, 8); // table_ptr
+        self.a.lea(Reg::R9, Reg::R8, 32); // inline table at +32 immediately after StrSwitchCell header
         self.a.mov_rm32(Reg::R10, Reg::R8, 16); // mask
 
         // 3. `slot = ((sid * 0x9E37_79B1) >> 16) & mask` + linear probe
@@ -5575,12 +5532,12 @@ impl<'a> Emitter<'a> {
         self.a.enter_cold();
         self.a.bind_label(init_lbl);
         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-        self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
+        self.a.lea(Reg::Rsi, Reg::Rbp, cell_off);
         self.a
             .call_abs(baseline_str_switch_init as *const () as usize);
         self.load_reg_val(Reg::Rax, ssw.disc_reg);
         self.a.mov32_rr(Reg::Rsi, Reg::Rax);
-        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+        self.a.lea(Reg::R8, Reg::Rbp, cell_off);
         self.a.jmp(probe_ready);
         self.a.leave_cold();
     }
@@ -5607,14 +5564,11 @@ impl<'a> Emitter<'a> {
                         return;
                     }
                 }
-                debug_assert!(self.str_const_arena_idx < self.str_const_arena_len);
-                let cell_ptr =
-                    unsafe { self.str_const_arena_ptr.add(self.str_const_arena_idx) } as usize;
-                self.str_const_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&StrConstCell::EMPTY);
                 let slow = self.a.create_label();
                 let have_const = self.a.create_label();
 
-                self.a.mov_r_imm64(Reg::Rcx, cell_ptr as u64);
+                self.a.lea(Reg::Rcx, Reg::Rbp, cell_off);
                 self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.cmp_rm64(Reg::Rdx, Reg::Rcx, 8);
                 self.a.jcc(Cc::Ne, slow);
@@ -5657,14 +5611,11 @@ impl<'a> Emitter<'a> {
                         return;
                     }
                 }
-                debug_assert!(self.str_const_arena_idx < self.str_const_arena_len);
-                let cell_ptr =
-                    unsafe { self.str_const_arena_ptr.add(self.str_const_arena_idx) } as usize;
-                self.str_const_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&StrConstCell::EMPTY);
                 let slow = self.a.create_label();
                 let have_const = self.a.create_label();
 
-                self.a.mov_r_imm64(Reg::Rcx, cell_ptr as u64);
+                self.a.lea(Reg::Rcx, Reg::Rbp, cell_off);
                 self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.cmp_rm64(Reg::Rdx, Reg::Rcx, 8);
                 self.a.jcc(Cc::Ne, slow);
@@ -5891,10 +5842,7 @@ impl<'a> Emitter<'a> {
         call_ins: kodra_bytecode::Instr,
         ys_ins: kodra_bytecode::Instr,
     ) {
-        debug_assert!(self.fused_ys_arena_idx < self.fused_ys_arena_len);
-        let cell_ptr =
-            unsafe { self.fused_ys_arena_ptr.add(self.fused_ys_arena_idx) } as usize;
-        self.fused_ys_arena_idx += 1;
+        let cell_off = self.ic_slab.push_fused_ys();
 
         let is_method = call_ins.op == Op::CallThis;
         let argc = call_ins.flags as usize;
@@ -5948,7 +5896,7 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rsp, TMP_SLOT2_OFF, Reg::Rsi);
 
         // Guard 1 & 2: monomorphic `callee_bits` + `vm.ic_valid_epoch`
-        self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+        self.a.lea(Reg::R8, Reg::Rbp, cell_off);
         self.a.cmp_rm64(Reg::Rax, Reg::R8, 8); // cell.callee_bits
         self.a.jcc(Cc::Ne, slow_fill);
         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_IC_VALID_EPOCH_OFF);
@@ -6030,7 +5978,7 @@ impl<'a> Emitter<'a> {
                         self.load_reg_val(Reg::Rax, first_arg + i as u16);
                         self.a.mov_mr64(Reg::R15, (i * 8) as i32, Reg::Rax);
                     }
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     self.a.lea(Reg::R9, Reg::Rsp, self.ys_regs_off);
                     self.a.movzx_rm16(Reg::R10, Reg::R8, 56);
                     self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT3_OFF);
@@ -6168,7 +6116,7 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rsp, TMP_SLOT3_OFF, Reg::Rax); // preserve yielded value!
         self.a.mov_rr(Reg::Rdi, Reg::Rbx); // vm
         self.a.mov_rr(Reg::Rsi, Reg::R13); // parent_regs_ptr
-        self.a.mov_r_imm64(Reg::Rdx, cell_ptr as u64); // cell_ptr
+        self.a.lea(Reg::Rdx, Reg::Rbp, cell_off); // cell_ptr
         self.a.lea(Reg::Rcx, Reg::Rsp, self.ys_regs_off); // child_regs_ptr
         self.a.mov_rm64(Reg::R8, Reg::Rsp, TMP_SLOT2_OFF); // this_bits
         self.a.movzx_rm16(Reg::R9, Reg::Rsp, self.ys_out_off + 4); // out_dst
@@ -6233,7 +6181,7 @@ impl<'a> Emitter<'a> {
         }
         self.a.mov_rr(Reg::Rdi, Reg::Rbx);
         self.a.mov_rr(Reg::Rsi, Reg::R13);
-        self.a.mov_r_imm64(Reg::Rdx, cell_ptr as u64);
+        self.a.lea(Reg::Rdx, Reg::Rbp, cell_off);
         self.a.lea(Reg::Rcx, Reg::Rsp, self.ys_regs_off);
         self.a.mov_rm64(Reg::R8, Reg::Rsp, TMP_SLOT2_OFF);
         self.a.lea(Reg::R9, Reg::Rsp, self.ys_out_off + 16);
@@ -6266,7 +6214,7 @@ impl<'a> Emitter<'a> {
             self.a
                 .mov_mi64_sext(Reg::Rsp, self.ys_out_off + 16, argc as i32);
         }
-        self.a.mov_r_imm64(Reg::Rax, cell_ptr as u64);
+        self.a.lea(Reg::Rax, Reg::Rbp, cell_off);
         self.a.mov_mr64(Reg::Rsp, self.ys_out_off + 24, Reg::Rax);
 
         self.a.mov_rr(Reg::Rdi, Reg::Rbx); // vm
@@ -6323,12 +6271,10 @@ impl<'a> Emitter<'a> {
             FusedSuperKind::RestParam => (4usize, self.chunk.code[pc + 3].dst, 2u32),
             FusedSuperKind::EmptyArgs => (3usize, self.chunk.code[pc + 2].dst, 0u32),
         };
-        debug_assert!(self.call_arena_idx < self.call_arena_len);
-        let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
-        self.call_arena_idx += 1;
+        let cell_off = self.ic_slab.push_cell(&CallIcCell::EMPTY);
 
         self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
-        self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64); // arg2: cell_ptr
+        self.a.lea(Reg::Rsi, Reg::Rbp, cell_off); // arg2: cell_ptr
         self.a.mov_rm64(Reg::Rdx, Reg::Rsp, self.entry_nt_off); // arg3: entry new.target
 
         match kind {
@@ -6601,14 +6547,10 @@ impl<'a> Emitter<'a> {
                         if let Some(bits) = pinned_ascii_str_bits(self.vm, s) {
                             self.a.mov_r_imm64(Reg::Rax, bits);
                         } else {
-                            debug_assert!(self.str_const_arena_idx < self.str_const_arena_len);
-                            let cell_ptr = unsafe {
-                                self.str_const_arena_ptr.add(self.str_const_arena_idx)
-                            } as usize;
-                            self.str_const_arena_idx += 1;
+                            let cell_off = self.ic_slab.push_cell(&StrConstCell::EMPTY);
                             let slow = self.a.create_label();
                             let done = self.a.create_label();
-                            self.a.mov_r_imm64(Reg::Rcx, cell_ptr as u64);
+                            self.a.lea(Reg::Rcx, Reg::Rbp, cell_off);
                             self.a.mov_rm64(Reg::Rdx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                             self.a.cmp_rm64(Reg::Rdx, Reg::Rcx, 8);
                             self.a.jcc(Cc::Ne, slow);
@@ -7575,10 +7517,7 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
             }
             Op::Instanceof => {
-                debug_assert!(self.instanceof_arena_idx < self.instanceof_arena_len);
-                let cell_ptr =
-                    unsafe { self.instanceof_arena_ptr.add(self.instanceof_arena_idx) } as usize;
-                self.instanceof_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&InstanceofIcCell::EMPTY);
 
                 let ret_false = self.a.create_label();
                 let slow = self.a.create_label();
@@ -7586,7 +7525,7 @@ impl<'a> Emitter<'a> {
 
                 self.load_reg_val(Reg::Rdx, ins.a); // lhs (kept intact for slow)
                 self.load_reg_val(Reg::Rcx, ins.b); // rhs (kept intact for slow)
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, cell_off);
 
                 // Verify rhs is TAG_OBJ, matches cell.rhs_oid, and vm.ic_valid_epoch == cell.epoch
                 self.a.mov_rr(Reg::R9, Reg::Rcx);
@@ -7835,36 +7774,9 @@ impl<'a> Emitter<'a> {
                         .obj_site_keys_opt(site_idx)
                         .is_some_and(|keys| keys.len() == count);
                 if site_inline_ok {
-                    // Pre-populate cell if the shape is already resolved & verified at compile time
-                    let pre_shape = self
-                        .chunk
-                        .obj_site_keys_opt(site_idx)
-                        .and_then(|keys| {
-                            let sid = self.chunk.obj_site_cached_shape(site_idx);
-                            if sid == u32::MAX {
-                                return None;
-                            }
-                            let sh = self.vm.heap.shapes.get(sid);
-                            if sh.has_own_accessor
-                                || sh.proto != self.vm.heap.object_proto
-                                || sh.prop_order.len() != count
-                            {
-                                return None;
-                            }
-                            for (i, &k) in keys.iter().enumerate() {
-                                if sh.lookup(k) != Some(i as u16) {
-                                    return None;
-                                }
-                            }
-                            Some(sid)
-                        })
-                        .unwrap_or(u32::MAX);
-                    debug_assert!(self.obj_lit_arena_idx < self.obj_lit_arena_len);
-                    let cell_mut =
-                        unsafe { &mut *self.obj_lit_arena_ptr.add(self.obj_lit_arena_idx) };
-                    cell_mut.shape = pre_shape;
-                    let cell_ptr = (cell_mut as *mut ObjLitIcCell) as usize;
-                    self.obj_lit_arena_idx += 1;
+                    // Always initialize `ObjLitIcCell::EMPTY` (`u32::MAX`) so the IC template is
+                    // 100% VM-independent; each VM resolves its own local shape lazily on Call #1.
+                    let cell_off = self.ic_slab.push_cell(&ObjLitIcCell::EMPTY);
 
                     let resolve_shape = self.a.create_label();
                     let have_shape = self.a.create_label();
@@ -7873,7 +7785,7 @@ impl<'a> Emitter<'a> {
                     let done = self.a.create_label();
 
                     // Step 1: Load verified shape into R9 (straight-line when cached!)
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     self.a.mov_rm32(Reg::R9, Reg::R8, 0);
                     self.a.cmp32_ri(Reg::R9, -1);
                     self.a.jcc(Cc::E, resolve_shape);
@@ -8026,9 +7938,7 @@ impl<'a> Emitter<'a> {
                 self.check_exc(Reg::Rax);
             }
             Op::GetProp => {
-                debug_assert!(self.prop_arena_idx < self.prop_arena_len);
-                let cell_ptr = unsafe { self.prop_arena_ptr.add(self.prop_arena_idx) } as usize;
-                self.prop_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&PropIcCell::EMPTY);
 
                 let cse_action = if !self.fast_plan.bb_cse.is_empty() {
                     self.fast_plan.bb_cse[pc]
@@ -8060,7 +7970,7 @@ impl<'a> Emitter<'a> {
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
                     self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     let can_site_unwind = self.mode == CompileMode::Normal
                         && !self.chunk.is_derived_ctor
                         && !self.plan.needs_entry_args;
@@ -8142,7 +8052,7 @@ impl<'a> Emitter<'a> {
                     // Straight-line HOT `TAG_STR` method lookup (`str.substr`, `str.slice`, `str.indexOf`, etc.)
                     self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                     self.a.jcc(Cc::Ne, obj_recv_cold.unwrap());
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     self.a.mov_r_imm32(Reg::R9, STRING_PROTO_SENTINEL_SHAPE);
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
                     self.a.jcc(Cc::Ne, cold_probe);
@@ -8179,7 +8089,7 @@ impl<'a> Emitter<'a> {
                     }
 
                     self.a.mov_rm32(Reg::R9, Reg::Rdx, 0); // obj.shape (zero-extended u64)
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
 
                     // Hot Way 0 (MRU): straight-line fallthrough into `done` with ZERO taken jumps!
                     self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
@@ -8268,14 +8178,14 @@ impl<'a> Emitter<'a> {
                     self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Proxy as u8);
                     self.a.jcc(Cc::Ae, slow);
                     self.a.mov_rm32(Reg::R9, Reg::Rdx, 0); // obj.shape
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     self.a.jmp(cold_probe);
                 }
                 if !is_special_prop && !hot_str_prim {
                     self.a.bind_label(check_str_prim);
                     self.a.cmp32_ri(Reg::Rcx, TAG_STR_HI);
                     self.a.jcc(Cc::Ne, slow);
-                    self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                    self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                     self.a.mov_r_imm32(Reg::R9, STRING_PROTO_SENTINEL_SHAPE);
                 }
 
@@ -8304,7 +8214,7 @@ impl<'a> Emitter<'a> {
                 // RSI already holds obj!
                 self.a.mov_r_imm32(Reg::Rdx, ins.b as u32);
                 self.a.mov_r_imm64(Reg::Rcx, self.site_val(pc));
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                 let can_site_unwind = self.mode == CompileMode::Normal
                     && !self.chunk.is_derived_ctor
                     && !self.plan.needs_entry_args;
@@ -8330,9 +8240,7 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
             Op::SetProp => {
-                debug_assert!(self.set_arena_idx < self.set_arena_len);
-                let cell_ptr = unsafe { self.set_arena_ptr.add(self.set_arena_idx) } as usize;
-                self.set_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&SetPropIcCell::EMPTY);
 
                 let pic = self.chunk.prop_ic_or_empty(ins.b as usize);
                 let hot_overflow_set = pic.state == 1 && (pic.slot as usize) >= INLINE_SLOTS;
@@ -8367,7 +8275,7 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, slow);
 
                 self.a.mov_rm32(Reg::R9, Reg::Rax, 0); // obj.shape
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, cell_off);
 
                 // Hot Way 0 (straight-line fallthrough into `dirty_and_done` -> `done`, ZERO taken jumps!)
                 self.a.cmp_rm32(Reg::R9, Reg::R8, 0);
@@ -8473,7 +8381,7 @@ impl<'a> Emitter<'a> {
                 // RSI = obj, RDX = val already!
                 self.a.mov_r_imm32(Reg::Rcx, ins.b as u32);
                 self.a.mov_r_imm64(Reg::R8, self.site_val(pc));
-                self.a.mov_r_imm64(Reg::R9, cell_ptr as u64);
+                self.a.lea(Reg::R9, Reg::Rbp, cell_off);
                 let can_site_unwind = self.mode == CompileMode::Normal
                     && !self.chunk.is_derived_ctor
                     && !self.plan.needs_entry_args;
@@ -8521,10 +8429,7 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
             }
             Op::GetElem => {
-                debug_assert!(self.str_elem_arena_idx < self.str_elem_arena_len);
-                let str_cell_ptr =
-                    unsafe { self.str_elem_arena_ptr.add(self.str_elem_arena_idx) } as usize;
-                self.str_elem_arena_idx += 1;
+                let str_cell_off = self.ic_slab.push_cell(&StrElemIcCell::EMPTY);
 
                 let str_recv = self.a.create_label();
                 let str_recv_inline = self.a.create_label();
@@ -8640,7 +8545,7 @@ impl<'a> Emitter<'a> {
                 self.a.test32_ri(Reg::Rax, GET_PROP_KIND_FLAGS_MASK as i32);
                 self.a.jcc(Cc::Ne, slow);
 
-                self.a.mov_r_imm64(Reg::R8, str_cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, str_cell_off);
                 self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.cmp_rm64(Reg::Rax, Reg::R8, 0);
                 self.a.jcc(Cc::Ne, str_miss);
@@ -8744,11 +8649,7 @@ impl<'a> Emitter<'a> {
                 self.a.leave_cold();
             }
             Op::SetElem => {
-                debug_assert!(self.set_str_elem_arena_idx < self.set_str_elem_arena_len);
-                let set_str_cell_ptr = unsafe {
-                    self.set_str_elem_arena_ptr.add(self.set_str_elem_arena_idx)
-                } as usize;
-                self.set_str_elem_arena_idx += 1;
+                let set_str_cell_off = self.ic_slab.push_cell(&SetStrElemIcCell::EMPTY);
 
                 let str_key = self.a.create_label();
                 let str_try1 = self.a.create_label();
@@ -8818,7 +8719,7 @@ impl<'a> Emitter<'a> {
                 self.a.test32_ri(Reg::R9, SET_PROP_KIND_FLAGS_MASK as i32);
                 self.a.jcc(Cc::Ne, slow);
 
-                self.a.mov_r_imm64(Reg::R10, set_str_cell_ptr as u64);
+                self.a.lea(Reg::R10, Reg::Rbp, set_str_cell_off);
                 self.a.mov_rm64(Reg::R9, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.shl_ri(Reg::R9, 32);
                 self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
@@ -9109,10 +9010,7 @@ impl<'a> Emitter<'a> {
                 self.store_reg_val(ins.dst, Reg::Rax);
             }
             Op::Construct => {
-                debug_assert!(self.construct_arena_idx < self.construct_arena_len);
-                let cell_ptr =
-                    unsafe { self.construct_arena_ptr.add(self.construct_arena_idx) } as usize;
-                self.construct_arena_idx += 1;
+                let cell_off = self.ic_slab.push_cell(&ConstructIcCell::EMPTY);
 
                 let argc = ins.flags as usize;
                 let direct_args = self.mode == CompileMode::Normal
@@ -9144,7 +9042,7 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, slow);
 
                 // Guard 2: ctor_oid == cell.ctor_oid, vm.ic_valid_epoch == cell.epoch, cell.direct_ok != 0
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                 self.a.mov32_rr(Reg::Rdx, Reg::Rax); // ctor_oid
                 self.a.cmp_rm32(Reg::Rdx, Reg::R8, 0); // cell.ctor_oid
                 self.a.jcc(Cc::Ne, slow);
@@ -9321,7 +9219,7 @@ impl<'a> Emitter<'a> {
                 self.reload_objs_ptr();
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
                 self.a.jcc(Cc::E, slow);
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.a.lea(Reg::R8, Reg::Rbp, cell_off);
                 self.a.mov_rm32(Reg::Rdx, Reg::R8, 0); // ctor_oid
                 self.a.mov_rm32(Reg::R9, Reg::R8, 8); // ctor_chunk_idx
                 self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
@@ -9332,7 +9230,7 @@ impl<'a> Emitter<'a> {
                 // Slow path: baseline_construct_fill_ic(vm, cell_ptr, callee, args_ptr, argc, site)
                 self.a.bind_label(slow);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
+                self.a.lea(Reg::Rsi, Reg::Rbp, cell_off);
                 self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
                 if cargs_disp == 0 {
                     self.a.mov_rr(Reg::Rcx, cargs_base);
@@ -9350,13 +9248,11 @@ impl<'a> Emitter<'a> {
             }
             Op::ConstructSpread => {
                 if self.mode == CompileMode::Normal && ins.flags == 1 {
-                    debug_assert!(self.call_arena_idx < self.call_arena_len);
-                    let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
-                    self.call_arena_idx += 1;
+                    let cell_off = self.ic_slab.push_cell(&CallIcCell::EMPTY);
                     self.load_reg_val(Reg::Rdx, ins.a); // arg3: callee (super ctor)
                     self.load_reg_val(Reg::Rcx, ins.b); // arg4: args_arr
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx); // arg1: vm
-                    self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64); // arg2: cell_ptr
+                    self.a.lea(Reg::Rsi, Reg::Rbp, cell_off); // arg2: cell_ptr
                     self.a.mov_rm64(Reg::R8, Reg::Rsp, self.entry_nt_off); // arg5: entry new.target
                     self.a
                         .call_abs(baseline_super_call_spread as *const () as usize);
@@ -9569,7 +9465,7 @@ impl<'a> Emitter<'a> {
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
                     // RSI already holds iterable_bits!
                     self.a
-                        .mov_r_imm64(Reg::Rdx, self.str_iter_clean_cell_ptr as u64);
+                        .lea(Reg::Rdx, Reg::Rbx, VM_STR_ITER_CLEAN_CELL_OFF as i32);
                     self.a
                         .call_abs(baseline_iter_init_warm as *const () as usize);
                     self.reload_objs_ptr();
@@ -10520,6 +10416,9 @@ impl<'a> Emitter<'a> {
         // Shared epilogue
         self.a.bind_label(self.epilogue_lbl);
         self.a.add_ri(Reg::Rsp, self.frame_bytes);
+        if self.has_ic_slab {
+            self.a.pop(Reg::Rbp);
+        }
         self.a.pop(Reg::R15);
         self.a.pop(Reg::R14);
         self.a.pop(Reg::R13);

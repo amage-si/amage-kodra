@@ -38,6 +38,9 @@ impl JitBackend for Pinned {
     fn supports_baseline(&self) -> bool {
         self.inner.supports_baseline()
     }
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        self.inner.vm_ic_ptrs()
+    }
     fn compile_chunk(&mut self, vm: &Vm, chunk_idx: usize) -> Option<JitFn> {
         self.inner.compile_chunk(vm, chunk_idx)
     }

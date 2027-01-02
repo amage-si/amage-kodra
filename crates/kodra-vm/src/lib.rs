@@ -43,7 +43,7 @@ pub use modules::{
     ModuleLoadError, ModuleLoadErrorKind, ModuleLoader, ModuleState, SourceTransform,
 };
 pub use shape::{
-    Shape, ShapeId, ShapeTable, SHAPE_ATTR_CONFIGURABLE, SHAPE_ATTR_DEFAULT,
+    CanonicalShapeRecipe, Shape, ShapeId, ShapeTable, SHAPE_ATTR_CONFIGURABLE, SHAPE_ATTR_DEFAULT,
     SHAPE_ATTR_ENUMERABLE, SHAPE_ATTR_WRITABLE,
 };
 pub use value::{
@@ -53,9 +53,10 @@ pub use value::{
 pub use kodra_diag::Phase;
 pub use jit_fastpaths::{ConstructIcCell, InstanceofIcCell};
 pub use vm::{
-    jit_helpers, prop_stub_index, AwaitStep, BaseRuntimeImage, CallFrame, ChunkProfileEntry,
-    EvalSource, GenJitFn, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1, JitOsrFn,
-    PropStubEntry, RequestCheckpoint, RuntimeError, Vm, WorkerVmScratch, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE,
+    jit_helpers, prop_stub_index, AwaitStep, BaseRuntimeImage, BundleSnapshotFp, CallFrame,
+    ChunkProfileEntry, EvalSource, GenJitFn, JitBackend, JitBackendVmPtrs, JitCmp2Fn,
+    JitCompileOutcome, JitFn, JitFn1, JitOsrFn, PropStubEntry, RequestCheckpoint, RuntimeError,
+    Vm, WorkerVmScratch, FRAME_CONSTRUCT, FRAME_JIT, FRAME_NATIVE,
     JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
     JIT_ENTRY_FLAG_IS_BASELINE, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW,
     JIT_TIER_BASELINE, JIT_TIER_COUNTER_INIT, JIT_TIER_NONE, JIT_TIER_OPT, JIT_TIER_REJECTED,
@@ -70,5 +71,7 @@ pub use vm::{
     VM_DIRTY_CARDS_PTR_OFF, VM_DATA_VIEW_HEADERS_PTR_OFF, VM_DATA_VIEW_HEADERS_LEN_OFF,
     VM_JIT_GEN_ENTRIES_PTR_OFF, VM_JIT_GEN_ENTRIES_LEN_OFF, VM_GC_UNWIND_GEN_CALL_DST_OFF,
     VM_GC_BAILOUT_CALL_DST_OFF, VM_GC_BAILOUT_PREPARED_OFF, VM_NATIVE_DEPTH_OFF,
-    VM_MAX_HEAP_BYTES_OFF,
+    VM_MAX_HEAP_BYTES_OFF, VM_STR_ITER_CLEAN_CELL_OFF, VM_BASELINE_IC_BASES_PTR_OFF,
+    VM_LOOP_IC_BASES_PTR_OFF, VM_TURBO_IC_BASES_PTR_OFF, VM_SET_PROP_STUB_PTR_OFF,
+    VM_STR_ELEM_STUB_PTR_OFF, VM_SET_STR_ELEM_STUB_PTR_OFF,
 };

@@ -52,6 +52,11 @@ pub struct ExecMem {
     max_bytes: usize,
 }
 
+// SAFETY: `ExecMem` exclusively owns its anonymous `PROT_READ|PROT_WRITE|PROT_EXEC` `mmap` slabs.
+// Moving it across threads (or sharing it behind a `Mutex` in a process-wide `SharedJitCodePool`)
+// is sound because slabs are append-only while live and only `munmap`ped when `ExecMem` drops.
+unsafe impl Send for ExecMem {}
+
 impl Default for ExecMem {
     fn default() -> Self {
         Self::new()
@@ -162,7 +167,6 @@ impl ExecMem {
     }
 
     /// Total bytes currently allocated across all executable slabs.
-    #[allow(dead_code)]
     pub fn total_bytes(&self) -> usize {
         self.slabs.iter().map(|s| s.used).sum()
     }

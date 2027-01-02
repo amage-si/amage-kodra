@@ -21,17 +21,18 @@ use kodra_vm::heap::{
     FLAG_NON_EXTENSIBLE, FLAG_SEALED, NO_OVERFLOW, STR_INTERN_MAX_LEN,
 };
 use kodra_vm::{
-    jit_fastpaths, jit_helpers, jit_v06_helpers, InstanceofIcCell, JitFn, TerminationReason, Value,
-    Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META, FLAG_IS_PROTO, INLINE_SLOTS,
-    JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN, JIT_ENTRY_FLAG_CLASS_CTOR,
-    JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW, JIT_EXCEPTION_BITS,
-    PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT, PROP_STUB_MISSING, TAG_BIGINT, TAG_INT, TAG_OBJ,
-    TAG_PRIM, TAG_STR, TAG_SYM, VM_ARRAY_SHAPE_ID_OFF, VM_DIRTY_CARDS_PTR_OFF, VM_NURSERY_CUR_OFF,
-    VM_NURSERY_END_OFF,
+    jit_fastpaths, jit_helpers, jit_v06_helpers, CanonicalShapeRecipe, InstanceofIcCell, JitFn,
+    TerminationReason, Value, Vm, FLAG_ARGUMENTS, FLAG_FROZEN, FLAG_GC_FREE, FLAG_HAS_OWN_META,
+    FLAG_IS_PROTO, INLINE_SLOTS, JIT_BAILOUT_BITS, JIT_ENTRY_FLAG_ASYNC_OR_GEN,
+    JIT_ENTRY_FLAG_CLASS_CTOR, JIT_ENTRY_FLAG_SAFE_SLOPPY_CALL, JIT_ENTRY_FLAG_STRICT_OR_ARROW,
+    JIT_EXCEPTION_BITS, PROP_STUB_CACHE_MASK, PROP_STUB_HASH_MULT, PROP_STUB_MISSING, TAG_BIGINT,
+    TAG_INT, TAG_OBJ, TAG_PRIM, TAG_STR, TAG_SYM, VM_ARRAY_SHAPE_ID_OFF, VM_DIRTY_CARDS_PTR_OFF,
+    VM_NURSERY_CUR_OFF, VM_NURSERY_END_OFF, VM_TURBO_IC_BASES_PTR_OFF,
 };
 use kodra_x64::exec_mem::ExecMem;
 use kodra_x64::x64::{Assembler, Cc, Label, Reg, Xmm, ROUNDSD_CEIL, ROUNDSD_FLOOR, ROUNDSD_TRUNC};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::{Arc, OnceLock};
 
 // Compile-time verified VM & Heap struct offsets (zero hardcoded guesses!).
 const VM_OBJECTS_PTR_OFF: i32 = std::mem::offset_of!(Vm, objects_ptr) as i32;
@@ -40,6 +41,8 @@ const VM_GLOBAL_SLOTS_LEN_OFF: i32 = std::mem::offset_of!(Vm, global_slots_len) 
 const VM_ARRAY_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, array_headers_ptr) as i32;
 const VM_OVERFLOW_HEADERS_PTR_OFF: i32 = std::mem::offset_of!(Vm, overflow_headers_ptr) as i32;
 const VM_PROTO_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, proto_epoch) as i32;
+const VM_CKPT_BASE_PROTO_EPOCH_OFF: i32 =
+    std::mem::offset_of!(Vm, ckpt_base_proto_epoch) as i32;
 const VM_IC_VALID_EPOCH_OFF: i32 = std::mem::offset_of!(Vm, ic_valid_epoch) as i32;
 const VM_PROP_STUB_CACHE_PTR_OFF: i32 = std::mem::offset_of!(Vm, prop_stub_cache_ptr) as i32;
 const VM_OBJECTS_LEN_OFF: i32 = std::mem::offset_of!(Vm, objects_len) as i32;
@@ -104,9 +107,10 @@ const OFF_TMP1: i32 = 32;
 const OFF_SAVE_COBJ: i32 = 40;
 const OFF_SAVE_UV: i32 = 48;
 const OFF_SAVE_DEPTH: i32 = 56;
-const OFF_CALL_ARGS: i32 = 64; // 32 × 8B = 256 B (args staging for calls / NewArray / ConcatStr)
+const OFF_IC_BASE: i32 = 64; // Per-VM TurboIcSlab base pointer loaded once in prologue
+const OFF_CALL_ARGS: i32 = 72; // 32 × 8B = 256 B (args staging for calls / NewArray / ConcatStr)
 const MAX_STAGED_ARGS: usize = 32;
-const OFF_CALLER_SAVE: i32 = OFF_CALL_ARGS + (MAX_STAGED_ARGS as i32) * 8; // 320
+const OFF_CALLER_SAVE: i32 = OFF_CALL_ARGS + (MAX_STAGED_ARGS as i32) * 8; // 328
 // 7 caller-saved GPRs + 14 allocatable XMMs = 21 × 8B = 168 B
 const CALLER_SAVE_GPRS: [Reg; 7] = [
     Reg::Rax,
@@ -117,8 +121,8 @@ const CALLER_SAVE_GPRS: [Reg; 7] = [
     Reg::R8,
     Reg::R9,
 ];
-const OFF_CALLER_SAVE_XMM: i32 = OFF_CALLER_SAVE + 7 * 8; // 376
-const OFF_SPILLS: i32 = OFF_CALLER_SAVE_XMM + 14 * 8; // 488
+const OFF_CALLER_SAVE_XMM: i32 = OFF_CALLER_SAVE + 7 * 8; // 384
+const OFF_SPILLS: i32 = OFF_CALLER_SAVE_XMM + 14 * 8; // 496
 
 /// Flag on `TurboPropIc.s0.flags`: property name is virtual on non-Plain kinds
 /// (`"length" | "name" | "size" | "lastIndex"`), so `PropStubCache` only accepts `ObjKind::Plain`.
@@ -376,17 +380,16 @@ struct CompiledDeoptEntry {
 /// Compact per-function cold deopt metadata table (V8/FTL side-table design): shrinks EVERY cold
 /// deopt stub from ~450 B to 11 B (`mov r10d, entry_idx; jmp deopt_common`), cutting total
 /// machine code & compile time by ~65-75% with ZERO hot-path overhead!
+/// Strictly immutable (`Send + Sync`), so shared Turbo chunks bake `Arc::as_ptr` directly.
 #[derive(Clone, Debug)]
 pub struct CompiledDeoptTable {
     chunk_idx: u32,
     frame_regs: u16,
-    deopt_log_ptr: usize,
     entries: Vec<CompiledDeoptEntry>,
 }
 
-/// Shared register-preserving x86-64 IC slow-path stubs emitted ONCE per `TurboEngine` (~1.2 KB total!).
-/// Keeps every `Op::GetPropGeneric` / `Op::SetPropGeneric` / `Op::GetElemGeneric` / `Op::CallJs`
-/// site ultra-compact so hot library functions (`acorn`, `marked`, `zod`, `yaml`) fit cleanly in L1 I-cache!
+/// Shared register-preserving x86-64 IC slow-path stubs emitted ONCE per process (~1.2 KB total!).
+/// Contains zero per-VM pointers (all state flows via `Rbx=vm`, `R12=objects_ptr`, `R10/R8=ic_ptr`).
 #[derive(Clone, Copy, Debug)]
 pub struct TurboSharedStubs {
     pub get_prop_stub: usize,
@@ -394,6 +397,31 @@ pub struct TurboSharedStubs {
     pub get_elem_stub: usize,
     pub strict_eq_stub: usize,
     pub call_js_stub: usize,
+}
+
+struct GlobalTurboStubs {
+    _exec_mem: ExecMem,
+    stubs: TurboSharedStubs,
+}
+
+// SAFETY: `_exec_mem` is initialized once inside `OnceLock` and never mutated or unmapped for
+// the lifetime of the process; `stubs` holds immutable code entry addresses.
+unsafe impl Sync for GlobalTurboStubs {}
+
+/// Return the process-wide shared Tier-3 IC stubs (emitted once per process into a 64 KiB cap slab).
+pub fn global_shared_ic_stubs() -> Result<TurboSharedStubs, String> {
+    static GLOBAL: OnceLock<Result<GlobalTurboStubs, String>> = OnceLock::new();
+    match GLOBAL.get_or_init(|| {
+        let mut exec_mem = ExecMem::with_max_bytes(64 * 1024);
+        let stubs = emit_shared_ic_stubs(&mut exec_mem)?;
+        Ok(GlobalTurboStubs {
+            _exec_mem: exec_mem,
+            stubs,
+        })
+    }) {
+        Ok(g) => Ok(g.stubs),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 /// Emit the engine-wide shared register-preserving `TurboPropIc`, `TurboStrElemIc`, `strict_eq`
@@ -1663,54 +1691,171 @@ const _: () = assert!(std::mem::size_of::<TurboConstStrIc>() == 16);
 
 /// Per-chunk pinned IC arenas and lazy deopt plans owned by `TurboEngine` and freed immediately
 /// when that chunk is evicted across a `RequestCheckpoint` restore or `proto_epoch` bump!
-#[derive(Default)]
-pub struct TurboChunkArenas {
-    pub prop_ics: Vec<Box<[TurboPropIc]>>,
-    pub call_ics: Vec<Box<[TurboCallIc]>>,
-    pub str_elem_ics: Vec<Box<[TurboStrElemIc]>>,
-    pub instanceof_ics: Vec<Box<[InstanceofIcCell]>>,
-    pub const_str_ics: Vec<Box<[TurboConstStrIc]>>,
-    pub deopt_tables: Vec<Box<CompiledDeoptTable>>,
+/// Immutable layout + initialization template for a per-VM contiguous Tier-3 `TurboIcSlab`.
+/// All sub-arrays are 8-byte aligned inside a single `Box<[u64]>` addressed via `[Rsp + OFF_IC_BASE]`.
+#[derive(Clone, Debug)]
+pub struct TurboIcSlabLayout {
+    pub total_u64s: usize,
+    pub shape_slots: u32,
+    pub prop_ic_byte_off: usize,
+    pub prop_ic_count: usize,
+    pub call_ic_byte_off: usize,
+    pub call_ic_count: usize,
+    pub str_elem_ic_byte_off: usize,
+    pub str_elem_ic_count: usize,
+    pub instanceof_ic_byte_off: usize,
+    pub instanceof_ic_count: usize,
+    pub const_str_ic_byte_off: usize,
+    pub const_str_ic_count: usize,
+    pub template: Arc<[u64]>,
+    pub shape_recipes: Arc<[CanonicalShapeRecipe]>,
 }
 
-impl TurboChunkArenas {
-    pub fn extend(&mut self, other: Self) {
-        self.prop_ics.extend(other.prop_ics);
-        self.call_ics.extend(other.call_ics);
-        self.str_elem_ics.extend(other.str_elem_ics);
-        self.instanceof_ics.extend(other.instanceof_ics);
-        self.const_str_ics.extend(other.const_str_ics);
-        self.deopt_tables.extend(other.deopt_tables);
+impl TurboIcSlabLayout {
+    #[inline]
+    pub fn has_slab(&self) -> bool {
+        self.total_u64s > 0
     }
 }
 
-/// Compiled Tier-3 function handle + telemetry + owned IC arenas.
+/// Per-VM owned contiguous IC + dynamic-shape slab for one compiled Tier-3 chunk.
+pub struct TurboIcSlab {
+    pub data: Box<[u64]>,
+    pub layout: Arc<TurboIcSlabLayout>,
+}
+
+impl TurboIcSlab {
+    pub fn from_layout(layout: &Arc<TurboIcSlabLayout>) -> Self {
+        let data = layout.template.to_vec().into_boxed_slice();
+        Self {
+            data,
+            layout: Arc::clone(layout),
+        }
+    }
+
+    #[inline]
+    pub fn base_ptr(&mut self) -> *mut u8 {
+        if self.data.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            self.data.as_mut_ptr() as *mut u8
+        }
+    }
+
+    #[inline]
+    pub fn local_shapes_mut(&mut self) -> &mut [u32] {
+        let n = self.layout.shape_slots as usize;
+        if n == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.data.as_mut_ptr() as *mut u32, n) }
+        }
+    }
+
+    /// Scrub mutable IC slots inside this slab (preserving monotonic own-property `TurboPropIc`
+    /// slots when `scrub_all == false`, or resetting every IC slot on eviction).
+    pub fn scrub(&mut self, obj_wm: usize, prefix_intact: bool, scrub_all: bool) {
+        if self.data.is_empty() {
+            return;
+        }
+        let base = self.data.as_mut_ptr() as *mut u8;
+        let clear_proto = |is_set_ic: bool, slot: &mut TurboPropIcSlot| {
+            if scrub_all
+                || (is_set_ic && matches!(slot.kind, 3 | 4))
+                || (!is_set_ic && matches!(slot.kind, 5 | 6))
+                || (matches!(slot.kind, 3 | 4)
+                    && (!prefix_intact || (slot.proto_oid as usize) >= obj_wm))
+            {
+                slot.shape_and_kind = u64::MAX;
+                slot.kind = 0;
+            }
+        };
+        if self.layout.prop_ic_count > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(self.layout.prop_ic_byte_off) as *mut TurboPropIc,
+                    self.layout.prop_ic_count,
+                )
+            };
+            for cell in slice.iter_mut() {
+                let is_set = (cell.s0.flags & PROP_IC_FLAG_IS_SET) != 0;
+                clear_proto(is_set, &mut cell.s0);
+                clear_proto(is_set, &mut cell.s1);
+            }
+        }
+        if self.layout.call_ic_count > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(self.layout.call_ic_byte_off) as *mut TurboCallIc,
+                    self.layout.call_ic_count,
+                )
+            };
+            for cell in slice.iter_mut() {
+                *cell = TurboCallIc::EMPTY;
+            }
+        }
+        if self.layout.str_elem_ic_count > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(self.layout.str_elem_ic_byte_off) as *mut TurboStrElemIc,
+                    self.layout.str_elem_ic_count,
+                )
+            };
+            for cell in slice.iter_mut() {
+                *cell = TurboStrElemIc::EMPTY;
+            }
+        }
+        if self.layout.instanceof_ic_count > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(self.layout.instanceof_ic_byte_off) as *mut InstanceofIcCell,
+                    self.layout.instanceof_ic_count,
+                )
+            };
+            for cell in slice.iter_mut() {
+                *cell = InstanceofIcCell::EMPTY;
+            }
+        }
+        if self.layout.const_str_ic_count > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(self.layout.const_str_ic_byte_off) as *mut TurboConstStrIc,
+                    self.layout.const_str_ic_count,
+                )
+            };
+            for cell in slice.iter_mut() {
+                *cell = TurboConstStrIc::EMPTY;
+            }
+        }
+    }
+}
+
+/// Assembled VM-independent Tier-3 machine code + slab layout + immutable deopt side-table.
+pub struct AssembledTurbo {
+    pub code: Vec<u8>,
+    pub slab_layout: Arc<TurboIcSlabLayout>,
+    pub deopt_table: Option<Arc<CompiledDeoptTable>>,
+}
+
+/// Compiled Tier-3 function handle + telemetry + per-VM slab & deopt table.
 pub struct CompiledTurbo {
     pub func: JitFn,
     pub code_bytes: usize,
-    pub arenas: TurboChunkArenas,
+    pub slab: TurboIcSlab,
+    pub deopt_table: Option<Arc<CompiledDeoptTable>>,
 }
 
-/// Compile an optimized [`TurboFunc`] + [`RegAllocResult`] into executable x86-64 machine code.
-pub fn compile_to_x64(
-    exec_mem: &mut ExecMem,
+/// Assemble an optimized [`TurboFunc`] + [`RegAllocResult`] into VM-independent x86-64 bytes
+/// addressing all per-chunk ICs and post-checkpoint shapes through `[Rsp + OFF_IC_BASE]`.
+pub fn assemble_to_x64(
     stubs: TurboSharedStubs,
     vm: &Vm,
     func: &TurboFunc,
     ra: &RegAllocResult,
-) -> Result<CompiledTurbo, String> {
-    compile_to_x64_with_deopt_log(exec_mem, stubs, vm, func, ra, 0)
-}
-
-/// Compile an optimized [`TurboFunc`] + [`RegAllocResult`] with a pinned per-chunk `TurboDeoptLog`.
-pub fn compile_to_x64_with_deopt_log(
-    exec_mem: &mut ExecMem,
-    stubs: TurboSharedStubs,
-    vm: &Vm,
-    func: &TurboFunc,
-    ra: &RegAllocResult,
-    deopt_log_ptr: usize,
-) -> Result<CompiledTurbo, String> {
+    shape_slot_map: &FxHashMap<u32, u32>,
+    shape_recipes: Vec<CanonicalShapeRecipe>,
+    use_ckpt_proto_epoch: bool,
+) -> Result<AssembledTurbo, String> {
     let mut ic_meta: Vec<(u32, u16, u32, u8)> = Vec::new();
     let mut n_call_ics = 0usize;
     let mut n_str_elem_ics = 0usize;
@@ -1761,92 +1906,145 @@ pub fn compile_to_x64_with_deopt_log(
             }
         }
     }
-    let mut ic_arena = if !ic_meta.is_empty() {
-        let mut cells = vec![TurboPropIc::EMPTY; ic_meta.len()].into_boxed_slice();
-        for (cell, &(cidx, iidx, atom_id, flags)) in cells.iter_mut().zip(&ic_meta) {
-            cell.s0.chunk_idx = cidx;
-            cell.s0.ic_idx = iidx;
-            cell.s0.flags = flags;
-            cell.atom_id = atom_id;
+
+    let shape_slots = shape_recipes.len() as u32;
+    let mut off = ((shape_slots as usize) * 4 + 7) & !7;
+    let prop_ic_byte_off = off;
+    off += ic_meta.len() * std::mem::size_of::<TurboPropIc>();
+    let call_ic_byte_off = off;
+    off += n_call_ics * std::mem::size_of::<TurboCallIc>();
+    let str_elem_ic_byte_off = off;
+    off += n_str_elem_ics * std::mem::size_of::<TurboStrElemIc>();
+    let instanceof_ic_byte_off = off;
+    off += n_instanceof_ics * std::mem::size_of::<InstanceofIcCell>();
+    let const_str_ic_byte_off = off;
+    off += n_const_str_ics * std::mem::size_of::<TurboConstStrIc>();
+    debug_assert_eq!(off % 8, 0);
+    let total_u64s = off / 8;
+
+    let mut template_vec = vec![0u64; total_u64s];
+    if total_u64s > 0 {
+        let base = template_vec.as_mut_ptr() as *mut u8;
+        if shape_slots > 0 {
+            let shapes =
+                unsafe { std::slice::from_raw_parts_mut(base as *mut u32, shape_slots as usize) };
+            shapes.fill(u32::MAX);
         }
-        Some(cells)
-    } else {
-        None
-    };
-    let mut call_ic_arena = if n_call_ics > 0 {
-        Some(vec![TurboCallIc::EMPTY; n_call_ics].into_boxed_slice())
-    } else {
-        None
-    };
-    let mut str_elem_ic_arena = if n_str_elem_ics > 0 {
-        Some(vec![TurboStrElemIc::EMPTY; n_str_elem_ics].into_boxed_slice())
-    } else {
-        None
-    };
-    let mut instanceof_ic_arena = if n_instanceof_ics > 0 {
-        Some(vec![InstanceofIcCell::EMPTY; n_instanceof_ics].into_boxed_slice())
-    } else {
-        None
-    };
-    let mut const_str_ic_arena = if n_const_str_ics > 0 {
-        Some(vec![TurboConstStrIc::EMPTY; n_const_str_ics].into_boxed_slice())
-    } else {
-        None
-    };
-    let ic_base_ptr = ic_arena.as_mut().map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let call_ic_base_ptr = call_ic_arena
-        .as_mut()
-        .map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let str_elem_ic_base_ptr = str_elem_ic_arena
-        .as_mut()
-        .map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let instanceof_ic_base_ptr = instanceof_ic_arena
-        .as_mut()
-        .map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let const_str_ic_base_ptr = const_str_ic_arena
-        .as_mut()
-        .map_or(0usize, |b| b.as_mut_ptr() as usize);
-    let mut local_deopt_tables: Vec<Box<CompiledDeoptTable>> = Vec::new();
+        if !ic_meta.is_empty() {
+            let cells = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(prop_ic_byte_off) as *mut TurboPropIc,
+                    ic_meta.len(),
+                )
+            };
+            for (cell, &(cidx, iidx, atom_id, flags)) in cells.iter_mut().zip(&ic_meta) {
+                *cell = TurboPropIc::EMPTY;
+                cell.s0.chunk_idx = cidx;
+                cell.s0.ic_idx = iidx;
+                cell.s0.flags = flags;
+                cell.atom_id = atom_id;
+            }
+        }
+        if n_call_ics > 0 {
+            let cells = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(call_ic_byte_off) as *mut TurboCallIc,
+                    n_call_ics,
+                )
+            };
+            cells.fill(TurboCallIc::EMPTY);
+        }
+        if n_str_elem_ics > 0 {
+            let cells = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(str_elem_ic_byte_off) as *mut TurboStrElemIc,
+                    n_str_elem_ics,
+                )
+            };
+            cells.fill(TurboStrElemIc::EMPTY);
+        }
+        if n_instanceof_ics > 0 {
+            let cells = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(instanceof_ic_byte_off) as *mut InstanceofIcCell,
+                    n_instanceof_ics,
+                )
+            };
+            cells.fill(InstanceofIcCell::EMPTY);
+        }
+        if n_const_str_ics > 0 {
+            let cells = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.add(const_str_ic_byte_off) as *mut TurboConstStrIc,
+                    n_const_str_ics,
+                )
+            };
+            cells.fill(TurboConstStrIc::EMPTY);
+        }
+    }
+
+    let slab_layout = Arc::new(TurboIcSlabLayout {
+        total_u64s,
+        shape_slots,
+        prop_ic_byte_off,
+        prop_ic_count: ic_meta.len(),
+        call_ic_byte_off,
+        call_ic_count: n_call_ics,
+        str_elem_ic_byte_off,
+        str_elem_ic_count: n_str_elem_ics,
+        instanceof_ic_byte_off,
+        instanceof_ic_count: n_instanceof_ics,
+        const_str_ic_byte_off,
+        const_str_ic_count: n_const_str_ics,
+        template: Arc::from(template_vec),
+        shape_recipes: Arc::from(shape_recipes),
+    });
+
+    let mut deopt_table_out: Option<Arc<CompiledDeoptTable>> = None;
     let emitter = Emitter::new(
         vm,
         func,
         ra,
         stubs,
-        ic_base_ptr,
-        call_ic_base_ptr,
-        str_elem_ic_base_ptr,
-        instanceof_ic_base_ptr,
-        const_str_ic_base_ptr,
-        deopt_log_ptr,
-        &mut local_deopt_tables,
+        slab_layout.has_slab(),
+        use_ckpt_proto_epoch,
+        prop_ic_byte_off,
+        call_ic_byte_off,
+        str_elem_ic_byte_off,
+        instanceof_ic_byte_off,
+        const_str_ic_byte_off,
+        shape_slot_map,
+        &mut deopt_table_out,
     );
     let code = emitter.emit()?;
-    let code_bytes = code.len();
+    Ok(AssembledTurbo {
+        code,
+        slab_layout,
+        deopt_table: deopt_table_out,
+    })
+}
+
+/// Compile an optimized [`TurboFunc`] + [`RegAllocResult`] into executable x86-64 machine code.
+pub fn compile_to_x64(
+    exec_mem: &mut ExecMem,
+    stubs: TurboSharedStubs,
+    vm: &Vm,
+    func: &TurboFunc,
+    ra: &RegAllocResult,
+) -> Result<CompiledTurbo, String> {
+    let empty_shapes = FxHashMap::default();
+    let assembled = assemble_to_x64(stubs, vm, func, ra, &empty_shapes, Vec::new(), false)?;
+    let code_bytes = assembled.code.len();
     let ptr = exec_mem
-        .emit_code(&code)
+        .emit_code(&assembled.code)
         .map_err(|e| format!("ExecMem emit failed: {e}"))?;
-    let mut arenas = TurboChunkArenas::default();
-    if let Some(arena) = ic_arena {
-        arenas.prop_ics.push(arena);
-    }
-    if let Some(arena) = call_ic_arena {
-        arenas.call_ics.push(arena);
-    }
-    if let Some(arena) = str_elem_ic_arena {
-        arenas.str_elem_ics.push(arena);
-    }
-    if let Some(arena) = instanceof_ic_arena {
-        arenas.instanceof_ics.push(arena);
-    }
-    if let Some(arena) = const_str_ic_arena {
-        arenas.const_str_ics.push(arena);
-    }
-    arenas.deopt_tables = local_deopt_tables;
+    let slab = TurboIcSlab::from_layout(&assembled.slab_layout);
     let jit_fn: JitFn = unsafe { std::mem::transmute(ptr) };
     Ok(CompiledTurbo {
         func: jit_fn,
         code_bytes,
-        arenas,
+        slab,
+        deopt_table: assembled.deopt_table,
     })
 }
 
@@ -1859,21 +2057,23 @@ struct Emitter<'a> {
     bb_labels: Vec<Label>,
     deopt_labels: Vec<Option<Label>>,
     deopt_canon: Vec<usize>,
-    deopt_log_ptr: usize,
     epilogue_lbl: Label,
     epilogue_exc_lbl: Label,
     stubs: TurboSharedStubs,
-    ic_base_ptr: usize,
+    has_ic_slab: bool,
+    use_ckpt_proto_epoch: bool,
+    prop_ic_byte_off: usize,
     ic_cursor: usize,
-    call_ic_base_ptr: usize,
+    call_ic_byte_off: usize,
     call_ic_cursor: usize,
-    str_elem_ic_base_ptr: usize,
+    str_elem_ic_byte_off: usize,
     str_elem_ic_cursor: usize,
-    instanceof_ic_base_ptr: usize,
+    instanceof_ic_byte_off: usize,
     instanceof_ic_cursor: usize,
-    const_str_ic_base_ptr: usize,
+    const_str_ic_byte_off: usize,
     const_str_ic_cursor: usize,
-    deopt_tables_out: &'a mut Vec<Box<CompiledDeoptTable>>,
+    shape_slot_map: &'a FxHashMap<u32, u32>,
+    deopt_table_out: &'a mut Option<Arc<CompiledDeoptTable>>,
     written_obj_ptrs: FxHashSet<ValueId>,
 }
 
@@ -1946,13 +2146,15 @@ impl<'a> Emitter<'a> {
         func: &'a TurboFunc,
         ra: &'a RegAllocResult,
         stubs: TurboSharedStubs,
-        ic_base_ptr: usize,
-        call_ic_base_ptr: usize,
-        str_elem_ic_base_ptr: usize,
-        instanceof_ic_base_ptr: usize,
-        const_str_ic_base_ptr: usize,
-        deopt_log_ptr: usize,
-        deopt_tables_out: &'a mut Vec<Box<CompiledDeoptTable>>,
+        has_ic_slab: bool,
+        use_ckpt_proto_epoch: bool,
+        prop_ic_byte_off: usize,
+        call_ic_byte_off: usize,
+        str_elem_ic_byte_off: usize,
+        instanceof_ic_byte_off: usize,
+        const_str_ic_byte_off: usize,
+        shape_slot_map: &'a FxHashMap<u32, u32>,
+        deopt_table_out: &'a mut Option<Arc<CompiledDeoptTable>>,
     ) -> Self {
         let raw_bytes = OFF_SPILLS + (ra.num_spill_slots as i32) * 8;
         // 6 callee-saved pushes = 48 B -> Rsp % 16 == 8.
@@ -1992,61 +2194,71 @@ impl<'a> Emitter<'a> {
             bb_labels,
             deopt_labels,
             deopt_canon,
-            deopt_log_ptr,
             epilogue_lbl,
             epilogue_exc_lbl,
             stubs,
-            ic_base_ptr,
+            has_ic_slab,
+            use_ckpt_proto_epoch,
+            prop_ic_byte_off,
             ic_cursor: 0,
-            call_ic_base_ptr,
+            call_ic_byte_off,
             call_ic_cursor: 0,
-            str_elem_ic_base_ptr,
+            str_elem_ic_byte_off,
             str_elem_ic_cursor: 0,
-            instanceof_ic_base_ptr,
+            instanceof_ic_byte_off,
             instanceof_ic_cursor: 0,
-            const_str_ic_base_ptr,
+            const_str_ic_byte_off,
             const_str_ic_cursor: 0,
-            deopt_tables_out,
+            shape_slot_map,
+            deopt_table_out,
             written_obj_ptrs,
         }
     }
 
     #[inline]
-    fn next_const_str_ic_addr(&mut self) -> usize {
-        let addr = self.const_str_ic_base_ptr
+    fn emit_load_ic_ptr(&mut self, dst: Reg, byte_off: usize) {
+        self.a.mov_rm64(dst, Reg::Rsp, OFF_IC_BASE);
+        if byte_off != 0 {
+            self.a.lea(dst, dst, byte_off as i32);
+        }
+    }
+
+    #[inline]
+    fn next_const_str_ic_off(&mut self) -> usize {
+        let off = self.const_str_ic_byte_off
             + self.const_str_ic_cursor * std::mem::size_of::<TurboConstStrIc>();
         self.const_str_ic_cursor += 1;
-        addr
+        off
     }
 
     #[inline]
-    fn next_instanceof_ic_addr(&mut self) -> usize {
-        let addr = self.instanceof_ic_base_ptr
+    fn next_instanceof_ic_off(&mut self) -> usize {
+        let off = self.instanceof_ic_byte_off
             + self.instanceof_ic_cursor * std::mem::size_of::<InstanceofIcCell>();
         self.instanceof_ic_cursor += 1;
-        addr
+        off
     }
 
     #[inline]
-    fn next_prop_ic_addr(&mut self) -> usize {
-        let addr = self.ic_base_ptr + self.ic_cursor * std::mem::size_of::<TurboPropIc>();
+    fn next_prop_ic_off(&mut self) -> usize {
+        let off = self.prop_ic_byte_off + self.ic_cursor * std::mem::size_of::<TurboPropIc>();
         self.ic_cursor += 1;
-        addr
+        off
     }
 
     #[inline]
-    fn next_call_ic_addr(&mut self) -> usize {
-        let addr = self.call_ic_base_ptr + self.call_ic_cursor * std::mem::size_of::<TurboCallIc>();
+    fn next_call_ic_off(&mut self) -> usize {
+        let off = self.call_ic_byte_off + self.call_ic_cursor * std::mem::size_of::<TurboCallIc>();
         self.call_ic_cursor += 1;
-        addr
+        off
     }
 
     #[inline]
-    fn next_str_elem_ic_addr(&mut self) -> usize {
-        let addr =
-            self.str_elem_ic_base_ptr + self.str_elem_ic_cursor * std::mem::size_of::<TurboStrElemIc>();
+    fn next_str_elem_ic_off(&mut self) -> usize {
+        let off = self.str_elem_ic_byte_off
+            + self.str_elem_ic_cursor * std::mem::size_of::<TurboStrElemIc>();
         self.str_elem_ic_cursor += 1;
-        addr
+        off
     }
 
     #[inline]
@@ -2379,6 +2591,16 @@ impl<'a> Emitter<'a> {
         self.a.mov_mr64(Reg::Rsp, OFF_ARGS_PTR, Reg::Rdx);
         self.a.mov32_rr(Reg::Rcx, Reg::Rcx); // zero-extend argc
         self.a.mov_mr64(Reg::Rsp, OFF_ARGC, Reg::Rcx);
+        if self.has_ic_slab {
+            self.a
+                .mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_TURBO_IC_BASES_PTR_OFF as i32);
+            self.a.mov_rm64(
+                SCRATCH_GPR0,
+                SCRATCH_GPR0,
+                (self.func.chunk_idx as i32) * 8,
+            );
+            self.a.mov_mr64(Reg::Rsp, OFF_IC_BASE, SCRATCH_GPR0);
+        }
 
         // ---- Emit all blocks in hot-first order ----
         let order = self.ra.block_order.clone();
@@ -2550,14 +2772,13 @@ impl<'a> Emitter<'a> {
             });
         }
 
-        let table_box = Box::new(CompiledDeoptTable {
+        let table_arc = Arc::new(CompiledDeoptTable {
             chunk_idx,
             frame_regs: self.func.frame_regs,
-            deopt_log_ptr: self.deopt_log_ptr,
             entries,
         });
-        let table_ptr = &*table_box as *const CompiledDeoptTable as usize;
-        self.deopt_tables_out.push(table_box);
+        let table_ptr = Arc::as_ptr(&table_arc) as usize;
+        *self.deopt_table_out = Some(table_arc);
 
         // Shared per-function deopt snapshot & unpacker (~80-150 B total regardless of deopt count!):
         // Layout at `[Rsp + 0..240]`: `gpr_snap[16]` (128 B) + `xmm_snap[14]` (112 B) = 240 B (16B aligned).
@@ -2715,11 +2936,11 @@ impl<'a> Emitter<'a> {
                 chunk_idx,
                 const_idx,
             } => {
-                // GC-epoch-cached constant load (5 insns inline, 0 C-ABI calls, 0 reg clobbers!).
-                let ic_addr = self.next_const_str_ic_addr();
+                // GC-epoch-cached constant load (inline, 0 C-ABI calls, 0 reg clobbers!).
+                let ic_off = self.next_const_str_ic_off();
                 let cold_fill = self.a.create_label();
                 let done = self.a.create_label();
-                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR1, ic_off);
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.cmp_rm64(SCRATCH_GPR0, SCRATCH_GPR1, 0);
                 self.a.jcc(Cc::Ne, cold_fill);
@@ -2742,7 +2963,7 @@ impl<'a> Emitter<'a> {
                 self.a
                     .call_abs(jit_helpers::jit_load_const as *const () as usize);
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
-                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR1, ic_off);
                 self.a.mov_mr64(SCRATCH_GPR1, 8, Reg::Rax);
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
                 self.a.mov_mr64(SCRATCH_GPR1, 0, SCRATCH_GPR0);
@@ -3144,7 +3365,13 @@ impl<'a> Emitter<'a> {
             } => {
                 let dlbl = self.deopt_label(deopt);
                 let pr = self.ensure_gpr(obj_ptr, SCRATCH_GPR0);
-                self.a.cmp_m32_i(pr, OBJ_SHAPE_OFF, shape_id as i32);
+                if let Some(&slot) = self.shape_slot_map.get(&shape_id) {
+                    self.a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OFF_IC_BASE);
+                    self.a.mov_rm32(SCRATCH_GPR1, SCRATCH_GPR1, (slot * 4) as i32);
+                    self.a.cmp_rm32(SCRATCH_GPR1, pr, OBJ_SHAPE_OFF);
+                } else {
+                    self.a.cmp_m32_i(pr, OBJ_SHAPE_OFF, shape_id as i32);
+                }
                 self.a.jcc(Cc::Ne, dlbl);
                 // Reject Proxy / exotic objects (>= ObjKind::Proxy) and freed objects.
                 // Only reject frozen/own-meta/proto flags when `obj_ptr` is actually written
@@ -3202,8 +3429,13 @@ impl<'a> Emitter<'a> {
             Op::GuardProtoEpoch { expected, deopt } => {
                 let dlbl = self.deopt_label(deopt);
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.mov_r_imm64(SCRATCH_GPR1, expected);
-                self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                if self.use_ckpt_proto_epoch {
+                    self.a
+                        .cmp_rm64(SCRATCH_GPR0, Reg::Rbx, VM_CKPT_BASE_PROTO_EPOCH_OFF);
+                } else {
+                    self.a.mov_r_imm64(SCRATCH_GPR1, expected);
+                    self.a.cmp_rr(SCRATCH_GPR0, SCRATCH_GPR1);
+                }
                 self.a.jcc(Cc::Ne, dlbl);
             }
             Op::GuardExactBits {
@@ -4937,7 +5169,7 @@ impl<'a> Emitter<'a> {
             Op::GenericInstanceof { lhs, rhs } => {
                 // Inline `InstanceofIcCell` fast path (ZERO caller-save spills, ZERO C-ABI on hit
                 // for both primitive `lhs` -> `false` and monomorphic object `lhs`!).
-                let ic_addr = self.next_instanceof_ic_addr();
+                let ic_off = self.next_instanceof_ic_off();
                 let ret_false = self.a.create_label();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
@@ -4948,7 +5180,7 @@ impl<'a> Emitter<'a> {
                 self.a.cmp32_ri(SCRATCH_GPR1, TAG_OBJ_HI);
                 self.a.jcc(Cc::Ne, slow);
                 self.a.mov32_rr(SCRATCH_GPR0, SCRATCH_GPR0); // rhs_oid
-                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR1, ic_off);
                 self.a
                     .cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_RHS_OID_OFF);
                 self.a.jcc(Cc::Ne, slow);
@@ -4971,7 +5203,7 @@ impl<'a> Emitter<'a> {
                     .cmp_m8_i(SCRATCH_GPR0, OBJ_KIND_OFF, ObjKind::Proxy as u8);
                 self.a.jcc(Cc::E, slow);
                 self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, OBJ_SHAPE_OFF);
-                self.a.mov_r_imm64(SCRATCH_GPR1, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR1, ic_off);
                 self.a
                     .cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, INSTOF_IC_LHS_SHAPE_OFF);
                 self.a.jcc(Cc::Ne, slow);
@@ -4999,7 +5231,7 @@ impl<'a> Emitter<'a> {
                 self.load_arg_from_saved(Reg::Rdx, lhs, mask);
                 self.load_arg_from_saved(Reg::Rcx, rhs, mask);
                 self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                self.a.mov_r_imm64(Reg::Rsi, ic_addr as u64);
+                self.emit_load_ic_ptr(Reg::Rsi, ic_off);
                 self.a
                     .call_abs(jit_fastpaths::jit_instanceof_fill_ic as *const () as usize);
                 self.a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
@@ -5274,7 +5506,7 @@ impl<'a> Emitter<'a> {
                 // Hot path handles `s0` `OwnInline` directly in ~60 B; cold thunk (~45 B, ZERO
                 // caller-save spills!) calls the engine-wide `get_prop_stub` handling `s1` +
                 // `OwnOverflow`/`ProtoInline`/`ProtoOverflow`/`Absent` + self-warming fill!
-                let ic_addr = self.next_prop_ic_addr();
+                let ic_off = self.next_prop_ic_off();
                 let slow = self.a.create_label();
                 let done = self.a.create_label();
 
@@ -5292,7 +5524,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, 0);
                 self.a.shl_ri(SCRATCH_GPR1, 24);
                 self.a.shr_ri(SCRATCH_GPR1, 24);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_SHAPE_KIND_OFF);
                 self.a.jcc(Cc::Ne, slow);
@@ -5311,7 +5543,7 @@ impl<'a> Emitter<'a> {
                 self.a.bind_label(slow);
                 self.load_gpr(SCRATCH_GPR0, obj);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR0);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .mov_r_imm64(SCRATCH_GPR1, self.stubs.get_prop_stub as u64);
                 self.a.call_r(SCRATCH_GPR1);
@@ -5325,7 +5557,7 @@ impl<'a> Emitter<'a> {
                 // Compact 2-way Self-Warming Inline PIC (`TurboPropIc`) handling BOTH `kind == 1`
                 // (`OwnInline` overwrite) AND `kind == 3` (`InlineTransition` on fresh `{}`) directly
                 // inline, with `s1`/`OwnOverflow`/`OverflowTransition`/miss in `set_prop_stub`!
-                let ic_addr = self.next_prop_ic_addr();
+                let ic_off = self.next_prop_ic_off();
                 let try_trans = self.a.create_label();
                 let wb = self.a.create_label();
                 let slow = self.a.create_label();
@@ -5349,7 +5581,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_rm64(SCRATCH_GPR1, SCRATCH_GPR1, 0);
                 self.a.shl_ri(SCRATCH_GPR1, 24);
                 self.a.shr_ri(SCRATCH_GPR1, 24);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .cmp_rm64(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_SHAPE_KIND_OFF);
                 self.a.jcc(Cc::Ne, slow);
@@ -5395,7 +5627,7 @@ impl<'a> Emitter<'a> {
                 self.a.add_rr(SCRATCH_GPR0, SCRATCH_GPR1); // obj_ptr + byte_off
                 let vr2 = self.ensure_gpr(val, SCRATCH_GPR1);
                 self.a.mov_mr64(SCRATCH_GPR0, 0, vr2);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .mov_rm32(SCRATCH_GPR1, SCRATCH_GPR0, IC_SLOT_PROTO_OID_OFF); // post_sh
                 self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_TMP0); // obj_ptr
@@ -5415,7 +5647,7 @@ impl<'a> Emitter<'a> {
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR0);
                 self.load_gpr(SCRATCH_GPR0, val);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP1, SCRATCH_GPR0);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .mov_r_imm64(SCRATCH_GPR1, self.stubs.set_prop_stub as u64);
                 self.a.call_r(SCRATCH_GPR1);
@@ -5427,12 +5659,12 @@ impl<'a> Emitter<'a> {
             Op::GetElemGeneric { obj, key, .. } => {
                 // Ultra-compact (~35 B) 4-way self-warming string-key IC via shared register-preserving
                 // stub (`out[cfg.plan]`, `shape[k]`, `node[k]`): 0 C-ABI calls & 0 caller-save spills!
-                let ic_addr = self.next_str_elem_ic_addr();
+                let ic_off = self.next_str_elem_ic_off();
                 self.load_gpr(SCRATCH_GPR0, obj);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP0, SCRATCH_GPR0);
                 self.load_gpr(SCRATCH_GPR0, key);
                 self.a.mov_mr64(Reg::Rsp, OFF_TMP1, SCRATCH_GPR0);
-                self.a.mov_r_imm64(SCRATCH_GPR0, ic_addr as u64);
+                self.emit_load_ic_ptr(SCRATCH_GPR0, ic_off);
                 self.a
                     .mov_r_imm64(SCRATCH_GPR1, self.stubs.get_elem_stub as u64);
                 self.a.call_r(SCRATCH_GPR1);
@@ -5839,9 +6071,16 @@ impl<'a> Emitter<'a> {
                     self.a.shl_ri(SCRATCH_GPR1, 6);
                     self.a.add_rr(SCRATCH_GPR1, Reg::R12);
                     // Header qword 0: shape_id | (kind=Plain=0 << 32) | (flags=0 << 40) | (count << 48)
-                    let hdr0 = (shape_id as u64) | ((count as u64) << 48);
-                    self.a.mov_r_imm64(SCRATCH_GPR0, hdr0);
-                    self.a.mov_mr64(SCRATCH_GPR1, 0, SCRATCH_GPR0);
+                    if let Some(&slot) = self.shape_slot_map.get(&shape_id) {
+                        self.a.mov_rm64(SCRATCH_GPR0, Reg::Rsp, OFF_IC_BASE);
+                        self.a.mov_rm32(SCRATCH_GPR0, SCRATCH_GPR0, (slot * 4) as i32);
+                        self.a.mov_mr32(SCRATCH_GPR1, 0, SCRATCH_GPR0);
+                        self.a.mov_mi32(SCRATCH_GPR1, 4, (count as i32) << 16);
+                    } else {
+                        let hdr0 = (shape_id as u64) | ((count as u64) << 48);
+                        self.a.mov_r_imm64(SCRATCH_GPR0, hdr0);
+                        self.a.mov_mr64(SCRATCH_GPR1, 0, SCRATCH_GPR0);
+                    }
                     self.a.mov_mi64_sext(SCRATCH_GPR1, 8, -1);
                     if count > 0 {
                         for (i, &fv) in fvals.iter().enumerate() {
@@ -6181,7 +6420,7 @@ impl<'a> Emitter<'a> {
                     .get(&iid)
                     .copied()
                     .unwrap_or_default();
-                let call_ic_addr = self.next_call_ic_addr();
+                let call_ic_off = self.next_call_ic_off();
 
                 // Save caller-saved regs once, stage args, and call engine-wide `call_js_stub`!
                 self.save_caller_saved(mask);
@@ -6193,7 +6432,7 @@ impl<'a> Emitter<'a> {
                 self.load_arg_from_saved(Reg::Rax, callee, mask);
                 self.load_arg_from_saved(Reg::Rsi, this_val, mask);
                 self.a.lea(Reg::Rdx, Reg::Rsp, OFF_CALL_ARGS);
-                self.a.mov_r_imm64(Reg::R8, call_ic_addr as u64);
+                self.emit_load_ic_ptr(Reg::R8, call_ic_off);
                 self.a.mov_r_imm32(
                     Reg::R9,
                     argc
@@ -7159,9 +7398,20 @@ impl<'a> Emitter<'a> {
                 self.a.jcc(Cc::Ne, def_tramp);
                 self.a.mov_rm32(SCRATCH_GPR0, pr, OBJ_SHAPE_OFF);
 
+                let any_dyn_shape = case_list
+                    .iter()
+                    .any(|c| self.shape_slot_map.contains_key(&c.shape_id));
+                if any_dyn_shape {
+                    self.a.mov_rm64(SCRATCH_GPR1, Reg::Rsp, OFF_IC_BASE);
+                }
                 let mut case_tramps = Vec::with_capacity(case_list.len());
                 for c in &case_list {
-                    self.a.cmp32_ri(SCRATCH_GPR0, c.shape_id as i32);
+                    if let Some(&slot) = self.shape_slot_map.get(&c.shape_id) {
+                        self.a
+                            .cmp_rm32(SCRATCH_GPR0, SCRATCH_GPR1, (slot * 4) as i32);
+                    } else {
+                        self.a.cmp32_ri(SCRATCH_GPR0, c.shape_id as i32);
+                    }
                     if c.args.is_empty() {
                         self.a.jcc(Cc::E, self.bb_labels[c.target.idx()]);
                         case_tramps.push(None);
@@ -8739,11 +8989,8 @@ extern "C" fn turbo_deopt_from_table(
 ) -> u64 {
     let table = unsafe { &*table_ptr };
     let entry = &table.entries[entry_idx as usize];
-    if table.deopt_log_ptr != 0 {
-        let log = unsafe { &mut *(table.deopt_log_ptr as *mut crate::TurboDeoptLog) };
-        let idx = (log.count as usize) & (log.pcs.len() - 1);
-        log.pcs[idx] = entry.resume_pc;
-        log.count = log.count.wrapping_add(1);
+    unsafe {
+        (*vm).record_turbo_deopt_pc(table.chunk_idx, entry.resume_pc);
     }
     let objects_base = unsafe { (*vm).objects_ptr as u64 };
     let gprs = unsafe { std::slice::from_raw_parts(snap_ptr, 16) };

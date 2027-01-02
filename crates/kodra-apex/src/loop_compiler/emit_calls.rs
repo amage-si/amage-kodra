@@ -681,10 +681,11 @@ impl<'a> LoopEmitter<'a> {
                         self.a.mov_rm32(Reg::Rcx, Reg::R9, 0);
                         self.a.cmp_rm32(Reg::Rcx, Reg::Rbx, VM_ARRAY_ROOT_SHAPE_OFF);
                         self.a.jcc(Cc::Ne, miss_tgt);
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a
-                            .mov_r_imm64(Reg::Rax, self.plan.snapshot_proto_epoch);
-                        self.a.cmp_rr(Reg::Rcx, Reg::Rax);
+                        self.emit_cmp_proto_epoch(
+                            Reg::Rcx,
+                            Reg::Rax,
+                            self.plan.snapshot_proto_epoch,
+                        );
                         self.a.jcc(Cc::Ne, miss_tgt);
                     }
 
@@ -904,8 +905,9 @@ impl<'a> LoopEmitter<'a> {
             }
             self.load_reg_canon(Reg::Rax, fn_reg, Reg::Rcx);
 
-            debug_assert!(self.call_arena_idx < self.call_arena_len);
-            let cell_ptr = unsafe { self.call_arena_ptr.add(self.call_arena_idx) } as usize;
+            debug_assert!(self.call_arena_idx < self.slab_layout.n_call);
+            let call_cell_off = self.slab_layout.off_call
+                + self.call_arena_idx * std::mem::size_of::<LoopCallIcCell>();
             self.call_arena_idx += 1;
 
             // Single O(1) linked-GetProp classification (replaces 5 redundant BB scans per call site!)
@@ -1022,6 +1024,7 @@ impl<'a> LoopEmitter<'a> {
                 .map(|mk| (mk, mk.orig_oid(self.vm)))
                 .filter(|&(_, oid)| oid != INVALID_OBJ);
             if let Some((mk, orig_oid)) = direct_math_oid {
+                self.check_share_oid(orig_oid);
                 let not_direct_math = self.a.create_label();
                 self.a.mov_r_imm64(Reg::Rcx, TAG_OBJ | (orig_oid as u64));
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
@@ -1213,7 +1216,7 @@ impl<'a> LoopEmitter<'a> {
             }
 
             // Guard GC gen
-            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, call_cell_off);
             self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_TOTAL_GC_RUNS_OFF);
             self.a.cmp_rm64(Reg::Rcx, Reg::R8, 0);
             self.a.jcc(Cc::Ne, ic_miss);
@@ -1725,7 +1728,7 @@ impl<'a> LoopEmitter<'a> {
 
             if let Some(dv_fb) = dv_fallback {
                 self.a.bind_label(dv_fb);
-                self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+                self.emit_load_ic_ptr(Reg::R8, call_cell_off);
                 self.a.mov_rm64(Reg::R11, Reg::R8, 16);
                 self.a.mov_rm32(Reg::Rdx, Reg::R8, 28);
                 self.a.jmp(native_dispatch);
@@ -1845,6 +1848,7 @@ impl<'a> LoopEmitter<'a> {
                 self.a.jcc(Cc::Ne, fail_lbl);
                 self.a.mov_rm64(Reg::Rcx, hdr_reg, 8); // ClosureHeader.uv_ptr
                 for (k, &uid) in closed_uv_ids.iter().enumerate() {
+                    self.check_share_uv_id(uid);
                     self.a.cmp_m32_i(Reg::Rcx, (k as i32) * 4, uid as i32);
                     self.a.jcc(Cc::Ne, fail_lbl);
                 }
@@ -1933,6 +1937,7 @@ impl<'a> LoopEmitter<'a> {
                     proto_oid,
                     byte_off,
                 } => {
+                    self.check_share_oid(proto_oid);
                     if let Some(fb) = fallback {
                         if maybe_invalidated {
                             self.a.mov_rm64(Reg::Rdx, Reg::Rsp, this_ptr_off);
@@ -1940,9 +1945,7 @@ impl<'a> LoopEmitter<'a> {
                             self.a.jcc(Cc::E, fb);
                         }
                         if maybe_invalidated || !proto_epoch_checked {
-                            self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                            self.a.mov_r_imm64(Reg::R8, expected_proto_epoch);
-                            self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                            self.emit_cmp_proto_epoch(Reg::Rcx, Reg::R8, expected_proto_epoch);
                             self.a.jcc(Cc::Ne, fb);
                         }
                     }
@@ -1956,6 +1959,7 @@ impl<'a> LoopEmitter<'a> {
                     ov_idx,
                     byte_off,
                 } => {
+                    self.check_share_oid(proto_oid);
                     let fb = fallback.unwrap();
                     if maybe_invalidated {
                         self.a.mov_rm64(Reg::Rdx, Reg::Rsp, this_ptr_off);
@@ -1963,9 +1967,7 @@ impl<'a> LoopEmitter<'a> {
                         self.a.jcc(Cc::E, fb);
                     }
                     if maybe_invalidated || !proto_epoch_checked {
-                        self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                        self.a.mov_r_imm64(Reg::R8, expected_proto_epoch);
-                        self.a.cmp_rr(Reg::Rcx, Reg::R8);
+                        self.emit_cmp_proto_epoch(Reg::Rcx, Reg::R8, expected_proto_epoch);
                         self.a.jcc(Cc::Ne, fb);
                     }
                     self.a.mov_r_imm32(Reg::Rax, proto_oid);
@@ -2045,7 +2047,7 @@ impl<'a> LoopEmitter<'a> {
             // Check if this is a zero-guard depth-2 `this.method()` where the enclosing depth-1
             // branch ALREADY proved `this`'s exact shape AND `proto_epoch`!
             let mut has_miss_jump = true;
-            let mut inline_shape_cell_ptr: Option<*mut LoopInlineShapeCell> = None;
+            let mut inline_shape_cell: Option<(usize, usize, ShapeRef)> = None;
             let mut recv_cse_mono_branch: Option<usize> = None;
             let all_recv_shape = site
                 .branches
@@ -2143,9 +2145,7 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jcc(Cc::E, miss_lbl);
                 }
                 if p_maybe_inv || !p_epoch_ok {
-                    self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                    self.a.mov_r_imm64(Reg::Rcx, exp_epoch);
-                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.emit_cmp_proto_epoch(Reg::Rax, Reg::Rcx, exp_epoch);
                     self.a.jcc(Cc::Ne, miss_lbl);
                 } else {
                     // 0 guards emitted -> 0 jumps to `miss_lbl` AND 0 redundant loads/stores!
@@ -2162,9 +2162,7 @@ impl<'a> LoopEmitter<'a> {
                     self.a.jcc(Cc::E, miss_lbl);
                 }
                 if s_maybe_inv || !s_epoch_ok {
-                    self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                    self.a.mov_r_imm64(Reg::Rcx, exp_epoch);
-                    self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                    self.emit_cmp_proto_epoch(Reg::Rax, Reg::Rcx, exp_epoch);
                     self.a.jcc(Cc::Ne, miss_lbl);
                 } else {
                     has_miss_jump = false;
@@ -2187,9 +2185,7 @@ impl<'a> LoopEmitter<'a> {
                             if bb_cse::is_special_prop(method_atom)
                     )
                 });
-                self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                self.a.mov_r_imm64(Reg::Rcx, expected_proto_epoch);
-                self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                self.emit_cmp_proto_epoch(Reg::Rax, Reg::Rcx, expected_proto_epoch);
                 self.a.jcc(Cc::Ne, miss_lbl);
 
                 // If `depth == 0` and `ev` ALREADY has a live CSE slot (`StartGroup` / `StartPolyGroup`)
@@ -2294,23 +2290,19 @@ impl<'a> LoopEmitter<'a> {
                         };
                         if depth == 0 {
                             debug_assert!(
-                                self.inline_shape_arena_idx < self.inline_shape_arena_len
+                                self.inline_shape_arena_idx < self.slab_layout.n_inline_shape
                             );
-                            let scell = unsafe {
-                                &mut *self
-                                    .inline_shape_arena_ptr
-                                    .add(self.inline_shape_arena_idx)
-                            };
+                            let scell_idx = self.inline_shape_arena_idx;
+                            let scell_off = self.slab_layout.off_inline_shape
+                                + scell_idx * std::mem::size_of::<LoopInlineShapeCell>();
                             self.inline_shape_arena_idx += 1;
-                            scell.valid_shape = recv_shape;
-                            scell.req_ptr = std::ptr::null();
-                            let scell_ptr = scell as *mut LoopInlineShapeCell;
-                            inline_shape_cell_ptr = Some(scell_ptr);
-                            self.a.mov_r_imm64(Reg::R8, scell_ptr as u64);
+                            let sref = self.shape_ref_for_preseed(recv_shape);
+                            inline_shape_cell = Some((scell_idx, scell_off, sref));
+                            self.emit_load_ic_ptr(Reg::R8, scell_off);
                             self.a.cmp_rm32(Reg::Rax, Reg::R8, 0);
                             self.a.jcc(Cc::Ne, miss_lbl);
                         } else {
-                            self.a.cmp32_ri(Reg::Rax, recv_shape as i32);
+                            self.emit_cmp_shape_reg(Reg::Rax, recv_shape, Reg::R8);
                             self.a.jcc(Cc::Ne, miss_lbl);
                         }
                         // Falls straight into `branch_lbls[0]`!
@@ -2319,7 +2311,7 @@ impl<'a> LoopEmitter<'a> {
                             let InlineGuard::ReceiverShapeMethod { recv_shape, .. } = br.guard else {
                                 unreachable!();
                             };
-                            self.a.cmp32_ri(Reg::Rax, recv_shape as i32);
+                            self.emit_cmp_shape_reg(Reg::Rax, recv_shape, Reg::R8);
                             self.a.jcc(Cc::E, branch_lbls[i]);
                         }
                         self.a.jmp(miss_lbl);
@@ -2371,24 +2363,23 @@ impl<'a> LoopEmitter<'a> {
                     let InlineGuard::CalleeChunkAndRecvShape { recv_shape, .. } = br.guard else {
                         unreachable!();
                     };
+                    self.check_share_chunk(br.callee_chunk_idx);
                     let next_chk = self.a.create_label();
                     if depth == 0 && site.branches.len() == 1 {
-                        debug_assert!(self.inline_shape_arena_idx < self.inline_shape_arena_len);
-                        let scell = unsafe {
-                            &mut *self
-                                .inline_shape_arena_ptr
-                                .add(self.inline_shape_arena_idx)
-                        };
+                        debug_assert!(
+                            self.inline_shape_arena_idx < self.slab_layout.n_inline_shape
+                        );
+                        let scell_idx = self.inline_shape_arena_idx;
+                        let scell_off = self.slab_layout.off_inline_shape
+                            + scell_idx * std::mem::size_of::<LoopInlineShapeCell>();
                         self.inline_shape_arena_idx += 1;
-                        scell.valid_shape = recv_shape;
-                        scell.req_ptr = std::ptr::null();
-                        let scell_ptr = scell as *mut LoopInlineShapeCell;
-                        inline_shape_cell_ptr = Some(scell_ptr);
-                        self.a.mov_r_imm64(Reg::R11, scell_ptr as u64);
+                        let sref = self.shape_ref_for_preseed(recv_shape);
+                        inline_shape_cell = Some((scell_idx, scell_off, sref));
+                        self.emit_load_ic_ptr(Reg::R11, scell_off);
                         self.a.cmp_rm32(Reg::R9, Reg::R11, 0);
                         self.a.jcc(Cc::Ne, next_chk);
                     } else {
-                        self.a.cmp32_ri(Reg::R9, recv_shape as i32);
+                        self.emit_cmp_shape_reg(Reg::R9, recv_shape, Reg::R11);
                         self.a.jcc(Cc::Ne, next_chk);
                     }
                     self.a.cmp32_ri(Reg::R8, br.callee_chunk_idx as i32);
@@ -2437,6 +2428,7 @@ impl<'a> LoopEmitter<'a> {
 
                 if site.branches.len() == 1 {
                     let br0 = &site.branches[0];
+                    self.check_share_chunk(br0.callee_chunk_idx);
                     self.a.cmp32_ri(Reg::R9, br0.callee_chunk_idx as i32);
                     self.a.jcc(Cc::Ne, miss_lbl);
                     if br0.dynamic_uv {
@@ -2448,6 +2440,7 @@ impl<'a> LoopEmitter<'a> {
                     }
                 } else {
                     for (i, br) in site.branches.iter().enumerate() {
+                        self.check_share_chunk(br.callee_chunk_idx);
                         if br.dynamic_uv {
                             let next_chk = self.a.create_label();
                             self.a.cmp32_ri(Reg::R9, br.callee_chunk_idx as i32);
@@ -2482,6 +2475,7 @@ impl<'a> LoopEmitter<'a> {
                     let next_chk = self.a.create_label();
                     match br.guard {
                         InlineGuard::CalleeExact { .. } => {
+                            self.check_share_chunk(br.callee_chunk_idx);
                             self.a.mov_rr(Reg::Rcx, Reg::R8);
                             self.a.shr_ri(Reg::Rcx, 48);
                             self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
@@ -2514,6 +2508,7 @@ impl<'a> LoopEmitter<'a> {
                             self.a.jmp(branch_lbls[i]);
                         }
                         InlineGuard::CalleeChunkAndRecvShape { recv_shape, .. } => {
+                            self.check_share_chunk(br.callee_chunk_idx);
                             self.a.mov_rr(Reg::Rcx, Reg::R8);
                             self.a.shr_ri(Reg::Rcx, 48);
                             self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
@@ -2552,7 +2547,7 @@ impl<'a> LoopEmitter<'a> {
                             self.a.add_rr(Reg::Rdx, Reg::R12);
                             self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Proxy as u8);
                             self.a.jcc(Cc::Ae, next_chk);
-                            self.a.cmp_m32_i(Reg::Rdx, 0, recv_shape as i32);
+                            self.emit_cmp_shape_mem(Reg::Rdx, 0, recv_shape, Reg::Rcx);
                             self.a.jcc(Cc::E, branch_lbls[i]);
                         }
                         InlineGuard::ReceiverShapeMethod {
@@ -2560,9 +2555,7 @@ impl<'a> LoopEmitter<'a> {
                             expected_proto_epoch,
                             ..
                         } => {
-                            self.a.mov_rm64(Reg::Rax, Reg::Rbx, VM_PROTO_EPOCH_OFF);
-                            self.a.mov_r_imm64(Reg::Rcx, expected_proto_epoch);
-                            self.a.cmp_rr(Reg::Rax, Reg::Rcx);
+                            self.emit_cmp_proto_epoch(Reg::Rax, Reg::Rcx, expected_proto_epoch);
                             self.a.jcc(Cc::Ne, next_chk);
                             self.a.mov_rr(Reg::Rcx, Reg::Rsi);
                             self.a.shr_ri(Reg::Rcx, 48);
@@ -2573,7 +2566,7 @@ impl<'a> LoopEmitter<'a> {
                             self.a.add_rr(Reg::Rdx, Reg::R12);
                             self.a.cmp_m8_i(Reg::Rdx, 4, ObjKind::Proxy as u8);
                             self.a.jcc(Cc::Ae, next_chk);
-                            self.a.cmp_m32_i(Reg::Rdx, 0, recv_shape as i32);
+                            self.emit_cmp_shape_mem(Reg::Rdx, 0, recv_shape, Reg::Rcx);
                             self.a.jcc(Cc::E, branch_lbls[i]);
                         }
                     }
@@ -3030,6 +3023,7 @@ impl<'a> LoopEmitter<'a> {
                     if ins.op == Op::GetUpvalue && !br.closed_uv_ids.is_empty() {
                         self.last_rax_vreg = None;
                         let uv_id = br.closed_uv_ids[ins.a as usize];
+                        self.check_share_uv_id(uv_id);
                         let shifted_dst = ins.dst.wrapping_add(br.reg_base);
                         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_UPVALUES_PTR_OFF);
                         if let Some(disp) =
@@ -3052,6 +3046,7 @@ impl<'a> LoopEmitter<'a> {
                     if ins.op == Op::SetUpvalue && !br.closed_uv_ids.is_empty() {
                         self.last_rax_vreg = None;
                         let uv_id = br.closed_uv_ids[ins.dst as usize];
+                        self.check_share_uv_id(uv_id);
                         let shifted_src = ins.a.wrapping_add(br.reg_base);
                         self.load_reg_canon(Reg::Rax, shifted_src, Reg::Rcx);
                         self.a.mov_rm64(Reg::Rcx, Reg::Rbx, VM_UPVALUES_PTR_OFF);
@@ -3202,7 +3197,7 @@ impl<'a> LoopEmitter<'a> {
                 self.a.bind_label(ret_lbl);
                 let finished_frame = self.inline_stack.pop().unwrap();
 
-                let record_inline_req = (bi == 0 && inline_shape_cell_ptr.is_some())
+                let record_inline_req = (bi == 0 && inline_shape_cell.is_some())
                     || (depth2_known_this_hit.is_some() && bi == 0)
                     || (recv_cse_mono_branch == Some(bi));
                 if record_inline_req {
@@ -3237,14 +3232,17 @@ impl<'a> LoopEmitter<'a> {
                             parent.folded_depth2_calls.push(req);
                         }
                     } else if recv_cse_mono_branch == Some(bi) {
+                        self.check_share_inline_req(&req);
                         self.built_recv_cse_reqs.insert(call_pc, Some(req));
-                    } else if let Some(scell_ptr) = inline_shape_cell_ptr {
-                        let boxed = Box::new(req);
-                        let req_ptr: *const InlineShapeReq = &*boxed;
-                        self.built_inline_reqs.push(boxed);
-                        unsafe {
-                            (*scell_ptr).req_ptr = req_ptr;
-                        }
+                    } else if let Some((scell_idx, _scell_off, sref)) = inline_shape_cell {
+                        self.check_share_inline_req(&req);
+                        let req_idx = self.built_inline_reqs.len();
+                        self.built_inline_reqs.push(req);
+                        self.slab_layout.inits.push(SlabCellInit::InlineShape {
+                            idx: scell_idx,
+                            shape: sref,
+                            req_idx: Some(req_idx),
+                        });
                     }
                 }
 
@@ -3264,13 +3262,13 @@ impl<'a> LoopEmitter<'a> {
                 self.a.enter_cold();
                 self.a.bind_label(miss_lbl);
                 self.emit_clear_cse_and_inline_on_slow(call_pc);
-                if let Some(scell_ptr) = inline_shape_cell_ptr {
+                if let Some((_, scell_off, _)) = inline_shape_cell {
                     self.load_reg_raw(Reg::Rsi, shifted_arg_base);
                     if self.may_be_u48(shifted_arg_base) {
                         self.emit_canon_u48_inline(Reg::Rsi, Reg::Rcx);
                     }
                     self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-                    self.a.mov_r_imm64(Reg::Rdx, scell_ptr as u64);
+                    self.emit_load_ic_ptr(Reg::Rdx, scell_off);
                     self.a
                         .call_abs(loop_try_heal_inline_shape as *const () as usize);
                 }
@@ -3462,9 +3460,9 @@ impl<'a> LoopEmitter<'a> {
         // ---- Body & Per-Opcode Direct x86-64 Emission ----
 
         fn emit_construct(&mut self, pc: usize, dst: u16, fn_reg: u16, arg_base: u16, argc: u8) {
-            debug_assert!(self.construct_arena_idx < self.construct_arena_len);
-            let cell_ptr =
-                unsafe { self.construct_arena_ptr.add(self.construct_arena_idx) } as usize;
+            debug_assert!(self.construct_arena_idx < self.slab_layout.n_construct);
+            let construct_cell_off = self.slab_layout.off_construct
+                + self.construct_arena_idx * std::mem::size_of::<ConstructIcCell>();
             self.construct_arena_idx += 1;
 
             let argc_u = argc as usize;
@@ -3489,7 +3487,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.cmp32_ri(Reg::Rcx, TAG_OBJ_HI);
             self.a.jcc(Cc::Ne, slow);
 
-            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, construct_cell_off);
             self.a.mov32_rr(Reg::Rdx, Reg::Rax);
             self.a.cmp_rm32(Reg::Rdx, Reg::R8, 0);
             self.a.jcc(Cc::Ne, slow);
@@ -3687,7 +3685,7 @@ impl<'a> LoopEmitter<'a> {
             self.reload_objs_ptr();
             self.a.test32_rr(Reg::Rax, Reg::Rax);
             self.a.jcc(Cc::E, slow);
-            self.a.mov_r_imm64(Reg::R8, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::R8, construct_cell_off);
             self.a.mov_rm32(Reg::Rdx, Reg::R8, 0);
             self.a.mov_rm32(Reg::R9, Reg::R8, 8);
             self.a.mov_rm64(Reg::R10, Reg::Rbx, VM_JIT_ENTRIES_PTR_OFF);
@@ -3698,7 +3696,7 @@ impl<'a> LoopEmitter<'a> {
             self.a.bind_label(slow);
             self.emit_clear_cse_and_inline_on_slow(pc);
             self.a.mov_rr(Reg::Rdi, Reg::Rbx);
-            self.a.mov_r_imm64(Reg::Rsi, cell_ptr as u64);
+            self.emit_load_ic_ptr(Reg::Rsi, construct_cell_off);
             self.a.mov_rm64(Reg::Rdx, Reg::Rsp, TMP_SLOT_OFF);
             if cargs_disp == 0 {
                 self.a.mov_rr(Reg::Rcx, Reg::R13);
@@ -3808,23 +3806,31 @@ impl<'a> LoopEmitter<'a> {
             let frame_bytes = align_frame_8mod16(regs_off + plan.total_frame_regs.max(1) * 8);
             let max_direct_depth = (JIT_STACK_BUDGET_BYTES / (frame_bytes + 64)).clamp(128, 1024);
 
-            // Conservative oversized arenas for unit-test compilation.
-            let mut prop_arena = vec![LoopPropIcCell::EMPTY; 64].into_boxed_slice();
-            let mut set_arena = vec![LoopSetPropIcCell::EMPTY; 64].into_boxed_slice();
-            let mut call_arena = vec![LoopCallIcCell::EMPTY; 64].into_boxed_slice();
-            let mut str_const_arena = vec![LoopStrConstCell::EMPTY; 64].into_boxed_slice();
-            let mut str_elem_arena = vec![LoopStrElemIcCell::EMPTY; 64].into_boxed_slice();
-            let mut set_str_elem_arena = vec![LoopSetStrElemIcCell::EMPTY; 64].into_boxed_slice();
-            let mut sym_elem_arena = vec![LoopSymElemIcCell::EMPTY; 64].into_boxed_slice();
-            let mut obj_lit_arena = vec![LoopObjLitIcCell::EMPTY; 64].into_boxed_slice();
-            let mut in_arena = vec![LoopInIcCell::EMPTY; 64].into_boxed_slice();
-            let mut instanceof_arena = vec![LoopInstanceofIcCell::EMPTY; 64].into_boxed_slice();
-            let mut construct_arena = vec![ConstructIcCell::EMPTY; 64].into_boxed_slice();
-            let mut super_arena = vec![LoopSuperIcCell::EMPTY; 64].into_boxed_slice();
-            let mut fused_re_arena: Box<[LoopFusedRegExpCell]> = Vec::new().into_boxed_slice();
-            let mut cse_group_arena = vec![LoopCseGroupCell::EMPTY; 32].into_boxed_slice();
-            let mut inline_shape_arena = vec![LoopInlineShapeCell::EMPTY; 32].into_boxed_slice();
-            let mut str_switch_arena: Box<[LoopStrSwitchCell]> = Vec::new().into_boxed_slice();
+            // Conservative oversized slab layout for unit-test compilation.
+            let slab_layout = LoopIcSlabLayout::new(
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                64,
+                0,
+                0,
+                Vec::new(),
+                32,
+                32,
+                Vec::new(),
+                Vec::new(),
+                plan.snapshot_proto_epoch,
+                false,
+            );
+            let has_ic_slab = slab_layout.has_slab();
 
             let objects_ptr_fixed = vm.heap.objects.is_fixed_mmap()
                 && vm.heap.objects.capacity() >= OBJECTS_ARENA_FIXED_CAP;
@@ -3836,7 +3842,7 @@ impl<'a> LoopEmitter<'a> {
             let exc_ret_lbl = a.create_label();
             let stack_ovf_lbl = a.create_label();
             let pc_labels: Vec<Label> = (0..chunk.code.len()).map(|_| a.create_label()).collect();
-            let cold_thunks = state.cold_thunks.ensure_for_slab(exec_mem);
+            let cold_thunks = state.cold_thunks.ensure_stub_caches();
 
             let mut emitter = LoopEmitter {
                 a,
@@ -3859,6 +3865,14 @@ impl<'a> LoopEmitter<'a> {
                 max_direct_depth,
                 objects_ptr_fixed,
                 emit_tier3_check: false,
+                has_ic_slab,
+                share_fp: None,
+                share_aborted: false,
+                base_share_fp: None,
+                base_share_ok: false,
+                slab_layout,
+                shape_slot_map: FxHashMap::default(),
+                shape_local_ids: Vec::new(),
                 self_kernel_lbl,
                 self_entry_lbl: None,
                 epilogue_lbl,
@@ -3875,67 +3889,29 @@ impl<'a> LoopEmitter<'a> {
                 active_split_recv: None,
                 split_arm_labels: None,
                 last_rax_vreg: None,
-                prop_arena_ptr: prop_arena.as_mut_ptr(),
                 prop_arena_idx: 0,
-                prop_arena_len: 64,
-                set_arena_ptr: set_arena.as_mut_ptr(),
                 set_arena_idx: 0,
-                set_arena_len: 64,
-                call_arena_ptr: call_arena.as_mut_ptr(),
                 call_arena_idx: 0,
-                call_arena_len: 64,
-                str_const_arena_ptr: str_const_arena.as_mut_ptr(),
                 str_const_arena_idx: 0,
-                str_const_arena_len: 64,
-                str_elem_arena_ptr: str_elem_arena.as_mut_ptr(),
                 str_elem_arena_idx: 0,
-                str_elem_arena_len: 64,
-                set_str_elem_arena_ptr: set_str_elem_arena.as_mut_ptr(),
                 set_str_elem_arena_idx: 0,
-                set_str_elem_arena_len: 64,
-                sym_elem_arena_ptr: sym_elem_arena.as_mut_ptr(),
                 sym_elem_arena_idx: 0,
-                sym_elem_arena_len: 64,
-                obj_lit_arena_ptr: obj_lit_arena.as_mut_ptr(),
                 obj_lit_arena_idx: 0,
-                obj_lit_arena_len: 64,
-                in_arena_ptr: in_arena.as_mut_ptr(),
                 in_arena_idx: 0,
-                in_arena_len: 64,
-                instanceof_arena_ptr: instanceof_arena.as_mut_ptr(),
                 instanceof_arena_idx: 0,
-                instanceof_arena_len: 64,
-                construct_arena_ptr: construct_arena.as_mut_ptr(),
                 construct_arena_idx: 0,
-                construct_arena_len: 64,
-                super_arena_ptr: super_arena.as_mut_ptr(),
                 super_arena_idx: 0,
-                super_arena_len: 64,
-                fused_re_arena_ptr: fused_re_arena.as_mut_ptr(),
                 fused_re_arena_idx: 0,
-                fused_re_arena_len: 0,
-                fused_cca_arena_ptr: std::ptr::null_mut(),
                 fused_cca_arena_idx: 0,
-                fused_cca_arena_len: 0,
-                fused_ms_arena_ptr: std::ptr::null_mut(),
                 fused_ms_arena_idx: 0,
-                fused_ms_arena_len: 0,
-                cse_group_arena_ptr: cse_group_arena.as_mut_ptr(),
                 cse_group_arena_idx: 0,
-                cse_group_arena_len: 32,
-                inline_shape_arena_ptr: inline_shape_arena.as_mut_ptr(),
                 inline_shape_arena_idx: 0,
-                inline_shape_arena_len: 32,
                 pending_cse_groups: Vec::new(),
                 built_cse_descs: Vec::new(),
                 built_inline_reqs: Vec::new(),
                 built_recv_cse_reqs: FxHashMap::default(),
-                str_switch_arena_ptr: str_switch_arena.as_mut_ptr(),
                 str_switch_arena_idx: 0,
-                str_switch_arena_len: 0,
-                prop_switch_arena_ptr: std::ptr::null_mut(),
                 prop_switch_arena_idx: 0,
-                prop_switch_arena_len: 0,
                 cold_thunks,
                 callee_hints_cache: &mut state.callee_hints_cache,
                 vm,
@@ -3947,22 +3923,14 @@ impl<'a> LoopEmitter<'a> {
 
             let code = emitter.a.finish().expect("x64 finish");
             let entry_ptr = exec_mem.emit_code(&code).expect("exec_mem emit");
-            state.prop_ics.push(prop_arena);
-            state.set_ics.push(set_arena);
-            state.call_ics.push(call_arena);
-            state.str_const_cells.push(str_const_arena);
-            state.str_elem_ics.push(str_elem_arena);
-            state.set_str_elem_ics.push(set_str_elem_arena);
-            state.sym_elem_ics.push(sym_elem_arena);
-            state.obj_lit_ics.push(obj_lit_arena);
-            state.in_ics.push(in_arena);
-            state.instanceof_ics.push(instanceof_arena);
-            state.construct_ics.push(construct_arena);
-            state.super_ics.push(super_arena);
-            state.cse_group_cells.push(cse_group_arena);
-            state.cse_group_descs.extend(emitter.built_cse_descs);
-            state.inline_shape_cells.push(inline_shape_arena);
-            state.inline_shape_reqs.extend(emitter.built_inline_reqs);
+            let slab = LoopIcSlab::instantiate_private(
+                &emitter.slab_layout,
+                vm,
+                &emitter.shape_local_ids,
+                emitter.built_cse_descs.into_boxed_slice(),
+                emitter.built_inline_reqs.into_boxed_slice(),
+            );
+            state.ic_store.install(chunk_idx, slab);
 
             let func: JitFn = unsafe { std::mem::transmute::<*const u8, JitFn>(entry_ptr) };
             (func, closed_branches)
@@ -4053,6 +4021,7 @@ impl<'a> LoopEmitter<'a> {
 
             // Execute compiled `calcItem` directly with `item = { qty: 5, unit: 40 }`
             // base = 200 >= 100 -> 160 -> *1.1 = 176 -> +5 = 181!
+            state.sync_to_vm(&mut vm);
             let item_val = vm.eval("({ qty: 5, unit: 40 })").unwrap();
             let args1 = [item_val.bits()];
             vm.sync_jit_ptrs();

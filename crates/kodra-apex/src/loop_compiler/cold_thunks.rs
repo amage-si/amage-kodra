@@ -5,6 +5,11 @@
     const _: () = assert!(VM_NURSERY_CUR_OFF == std::mem::offset_of!(Vm, nursery_cur));
     const _: () = assert!(VM_NURSERY_END_OFF == std::mem::offset_of!(Vm, nursery_end));
     const _: () = assert!(VM_DIRTY_CARDS_PTR_OFF == std::mem::offset_of!(Vm, dirty_cards_ptr));
+    const _: () = assert!(VM_LOOP_IC_BASES_PTR_OFF == std::mem::offset_of!(Vm, loop_ic_bases_ptr));
+    const _: () = assert!(VM_SET_PROP_STUB_PTR_OFF == std::mem::offset_of!(Vm, set_prop_stub_ptr));
+    const _: () = assert!(VM_STR_ELEM_STUB_PTR_OFF == std::mem::offset_of!(Vm, str_elem_stub_ptr));
+    const _: () =
+        assert!(VM_SET_STR_ELEM_STUB_PTR_OFF == std::mem::offset_of!(Vm, set_str_elem_stub_ptr));
 
     /// Bit 16 of packed `ic_idx_and_flags` passed to `get_prop_thunk`:
     /// `atom` is one of `LENGTH | NAME | SIZE` (only `ObjKind::Plain` may hit IC/stub cache).
@@ -105,11 +110,12 @@
         };
     }
 
-    /// Shared per-slab x86-64 cold IC thunks (emitted ONCE per `ExecMem` slab, ~3.8 KiB total).
+    /// Process-wide shared x86-64 cold IC thunks (emitted ONCE per process, ~3.8 KiB total).
+    /// All per-VM stub cache pointers are loaded dynamically via `vm.set_prop_stub_ptr`,
+    /// `vm.str_elem_stub_ptr`, and `vm.set_str_elem_stub_ptr` (`Rbx = vm`).
     #[derive(Clone, Copy, Default)]
     #[allow(dead_code)]
     pub(super) struct ColdThunkTable {
-        pub(super) slab_base: usize,
         pub(super) get_prop_thunk: usize,
         pub(super) get_way0_ext_thunk: usize,
         pub(super) set_prop_thunk: usize,
@@ -120,12 +126,63 @@
         pub(super) call_spec_thunk: usize,
         pub(super) inline_miss_prop_thunk: usize,
         pub(super) inline_miss_call_thunk: usize,
-        pub(super) set_stub_ptr: usize,
+    }
+
+    struct GlobalLoopThunks {
+        _mem: ExecMem,
+        table: ColdThunkTable,
+    }
+
+    // SAFETY: `_mem` holds immutable executable x86-64 thunks for the process lifetime;
+    // `table` holds immutable function entry addresses inside `_mem`.
+    unsafe impl Send for GlobalLoopThunks {}
+    unsafe impl Sync for GlobalLoopThunks {}
+
+    #[inline]
+    pub(super) fn global_loop_thunks() -> ColdThunkTable {
+        static GLOBAL: std::sync::OnceLock<GlobalLoopThunks> = std::sync::OnceLock::new();
+        GLOBAL
+            .get_or_init(|| {
+                let mut mem = ExecMem::with_max_bytes(64 * 1024);
+                let mut a = Assembler::with_capacity(8192);
+                let get_off = a.pos();
+                emit_get_prop_thunk(&mut a);
+                let get_way0_ext_off = a.pos();
+                emit_get_way0_ext_thunk(&mut a);
+                let set_off = a.pos();
+                emit_set_prop_thunk(&mut a);
+                let get_str_elem_off = a.pos();
+                emit_get_str_elem_thunk(&mut a);
+                let set_str_elem_off = a.pos();
+                emit_set_str_elem_thunk(&mut a);
+                let (call_way1_off, call_miss_off, call_spec_off) = emit_call_cold_thunks(&mut a);
+                let inline_miss_prop_off = a.pos();
+                emit_inline_miss_prop_thunk(&mut a);
+                let inline_miss_call_off = a.pos();
+                emit_inline_miss_call_thunk(&mut a);
+
+                let table = match a.finish().and_then(|code| mem.emit_code(&code)) {
+                    Ok(base_ptr) => ColdThunkTable {
+                        get_prop_thunk: (base_ptr as usize) + get_off,
+                        get_way0_ext_thunk: (base_ptr as usize) + get_way0_ext_off,
+                        set_prop_thunk: (base_ptr as usize) + set_off,
+                        get_str_elem_thunk: (base_ptr as usize) + get_str_elem_off,
+                        set_str_elem_thunk: (base_ptr as usize) + set_str_elem_off,
+                        call_way1_thunk: (base_ptr as usize) + call_way1_off,
+                        call_miss_thunk: (base_ptr as usize) + call_miss_off,
+                        call_spec_thunk: (base_ptr as usize) + call_spec_off,
+                        inline_miss_prop_thunk: (base_ptr as usize) + inline_miss_prop_off,
+                        inline_miss_call_thunk: (base_ptr as usize) + inline_miss_call_off,
+                    },
+                    Err(_) => ColdThunkTable::default(),
+                };
+                GlobalLoopThunks { _mem: mem, table }
+            })
+            .table
     }
 
     #[derive(Default)]
     pub(super) struct ColdThunkCache {
-        pub(super) current: ColdThunkTable,
         /// Owned pinned 2048-entry writable-only `SetProp` stub cache (dropped after `ExecMem`).
         pub(super) set_stub_cache: Option<Box<[SetPropStubEntry]>>,
         /// Owned pinned 1024-entry megamorphic `obj[str_key]` read stub cache.
@@ -136,75 +193,34 @@
 
     impl ColdThunkCache {
         #[inline]
-        pub(super) fn ensure_for_slab(&mut self, exec_mem: &mut ExecMem) -> ColdThunkTable {
-            if self.current.get_prop_thunk != 0
-                && exec_mem
-                    .current_slab_info()
-                    .is_some_and(|(base, _)| base as usize == self.current.slab_base)
-            {
-                return self.current;
-            }
-            self.emit_for_slab(exec_mem)
-        }
-
-        #[cold]
-        #[inline(never)]
-        fn emit_for_slab(&mut self, exec_mem: &mut ExecMem) -> ColdThunkTable {
-            let stub_box = self
-                .set_stub_cache
-                .get_or_insert_with(|| vec![SetPropStubEntry::EMPTY; SET_PROP_STUB_CAP].into_boxed_slice());
-            let set_stub_ptr = stub_box.as_mut_ptr() as usize;
-            let str_elem_box = self.str_elem_stub_cache.get_or_insert_with(|| {
+        pub(super) fn ensure_stub_caches(&mut self) -> ColdThunkTable {
+            self.set_stub_cache.get_or_insert_with(|| {
+                vec![SetPropStubEntry::EMPTY; SET_PROP_STUB_CAP].into_boxed_slice()
+            });
+            self.str_elem_stub_cache.get_or_insert_with(|| {
                 vec![StrElemStubEntry::EMPTY; STR_ELEM_STUB_CAP].into_boxed_slice()
             });
-            let str_elem_stub_ptr = str_elem_box.as_mut_ptr() as usize;
-            let set_str_elem_box = self.set_str_elem_stub_cache.get_or_insert_with(|| {
+            self.set_str_elem_stub_cache.get_or_insert_with(|| {
                 vec![SetStrElemStubEntry::EMPTY; SET_STR_ELEM_STUB_CAP].into_boxed_slice()
             });
-            let set_str_elem_stub_ptr = set_str_elem_box.as_mut_ptr() as usize;
+            global_loop_thunks()
+        }
 
-            let mut a = Assembler::with_capacity(8192);
-            let get_off = a.pos();
-            emit_get_prop_thunk(&mut a);
-            let get_way0_ext_off = a.pos();
-            emit_get_way0_ext_thunk(&mut a);
-            let set_off = a.pos();
-            emit_set_prop_thunk(&mut a, set_stub_ptr);
-            let get_str_elem_off = a.pos();
-            emit_get_str_elem_thunk(&mut a, str_elem_stub_ptr);
-            let set_str_elem_off = a.pos();
-            emit_set_str_elem_thunk(&mut a, set_str_elem_stub_ptr);
-            let (call_way1_off, call_miss_off, call_spec_off) = emit_call_cold_thunks(&mut a);
-            let inline_miss_prop_off = a.pos();
-            emit_inline_miss_prop_thunk(&mut a);
-            let inline_miss_call_off = a.pos();
-            emit_inline_miss_call_thunk(&mut a);
-
-            let Ok(code) = a.finish() else {
-                return ColdThunkTable::default();
-            };
-            let Ok(base_ptr) = exec_mem.emit_code(&code) else {
-                return ColdThunkTable::default();
-            };
-            let slab_base = exec_mem
-                .current_slab_info()
-                .map_or(base_ptr as usize, |(p, _)| p as usize);
-            let table = ColdThunkTable {
-                slab_base,
-                get_prop_thunk: (base_ptr as usize) + get_off,
-                get_way0_ext_thunk: (base_ptr as usize) + get_way0_ext_off,
-                set_prop_thunk: (base_ptr as usize) + set_off,
-                get_str_elem_thunk: (base_ptr as usize) + get_str_elem_off,
-                set_str_elem_thunk: (base_ptr as usize) + set_str_elem_off,
-                call_way1_thunk: (base_ptr as usize) + call_way1_off,
-                call_miss_thunk: (base_ptr as usize) + call_miss_off,
-                call_spec_thunk: (base_ptr as usize) + call_spec_off,
-                inline_miss_prop_thunk: (base_ptr as usize) + inline_miss_prop_off,
-                inline_miss_call_thunk: (base_ptr as usize) + inline_miss_call_off,
-                set_stub_ptr,
-            };
-            self.current = table;
-            table
+        #[inline]
+        pub(super) fn stub_ptrs(&self) -> (*mut u8, *mut u8, *mut u8) {
+            let p1 = self
+                .set_stub_cache
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut u8);
+            let p2 = self
+                .str_elem_stub_cache
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut u8);
+            let p3 = self
+                .set_str_elem_stub_cache
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut u8);
+            (p1, p2, p3)
         }
     }
 
@@ -649,7 +665,7 @@
     ///   - `Eax` = `0` on normal return, `1` iff exception was thrown (`vm.pending_exception_bits` set)
     ///
     /// Zero stack traffic on ALL cache hits (Ways 0..3 inline, shape transition, overflow, writable stub)!
-    fn emit_set_prop_thunk(a: &mut Assembler, set_stub_ptr: usize) {
+    fn emit_set_prop_thunk(a: &mut Assembler) {
         let try1 = a.create_label();
         let try2 = a.create_label();
         let try3 = a.create_label();
@@ -718,7 +734,7 @@
         a.shl_ri(Reg::R11, 4);
         a.shl_ri(Reg::Rax, 32);
         a.or_rr(Reg::Rax, Reg::R10); // RAX = (atom_id << 32) | shape_id
-        a.mov_r_imm64(Reg::R10, set_stub_ptr as u64);
+        a.mov_rm64(Reg::R10, Reg::Rbx, VM_SET_PROP_STUB_PTR_OFF as i32);
         a.add_rr(Reg::R11, Reg::R10);
         a.cmp_rm64(Reg::Rax, Reg::R11, 0);
         a.jcc(Cc::Ne, slow);
@@ -829,7 +845,7 @@
         let slow_unwind = a.create_label();
         let slow_after = a.create_label();
         a.sub_ri(Reg::Rsp, 24); // RSP % 16 == 0 before C call; [rsp+0]=arg7(set_stub_ptr), [rsp+8]=saved obj_bits!
-        a.mov_r_imm64(Reg::Rax, set_stub_ptr as u64);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_SET_PROP_STUB_PTR_OFF as i32);
         a.mov_mr64(Reg::Rsp, 0, Reg::Rax);
         a.mov_mr64(Reg::Rsp, 8, Reg::Rsi);
         a.mov_rr(Reg::Rdi, Reg::Rbx);
@@ -874,7 +890,7 @@
     /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rsi` = `obj_bits` (`TAG_OBJ`),
     ///   `Rdx` = `key_bits` (`TAG_STR`), `R8` = `cell_ptr: *mut LoopStrElemIcCell`.
     /// - **Outputs:** `Rax` = loaded `Value::bits()`, or `Value::EMPTY.bits()` to fall back to `jit_get_elem`.
-    fn emit_get_str_elem_thunk(a: &mut Assembler, str_elem_stub_ptr: usize) {
+    fn emit_get_str_elem_thunk(a: &mut Assembler) {
         let slow = a.create_label();
         let ov_hit = a.create_label();
 
@@ -896,7 +912,7 @@
         a.xor32_rr(Reg::R11, Reg::R9);
         a.and32_ri(Reg::R11, STR_ELEM_STUB_MASK as i32);
         a.shl_ri(Reg::R11, 4);
-        a.mov_r_imm64(Reg::Rax, str_elem_stub_ptr as u64);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_STR_ELEM_STUB_PTR_OFF as i32);
         a.add_rr(Reg::R11, Reg::Rax);
 
         a.shl_ri(Reg::R9, 32);
@@ -934,7 +950,7 @@
         a.mov_rr(Reg::Rdi, Reg::Rbx);
         // Rsi = obj_bits, Rdx = key_bits ALREADY intact!
         a.mov_rr(Reg::Rcx, Reg::R8); // arg4: cell_ptr
-        a.mov_r_imm64(Reg::R8, str_elem_stub_ptr as u64); // arg5: str_elem_stub_ptr
+        a.mov_rm64(Reg::R8, Reg::Rbx, VM_STR_ELEM_STUB_PTR_OFF as i32); // arg5: str_elem_stub_ptr
         a.call_abs(loop_get_str_elem_fill_ic_with_stub as *const () as usize);
         a.add_ri(Reg::Rsp, 8);
         a.ret();
@@ -948,7 +964,7 @@
     /// - **Inputs:** `Rbx` = `vm`, `R12` = `objects_ptr`, `Rsi` = `obj_bits` (`TAG_OBJ`),
     ///   `Rdx` = `key_bits` (`TAG_STR`), `Rcx` = `val_bits`, `R10` = `cell_ptr: *mut LoopSetStrElemIcCell`.
     /// - **Outputs:** `Rax` = `0` on success, `JIT_EXCEPTION_BITS` on exception (`R12` refreshed).
-    fn emit_set_str_elem_thunk(a: &mut Assembler, set_str_elem_stub_ptr: usize) {
+    fn emit_set_str_elem_thunk(a: &mut Assembler) {
         let slow = a.create_label();
         let trans_or_ov = a.create_label();
         let ov_store = a.create_label();
@@ -970,7 +986,7 @@
         a.xor32_rr(Reg::R11, Reg::R9);
         a.and32_ri(Reg::R11, SET_STR_ELEM_STUB_MASK as i32);
         a.shl_ri(Reg::R11, 5); // * 32 bytes
-        a.mov_r_imm64(Reg::Rax, set_str_elem_stub_ptr as u64);
+        a.mov_rm64(Reg::Rax, Reg::Rbx, VM_SET_STR_ELEM_STUB_PTR_OFF as i32);
         a.add_rr(Reg::R11, Reg::Rax);
 
         a.shl_ri(Reg::R9, 32);
@@ -1071,7 +1087,7 @@
         a.mov_rr(Reg::Rdi, Reg::Rbx);
         // Rsi = obj_bits, Rdx = key_bits, Rcx = val_bits ALREADY intact!
         a.mov_rr(Reg::R8, Reg::R10); // arg5: cell_ptr
-        a.mov_r_imm64(Reg::R9, set_str_elem_stub_ptr as u64); // arg6: set_str_elem_stub_ptr
+        a.mov_rm64(Reg::R9, Reg::Rbx, VM_SET_STR_ELEM_STUB_PTR_OFF as i32); // arg6: set_str_elem_stub_ptr
         a.call_abs(loop_set_str_elem_fill_ic_with_stub as *const () as usize);
         a.mov_rm64(Reg::R12, Reg::Rbx, VM_OBJECTS_PTR_OFF);
         a.add_ri(Reg::Rsp, 8);

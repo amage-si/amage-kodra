@@ -30,14 +30,104 @@ use ir::{
     ApexTrace, EntryKey, IrOp, PrologueGuard, APEX_DEOPT_BITS, PRIM_ID_JSON, PRIM_ID_NONE,
     PRIM_ID_SAFE_JSON,
 };
-use kodra_baseline::{exec_mem::ExecMem, BaselineJit};
+use kodra_baseline::{exec_mem::ExecMem, BaselineJit, SharedBaselinePool, SharedBaselineStatsSnapshot};
 use kodra_diag::JitTier;
 use kodra_vm::{
-    GenJitFn, JitBackend, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1, JitOsrFn, Value, Vm,
-    JIT_EXCEPTION_BITS,
+    GenJitFn, JitBackend, JitBackendVmPtrs, JitCmp2Fn, JitCompileOutcome, JitFn, JitFn1, JitOsrFn,
+    Value, Vm, JIT_EXCEPTION_BITS,
 };
 use rustc_hash::FxHashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Default hard executable-memory cap for a process-wide [`SharedJitCodePool`] (64 MiB).
+pub const DEFAULT_SHARED_JIT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Observability snapshot for a [`SharedJitCodePool`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SharedJitPoolStats {
+    pub baseline: SharedBaselineStatsSnapshot,
+    pub loop_pool: loop_compiler::SharedLoopStatsSnapshot,
+    pub turbo: kodra_turbo::SharedTurboStatsSnapshot,
+    pub mapped_exec_bytes: usize,
+    pub used_exec_bytes: usize,
+}
+
+/// Process-wide, thread-safe (`Send + Sync`) JIT machine-code pool shared across pooled VMs
+/// belonging to the same bundle / component.
+///
+/// Field drop order is significant: `shared_exec_mem` is dropped AFTER sub-pools' `Arc` references
+/// only when all sub-pools AND all VMs holding an `Arc<SharedJitCodePool>` have been dropped.
+pub struct SharedJitCodePool {
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub(crate) shared_exec_mem: Arc<Mutex<ExecMem>>,
+    pub baseline: Arc<SharedBaselinePool>,
+    pub loop_pool: Arc<loop_compiler::SharedLoopPool>,
+    pub turbo: Arc<kodra_turbo::SharedTurboPool>,
+}
+
+impl Default for SharedJitCodePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedJitCodePool {
+    pub fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_SHARED_JIT_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            let shared_exec_mem = Arc::new(Mutex::new(ExecMem::with_max_bytes(max_bytes)));
+            let baseline = Arc::new(SharedBaselinePool::with_exec_mem(Arc::clone(
+                &shared_exec_mem,
+            )));
+            let loop_pool = Arc::new(loop_compiler::SharedLoopPool::with_exec_mem(Arc::clone(
+                &shared_exec_mem,
+            )));
+            let turbo = Arc::new(kodra_turbo::SharedTurboPool::with_exec_mem(Arc::clone(
+                &shared_exec_mem,
+            )));
+            Self {
+                shared_exec_mem,
+                baseline,
+                loop_pool,
+                turbo,
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            let _ = max_bytes;
+            let exec_mem = Arc::new(Mutex::new(ExecMem::with_max_bytes(0)));
+            Self {
+                baseline: Arc::new(SharedBaselinePool::new_stub()),
+                loop_pool: Arc::new(loop_compiler::SharedLoopPool::with_exec_mem(Arc::clone(
+                    &exec_mem,
+                ))),
+                turbo: Arc::new(kodra_turbo::SharedTurboPool::with_exec_mem(exec_mem)),
+            }
+        }
+    }
+
+    pub fn stats(&self) -> SharedJitPoolStats {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let (mapped_exec_bytes, used_exec_bytes) = {
+            let mem = self.shared_exec_mem.lock().unwrap_or_else(|e| e.into_inner());
+            (mem.mapped_bytes(), mem.total_bytes())
+        };
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        let (mapped_exec_bytes, used_exec_bytes) = (0, 0);
+        SharedJitPoolStats {
+            baseline: self.baseline.stats_snapshot(),
+            loop_pool: self.loop_pool.stats_snapshot(),
+            turbo: self.turbo.stats_snapshot(),
+            mapped_exec_bytes,
+            used_exec_bytes,
+        }
+    }
+}
 
 /// Telemetry for observability & head-to-head benchmarking.
 #[derive(Debug, Default, Clone)]
@@ -122,6 +212,26 @@ impl ApexEngine {
             entry_deps: FxHashMap::default(),
             stats: ApexStats::default(),
         }
+    }
+
+    pub fn with_shared_pool(pool: &Arc<SharedJitCodePool>) -> Self {
+        Self {
+            #[cfg(all(target_arch = "x86_64", unix))]
+            exec_mem: ExecMem::new(),
+            tables: FxHashMap::default(),
+            loop_compiler: loop_compiler::LoopCompilerState::with_shared_pool(Arc::clone(
+                &pool.loop_pool,
+            )),
+            turbo: kodra_turbo::TurboEngine::with_shared_pool(Arc::clone(&pool.turbo)),
+            trampolines: FxHashMap::default(),
+            entry_deps: FxHashMap::default(),
+            stats: ApexStats::default(),
+        }
+    }
+
+    #[inline]
+    pub fn sync_loop_ptrs_to_vm(&self, vm: &mut Vm) {
+        self.loop_compiler.sync_to_vm(vm);
     }
 
     #[inline]
@@ -613,10 +723,14 @@ impl ApexEngine {
                 tbl.forget_prim_identity();
             }
         }
-        self.loop_compiler
-            .evict_above_watermarks(eff_obj_wm, eff_str_wm);
-        self.turbo
-            .evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact)
+        let mut evicted = self
+            .loop_compiler
+            .evict_above_watermarks_ex(eff_obj_wm, eff_str_wm, prefix_intact);
+        evicted.extend(
+            self.turbo
+                .evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact),
+        );
+        evicted
     }
 
     /// Drop every trace and stale Tier-3 chunk whose `GuardProtoEpoch` no longer matches `epoch`,
@@ -752,6 +866,7 @@ fn collect_live_consts(trace: &ApexTrace) -> Vec<Value> {
 pub struct ApexBackend {
     baseline: BaselineJit,
     pub apex: Box<ApexEngine>,
+    shared_pool: Option<Arc<SharedJitCodePool>>,
     last_fn1: Option<JitFn1>,
     last_cmp2: Option<JitCmp2Fn>,
     last_compiled_osr: Option<JitOsrFn>,
@@ -772,6 +887,7 @@ impl ApexBackend {
         Self {
             baseline: BaselineJit::new(),
             apex: Box::new(ApexEngine::new()),
+            shared_pool: None,
             last_fn1: None,
             last_cmp2: None,
             last_compiled_osr: None,
@@ -780,6 +896,29 @@ impl ApexBackend {
             last_jit_roots: Vec::new(),
             evicted_jit_chunks: Vec::new(),
         }
+    }
+
+    /// Construct an `ApexBackend` sharing compiled machine code via a process-wide
+    /// [`SharedJitCodePool`] while keeping all inline caches and heap roots strictly VM-local.
+    pub fn with_shared_pool(pool: Arc<SharedJitCodePool>) -> Self {
+        let apex = Box::new(ApexEngine::with_shared_pool(&pool));
+        Self {
+            baseline: BaselineJit::with_shared_pool(Arc::clone(&pool.baseline)),
+            apex,
+            shared_pool: Some(pool),
+            last_fn1: None,
+            last_cmp2: None,
+            last_compiled_osr: None,
+            last_osr_turbo: None,
+            last_was_turbo: false,
+            last_jit_roots: Vec::new(),
+            evicted_jit_chunks: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn shared_pool(&self) -> Option<&Arc<SharedJitCodePool>> {
+        self.shared_pool.as_ref()
     }
 }
 
@@ -900,6 +1039,7 @@ impl JitBackend for ApexBackend {
     }
 
     fn take_evicted_jit_chunks(&mut self) -> Vec<usize> {
+        self.apex.loop_compiler.reclaim_retired_slabs();
         self.apex.turbo.reclaim_evicted_arenas();
         std::mem::take(&mut self.evicted_jit_chunks)
     }
@@ -958,6 +1098,8 @@ impl JitBackend for ApexBackend {
         uv_wm: usize,
         prefix_intact: bool,
     ) {
+        self.baseline.reclaim_retired_slabs();
+        self.apex.loop_compiler.reclaim_retired_slabs();
         let evicted = self
             .apex
             .evict_above_watermarks_ex(obj_wm, str_wm, uv_wm, prefix_intact);
@@ -977,6 +1119,27 @@ impl JitBackend for ApexBackend {
 
     fn fast_tier2_promotion(&self) -> bool {
         true
+    }
+
+    fn vm_ic_ptrs(&self) -> JitBackendVmPtrs {
+        let (set_prop_stub_ptr, str_elem_stub_ptr, set_str_elem_stub_ptr) =
+            self.apex.loop_compiler.stub_ptrs();
+        JitBackendVmPtrs {
+            baseline_ic_bases_ptr: self.baseline.ic_bases_ptr(),
+            loop_ic_bases_ptr: self.apex.loop_compiler.ic_bases_ptr(),
+            turbo_ic_bases_ptr: self.apex.turbo.ic_bases_ptr(),
+            set_prop_stub_ptr,
+            str_elem_stub_ptr,
+            set_str_elem_stub_ptr,
+        }
+    }
+
+    fn hydrate_shared_entries(&mut self, vm: &mut Vm) -> usize {
+        // Hydrate highest tier first: Tier-3 Turbo > Tier-2 Loop > Tier-1 Baseline.
+        let n_turbo = self.apex.turbo.hydrate_from_shared_pool(vm);
+        let n_loop = self.apex.loop_compiler.hydrate_from_shared_pool(vm);
+        let n_base = self.baseline.hydrate_from_shared_pool(vm);
+        n_turbo + n_loop + n_base
     }
 }
 
@@ -1033,6 +1196,8 @@ pub unsafe extern "C" fn apex_trampoline_slow(
             if let Some(loop_cb) = table.compile_loop_fallback {
                 if !table.engine_ptr.is_null() {
                     if let Some((loop_fn, f1, c2)) = loop_cb(table.engine_ptr, vm_mut, table.chunk_idx) {
+                        let engine = unsafe { &*(table.engine_ptr as *const ApexEngine) };
+                        engine.sync_loop_ptrs_to_vm(vm_mut);
                         table.fallback_jit = Some(loop_fn);
                         loop_fast = Some((f1, c2));
                     }

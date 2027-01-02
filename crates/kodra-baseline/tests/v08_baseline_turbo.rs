@@ -21,13 +21,14 @@ use kodra_vm::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct V08BaselineBackend {
     baseline: BaselineJit,
     compiled: Arc<AtomicUsize>,
     promote_to_override: Option<(usize, JitFn)>,
     promotions: Arc<AtomicUsize>,
+    last_gen: Arc<Mutex<Option<BaselineGenCode>>>,
 }
 
 impl V08BaselineBackend {
@@ -37,6 +38,7 @@ impl V08BaselineBackend {
             compiled,
             promote_to_override: None,
             promotions: Arc::new(AtomicUsize::new(0)),
+            last_gen: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -51,6 +53,13 @@ impl JitBackend for V08BaselineBackend {
 
     fn supports_baseline(&self) -> bool {
         self.baseline.is_supported()
+    }
+
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            baseline_ic_bases_ptr: self.baseline.ic_bases_ptr(),
+            ..Default::default()
+        }
     }
 
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
@@ -74,6 +83,39 @@ impl JitBackend for V08BaselineBackend {
         let _ = vm;
         JitCompileOutcome::Ineligible("v08_baseline_only_test")
     }
+
+    fn compile_chunk_generator(
+        &mut self,
+        vm: &Vm,
+        chunk_idx: usize,
+    ) -> Option<(kodra_vm::GenJitFn, u16)> {
+        let code = self.baseline.compile_generator_chunk(vm, chunk_idx).ok()?;
+        *self.last_gen.lock().unwrap() = Some(code);
+        Some((code.func, code.num_regs))
+    }
+}
+
+fn make_vm_with_gen() -> (Vm, Arc<AtomicUsize>, Arc<Mutex<Option<BaselineGenCode>>>) {
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let backend = V08BaselineBackend::new(compiled.clone());
+    let last_gen = backend.last_gen.clone();
+    let mut vm = Vm::new();
+    vm.jit_threshold = 0;
+    vm.missing_stub_enabled = true;
+    vm.set_jit_backend(Box::new(backend));
+    (vm, compiled, last_gen)
+}
+
+fn compile_gen_on_vm(
+    vm: &mut Vm,
+    last_gen: &Mutex<Option<BaselineGenCode>>,
+    chunk_idx: usize,
+) -> BaselineGenCode {
+    let mut backend = vm.detach_jit_backend().expect("jit backend");
+    let ok = backend.compile_chunk_generator(vm, chunk_idx).is_some();
+    vm.set_jit_backend(backend);
+    assert!(ok, "generator chunk {chunk_idx} must compile");
+    last_gen.lock().unwrap().take().expect("last_gen populated")
 }
 
 fn make_vm() -> (Vm, Arc<AtomicUsize>) {
@@ -500,6 +542,7 @@ fn step_gen_native(
     vm.jit_depth -= 1;
     vm.jit_closure_obj = prev_cobj;
     vm.jit_closure_uv_ptr = prev_uv;
+    vm.sync_jit_ptrs();
 
     if out_status == GEN_STATUS_YIELD {
         let g = &mut vm.heap.generators[gid];
@@ -600,14 +643,11 @@ fn gen_baseline_loops_sent_values_this_pics_and_interpreter_parity() {
     let ref_tok_str = interp_vm.val_to_rust_string(ref_tok);
 
     // 2. Native BaselineGenFn execution (with Baseline JIT active for nested `peekCode()` too!)
-    let (mut vm, _) = make_vm();
+    let (mut vm, _, last_gen) = make_vm_with_gen();
     vm.eval(src).unwrap();
-    let mut gen_jit = BaselineJit::new();
 
     let rs_chunk = find_chunk(&vm, "rangeSquares");
-    let rs_code = gen_jit
-        .compile_generator_chunk(&vm, rs_chunk)
-        .expect("rangeSquares must compile");
+    let rs_code = compile_gen_on_vm(&mut vm, &last_gen, rs_chunk);
     assert!(!rs_code.has_bailouts);
 
     let gen_val = vm.eval("rangeSquares(6)").unwrap();
@@ -641,9 +681,7 @@ fn gen_baseline_loops_sent_values_this_pics_and_interpreter_parity() {
     // Compile & run Tokenizer.prototype.tokens natively (tests `this.prop` PICs, `this.peekCode()`,
     // `String.prototype.charCodeAt`, `String.prototype.slice`, `GetLength`!)
     let tok_chunk = find_chunk(&vm, "tokens");
-    let tok_code = gen_jit
-        .compile_generator_chunk(&vm, tok_chunk)
-        .expect("Tokenizer.tokens must compile");
+    let tok_code = compile_gen_on_vm(&mut vm, &last_gen, tok_chunk);
     let tok_gen = vm
         .eval(r#"new Tokenizer("alpha  beta gamma   delta").tokens()"#)
         .unwrap();
@@ -711,7 +749,7 @@ fn gen_baseline_loops_sent_values_this_pics_and_interpreter_parity() {
 
 #[test]
 fn gen_baseline_yield_star_and_try_catch_bailout_and_resume() {
-    let (mut vm, _) = make_vm();
+    let (mut vm, _, last_gen) = make_vm_with_gen();
     vm.eval(
         r#"
         function* sub() {
@@ -739,11 +777,8 @@ fn gen_baseline_yield_star_and_try_catch_bailout_and_resume() {
     )
     .unwrap();
 
-    let mut gen_jit = BaselineJit::new();
     let ys_chunk = find_chunk(&vm, "outerWithYieldStar");
-    let ys_code = gen_jit
-        .compile_generator_chunk(&vm, ys_chunk)
-        .expect("outerWithYieldStar must compile with per-op YieldStar bailout");
+    let ys_code = compile_gen_on_vm(&mut vm, &last_gen, ys_chunk);
     assert!(ys_code.has_bailouts);
 
     let gval = vm.eval("outerWithYieldStar(100)").unwrap();
@@ -788,9 +823,7 @@ fn gen_baseline_yield_star_and_try_catch_bailout_and_resume() {
 
     // Verify `try/catch` generator compiles & bails out cleanly at `Op::PushHandler`!
     let tc_chunk = find_chunk(&vm, "withTryCatch");
-    let tc_code = gen_jit
-        .compile_generator_chunk(&vm, tc_chunk)
-        .expect("withTryCatch must compile with PushHandler bailout");
+    let tc_code = compile_gen_on_vm(&mut vm, &last_gen, tc_chunk);
     assert!(tc_code.has_bailouts);
 
     let tval = vm.eval("withTryCatch(7)").unwrap();
@@ -812,7 +845,7 @@ fn gen_baseline_yield_star_and_try_catch_bailout_and_resume() {
 
 #[test]
 fn gen_baseline_exceptions_and_backedge_gc_interrupt_bailout() {
-    let (mut vm, _) = make_vm();
+    let (mut vm, _, last_gen) = make_vm_with_gen();
     vm.eval(
         r#"
         function throwHelper(x) {
@@ -837,11 +870,8 @@ fn gen_baseline_exceptions_and_backedge_gc_interrupt_bailout() {
     )
     .unwrap();
 
-    let mut gen_jit = BaselineJit::new();
     let mt_chunk = find_chunk(&vm, "mayThrowGen");
-    let mt_code = gen_jit
-        .compile_generator_chunk(&vm, mt_chunk)
-        .expect("mayThrowGen must compile");
+    let mt_code = compile_gen_on_vm(&mut vm, &last_gen, mt_chunk);
 
     // 1. Direct `Op::Throw` inside generator
     let g0 = vm.eval("mayThrowGen(0)").unwrap().as_obj_id().unwrap();
@@ -875,9 +905,7 @@ fn gen_baseline_exceptions_and_backedge_gc_interrupt_bailout() {
 
     // 3. Backedge `gc_requested` bailout -> clear flag -> resume at exact `target_pc` -> exact sum!
     let sl_chunk = find_chunk(&vm, "sumLoopGen");
-    let sl_code = gen_jit
-        .compile_generator_chunk(&vm, sl_chunk)
-        .expect("sumLoopGen must compile");
+    let sl_code = compile_gen_on_vm(&mut vm, &last_gen, sl_chunk);
     let gl = vm.eval("sumLoopGen(100)").unwrap().as_obj_id().unwrap();
     let gidl = vm.heap.objects[gl as usize].extra as usize;
     vm.heap.generators[gidl].yield_dst = u16::MAX;
@@ -994,13 +1022,10 @@ fn gen_baseline_yaml_style_state_machine_and_real_yaml_mjs_coverage() {
         .unwrap();
     let ref_str = interp_vm.val_to_rust_string(ref_val);
 
-    let (mut vm, _) = make_vm();
+    let (mut vm, _, last_gen) = make_vm_with_gen();
     vm.eval(parser_src).unwrap();
-    let mut gen_jit = BaselineJit::new();
     let pl_chunk = find_chunk(&vm, "parseLines");
-    let pl_code = gen_jit
-        .compile_generator_chunk(&vm, pl_chunk)
-        .expect("MiniYamlParser.parseLines must compile natively");
+    let pl_code = compile_gen_on_vm(&mut vm, &last_gen, pl_chunk);
     assert!(!pl_code.has_bailouts);
 
     let gval = vm

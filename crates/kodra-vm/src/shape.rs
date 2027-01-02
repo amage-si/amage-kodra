@@ -14,6 +14,18 @@ const _: () = assert!(std::mem::size_of::<Atom>() == 4);
 
 pub type ShapeId = u32;
 pub const INVALID_OBJ: u32 = u32::MAX;
+
+/// VM-independent canonical description of a plain shape (`!has_own_accessor`, default `{w, e, c}`
+/// attributes, pre-watermark `proto_oid`, and pre-watermark `Atom` keys).
+///
+/// Shared Tier-2/Tier-3 JIT artifacts store `CanonicalShapeRecipe`s for post-checkpoint shapes
+/// (`shape_id >= ckpt_shapes_len`) and resolve each recipe once per VM into that VM's local
+/// `ChunkIcSlab` on adoption — zero locking on the hot path, 100% sound under divergent shapes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CanonicalShapeRecipe {
+    pub proto_oid: u32,
+    pub prop_order: Arc<[Atom]>,
+}
 /// Hard ceiling on own property slots per object (`0..MAX_SHAPE_SLOTS`), ensuring `slot: u16`
 /// and `slot_len = slot + 1` NEVER overflow or wrap to 0 (reserving `u16::MAX` as sentinel).
 pub const MAX_SHAPE_SLOTS: usize = 65_534;
@@ -1111,6 +1123,72 @@ impl ShapeTable {
             }
         }
         shape
+    }
+
+    /// Extract a VM-independent [`CanonicalShapeRecipe`] for `sid` iff the shape has default
+    /// `{w, e, c}` attributes, no own accessors, at most 64 properties, a pre-watermark `proto`
+    /// (`< obj_wm` or `INVALID_OBJ`), and all property atoms `< interner_wm`.
+    #[inline]
+    pub fn extract_canonical_recipe(
+        &self,
+        sid: ShapeId,
+        obj_wm: usize,
+        interner_wm: usize,
+    ) -> Option<CanonicalShapeRecipe> {
+        let sh = self.shapes.get(sid as usize)?;
+        if sh.has_own_accessor || sh.has_non_default_attrs() || sh.prop_order.len() > 64 {
+            return None;
+        }
+        if sh.proto != INVALID_OBJ && (sh.proto as usize) >= obj_wm {
+            return None;
+        }
+        for &a in sh.prop_order.iter() {
+            if (a.0 as usize) >= interner_wm {
+                return None;
+            }
+        }
+        Some(CanonicalShapeRecipe {
+            proto_oid: sh.proto,
+            prop_order: Arc::clone(&sh.prop_order),
+        })
+    }
+
+    /// Resolve a [`CanonicalShapeRecipe`] into this VM's `ShapeTable`, walking the exact same
+    /// `root_for_proto` + `try_transition_add` transition chain as normal JS execution so all
+    /// intermediate shapes and slot indices match 100%.
+    #[inline]
+    pub fn resolve_canonical_recipe(&mut self, recipe: &CanonicalShapeRecipe) -> ShapeId {
+        self.shape_for_keys(recipe.proto_oid, &recipe.prop_order)
+    }
+
+    /// Read-only lookup of a [`CanonicalShapeRecipe`] in this VM's `ShapeTable` without creating
+    /// any new shapes. Returns `Some(sid)` iff the exact root + transition chain already exists.
+    pub fn find_canonical_recipe(&self, recipe: &CanonicalShapeRecipe) -> Option<ShapeId> {
+        let mut sid = *self.root_by_proto.get(&recipe.proto_oid)?;
+        for &key in recipe.prop_order.iter() {
+            let parent = &self.shapes[sid as usize];
+            let fast_len = parent.fast_len as usize;
+            let mut next = None;
+            for i in 0..fast_len {
+                if parent.fast_transitions[i].0 == key {
+                    next = Some(parent.fast_transitions[i].1);
+                    break;
+                }
+            }
+            if next.is_none() && fast_len == 4 {
+                if let Some(ref map) = parent.transitions {
+                    next = map.get(&key).copied();
+                }
+            }
+            if let Some(n) = next {
+                sid = n;
+            } else if parent.lookup_no_alloc(key).is_some() {
+                // Duplicate key already present on `sid` (matches `try_transition_add`).
+            } else {
+                return None;
+            }
+        }
+        Some(sid)
     }
 
     /// Build or fetch the canonical shape for `(keys, attrs)` with per-slot 3-bit data attributes.

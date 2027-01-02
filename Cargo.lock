@@ -1043,6 +1043,7 @@ dependencies = [
  "kodra-diag",
  "kodra-vm",
  "kodra-x64",
+ "rustc-hash",
 ]
 
 [[package]]

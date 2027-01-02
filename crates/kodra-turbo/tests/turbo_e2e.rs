@@ -53,6 +53,13 @@ impl JitBackend for E2eTurboBackend {
             .map(|(f, _)| f)
     }
 
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            turbo_ic_bases_ptr: self.turbo.ic_bases_ptr(),
+            ..Default::default()
+        }
+    }
+
     fn compile_chunk_detailed(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         match self.compile_chunk(vm, chunk_idx) {
             Some(func) => JitCompileOutcome::Compiled {
@@ -2369,6 +2376,7 @@ function probe() { return String(mask(6n, 3n)) + "|" + mask(6, 3); }
     let mut exec_mem = ExecMem::new();
     let mut turbo = TurboEngine::new();
     let (jit_fn, _roots) = turbo.compile_chunk(&mut exec_mem, &vm, idx).expect("recompile");
+    vm.set_jit_backend(Box::new(E2eTurboBackend { exec_mem, turbo }));
     vm.jit_entries[idx] = Some(jit_fn);
     vm.jit_tiers[idx] = JIT_TIER_TURBO;
     let want = Ok(OwnedVal::Str("2|2".to_string()));

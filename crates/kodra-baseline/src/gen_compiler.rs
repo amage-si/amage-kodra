@@ -19,9 +19,7 @@
 //!   survive `yield`, `yield*`, bailouts, and `g.return()`/`g.throw()` with 100% ECMA-262 fidelity.
 
 #[cfg(all(target_arch = "x86_64", unix))]
-use crate::compiler::{compile_generator_chunk_inner, CompileIcStores};
-#[cfg(all(target_arch = "x86_64", unix))]
-use crate::exec_mem::ExecMem;
+use crate::compiler::{compile_generator_chunk_to_bytes, AssembledGenChunk, CompileScratch};
 #[cfg(all(target_arch = "x86_64", unix))]
 use kodra_bytecode::{Chunk, Op};
 use kodra_vm::Vm;
@@ -568,17 +566,16 @@ pub(crate) fn analyze_gen_eligibility(vm: &Vm, chunk: &Chunk) -> Result<GenChunk
     })
 }
 
-/// Compile synchronous generator `chunk_idx` into native x86-64 `BaselineGenCode`.
+/// Assemble synchronous generator `chunk_idx` into position-independent x86-64 bytes + IC template.
 #[cfg(all(target_arch = "x86_64", unix))]
-pub(crate) fn compile_generator_chunk(
-    exec_mem: &mut ExecMem,
-    ics: &mut CompileIcStores<'_>,
+pub(crate) fn assemble_generator_chunk(
+    scratch: &mut CompileScratch,
     vm: &Vm,
     chunk_idx: usize,
-) -> Result<BaselineGenCode, &'static str> {
+) -> Result<AssembledGenChunk, &'static str> {
     let Some(chunk) = vm.program.chunks.get(chunk_idx) else {
         return Err("bad_chunk_idx");
     };
     let gplan = analyze_gen_eligibility(vm, chunk)?;
-    compile_generator_chunk_inner(exec_mem, ics, vm, chunk_idx, gplan)
+    compile_generator_chunk_to_bytes(scratch, vm, chunk_idx, gplan)
 }

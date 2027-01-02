@@ -52,6 +52,51 @@ pub type GenJitFn = unsafe extern "C" fn(
     *mut u32,
 ) -> u64;
 
+/// Structural compatibility fingerprint captured at `capture_request_checkpoint()` (or on demand)
+/// proving two pooled VMs sharing a `ComponentBundle` have identical pre-checkpoint ID namespaces
+/// (`ChunkId`, `Atom`, `ShapeId < shapes_len`, `ObjId < objects_len`, `StrId < strings_len`,
+/// `UpvalueId < upvalues_len`, `proto_epoch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BundleSnapshotFp {
+    pub chunks_len: u32,
+    pub chunks_code_hash: u64,
+    pub interner_len: u32,
+    pub shapes_len: u32,
+    pub objects_len: u32,
+    pub strings_len: u32,
+    pub upvalues_len: u32,
+    pub proto_epoch: u64,
+    pub object_proto: u32,
+    pub array_proto: u32,
+    pub string_proto: u32,
+    pub array_root_shape: u32,
+}
+
+/// Raw per-VM IC-slab & stub-table pointers synced from the active [`JitBackend`] onto [`Vm`] by
+/// [`Vm::sync_jit_ptrs`] so shared machine code loads VM-local mutable state through `[Rbx + off]`.
+#[derive(Clone, Copy, Debug)]
+pub struct JitBackendVmPtrs {
+    pub baseline_ic_bases_ptr: *const *mut u8,
+    pub loop_ic_bases_ptr: *const *mut u8,
+    pub turbo_ic_bases_ptr: *const *mut u8,
+    pub set_prop_stub_ptr: *mut u8,
+    pub str_elem_stub_ptr: *mut u8,
+    pub set_str_elem_stub_ptr: *mut u8,
+}
+
+impl Default for JitBackendVmPtrs {
+    fn default() -> Self {
+        Self {
+            baseline_ic_bases_ptr: std::ptr::null(),
+            loop_ic_bases_ptr: std::ptr::null(),
+            turbo_ic_bases_ptr: std::ptr::null(),
+            set_prop_stub_ptr: std::ptr::null_mut(),
+            str_elem_stub_ptr: std::ptr::null_mut(),
+            set_str_elem_stub_ptr: std::ptr::null_mut(),
+        }
+    }
+}
+
 /// Detailed result returned by a JIT compiler backend for observability (`VmStats` / `--trace-jit`).
 #[derive(Debug, Clone)]
 pub enum JitCompileOutcome {
@@ -182,6 +227,18 @@ pub trait JitBackend {
     /// allowing much earlier Tier-2 promotion on warm real-world libraries (`zod`/`marked`/`acorn`).
     fn fast_tier2_promotion(&self) -> bool {
         false
+    }
+
+    /// Return VM-local IC-base & stub-table pointers mirrored onto `Vm` by [`Vm::sync_jit_ptrs`].
+    fn vm_ic_ptrs(&self) -> JitBackendVmPtrs {
+        JitBackendVmPtrs::default()
+    }
+
+    /// Hydrate this VM's JIT dispatch tables & per-VM IC slabs directly from any attached
+    /// process-wide `SharedJitCodePool` so cold pooled VMs execute native code on Request #1.
+    /// Returns the number of chunks hydrated.
+    fn hydrate_shared_entries(&mut self, _vm: &mut Vm) -> usize {
+        0
     }
 }
 
@@ -1061,7 +1118,7 @@ pub struct Vm {
     /// both counters itself, so comparing against the values stored at capture time would make
     /// every restore after the first look like a request that collected and mutated prototypes.
     pub(crate) ckpt_base_gc_runs: usize,
-    pub(crate) ckpt_base_proto_epoch: u64,
+    pub ckpt_base_proto_epoch: u64,
     /// Pre-checkpoint objects a request turned into prototypes. Every restore re-applies
     /// `FLAG_IS_PROTO` to them, so the next request does not have to rediscover them.
     pub(crate) ckpt_promoted_protos: Vec<u32>,
@@ -1154,6 +1211,52 @@ pub struct Vm {
     /// with `call_dst = u16::MAX` so the interpreter executes the cold op (e.g. `Proxy` / `eval`)
     /// cleanly at `jit_depth == 0`.
     pub(crate) gc_unwind_reexec_pc: bool,
+    // v1.4 Process-Wide Shared JIT Code Pool per-VM indirection pointers & state
+    // (strictly at VERY END of Vm; fast-header offsets 0..=72 NEVER move!).
+    /// Inline per-VM `StrIterCleanCell` `[vm_id, ckpt_epoch, proto_epoch]` so shared Baseline
+    /// machine code reads `[Rbx + VM_STR_ITER_CLEAN_CELL_OFF]` with zero per-VM `imm64` pointers.
+    pub str_iter_clean_cell: [u64; 3],
+    /// Pointer to `BaselineJit`'s per-chunk IC slab base pointer table (`bases[chunk_idx] -> *mut u8`).
+    pub baseline_ic_bases_ptr: *const *mut u8,
+    /// Pointer to Tier-2 `loop_compiler`'s per-chunk IC slab base pointer table.
+    pub loop_ic_bases_ptr: *const *mut u8,
+    /// Pointer to Tier-3 `kodra-turbo`'s per-chunk IC slab base pointer table.
+    pub turbo_ic_bases_ptr: *const *mut u8,
+    /// Pointer to Tier-2 `loop_compiler`'s per-VM megamorphic `SetProp` stub cache.
+    pub set_prop_stub_ptr: *mut u8,
+    /// Pointer to Tier-2 `loop_compiler`'s per-VM megamorphic `StrElem` stub cache.
+    pub str_elem_stub_ptr: *mut u8,
+    /// Pointer to Tier-2 `loop_compiler`'s per-VM megamorphic `SetStrElem` stub cache.
+    pub set_str_elem_stub_ptr: *mut u8,
+    /// Per-VM Tier-3 Turbo deopt PC log (`chunk_idx -> (pcs[16], len)`) kept on `Vm` so
+    /// `CompiledDeoptTable` is 100% immutable `Arc<CompiledDeoptTable>` (`Send + Sync`).
+    pub(crate) turbo_deopt_logs: FxHashMap<u32, ([u32; 16], u32)>,
+    /// Snapshot fingerprint captured during the most recent `capture_request_checkpoint()`.
+    pub(crate) last_ckpt_fp: Option<BundleSnapshotFp>,
+    /// Snapshot fingerprint of the `BaseRuntimeImage` this VM was cloned from (if any).
+    pub(crate) base_snapshot_fp: Option<BundleSnapshotFp>,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        debug_assert_eq!(self.jit_depth, 0, "Vm dropped while JIT frames are active");
+        self.jit_entries.clear();
+        self.jit_fn1_entries.clear();
+        self.jit_cmp2_entries.clear();
+        self.jit_osr_entries.clear();
+        self.jit_gen_entries.clear();
+        self.jit_gen_raw_ptrs.clear();
+        self.jit_entries_ptr = std::ptr::null();
+        self.jit_entries_len = 0;
+        self.jit_gen_entries_ptr = std::ptr::null();
+        self.jit_gen_entries_len = 0;
+        self.baseline_ic_bases_ptr = std::ptr::null();
+        self.loop_ic_bases_ptr = std::ptr::null();
+        self.turbo_ic_bases_ptr = std::ptr::null();
+        self.set_prop_stub_ptr = std::ptr::null_mut();
+        self.str_elem_stub_ptr = std::ptr::null_mut();
+        self.set_str_elem_stub_ptr = std::ptr::null_mut();
+    }
 }
 
 static NEXT_VM_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1530,6 +1633,13 @@ pub const VM_GC_BAILOUT_PREPARED_OFF: usize = std::mem::offset_of!(Vm, gc_bailou
 pub const VM_NATIVE_DEPTH_OFF: usize = std::mem::offset_of!(Vm, native_depth);
 pub const VM_MAX_HEAP_BYTES_OFF: usize =
     std::mem::offset_of!(Vm, heap) + std::mem::offset_of!(Heap, max_heap_bytes);
+pub const VM_STR_ITER_CLEAN_CELL_OFF: usize = std::mem::offset_of!(Vm, str_iter_clean_cell);
+pub const VM_BASELINE_IC_BASES_PTR_OFF: usize = std::mem::offset_of!(Vm, baseline_ic_bases_ptr);
+pub const VM_LOOP_IC_BASES_PTR_OFF: usize = std::mem::offset_of!(Vm, loop_ic_bases_ptr);
+pub const VM_TURBO_IC_BASES_PTR_OFF: usize = std::mem::offset_of!(Vm, turbo_ic_bases_ptr);
+pub const VM_SET_PROP_STUB_PTR_OFF: usize = std::mem::offset_of!(Vm, set_prop_stub_ptr);
+pub const VM_STR_ELEM_STUB_PTR_OFF: usize = std::mem::offset_of!(Vm, str_elem_stub_ptr);
+pub const VM_SET_STR_ELEM_STUB_PTR_OFF: usize = std::mem::offset_of!(Vm, set_str_elem_stub_ptr);
 // v1.0 W1-C pre-cached native OID offsets (strictly after fast header `0..=72`).
 pub const VM_ORIG_FN_CALL_OID_OFF: usize = std::mem::offset_of!(Vm, orig_fn_call_oid);
 pub const VM_ORIG_NUM_IS_INTEGER_OID_OFF: usize =
@@ -1903,6 +2013,16 @@ impl Vm {
             jit_flushed_finally: Vec::new(),
             gc_unwind_prop_site: false,
             gc_unwind_reexec_pc: false,
+            str_iter_clean_cell: [0, u64::MAX, u64::MAX],
+            baseline_ic_bases_ptr: std::ptr::null(),
+            loop_ic_bases_ptr: std::ptr::null(),
+            turbo_ic_bases_ptr: std::ptr::null(),
+            set_prop_stub_ptr: std::ptr::null_mut(),
+            str_elem_stub_ptr: std::ptr::null_mut(),
+            set_str_elem_stub_ptr: std::ptr::null_mut(),
+            turbo_deopt_logs: FxHashMap::default(),
+            last_ckpt_fp: None,
+            base_snapshot_fp: None,
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.jit_free_buf_ptr = vm.jit_free_buf.as_mut_ptr();
@@ -2382,11 +2502,249 @@ impl Vm {
         vm
     }
 
+    fn clear_all_jit_entries(&mut self) {
+        self.jit_entries.fill(None);
+        self.jit_fn1_entries.fill(None);
+        self.jit_cmp2_entries.fill(None);
+        self.jit_osr_entries.fill(None);
+        self.jit_gen_entries.fill(None);
+        self.jit_gen_raw_ptrs.fill(0);
+        self.jit_tiers.fill(JIT_TIER_NONE);
+        self.jit_attempted.fill(false);
+        self.jit_osr_attempted.fill(false);
+        self.jit_gen_attempted.fill(false);
+        self.jit_deopt_counts.fill(0);
+        self.jit_trace_roots.clear();
+        self.turbo_deopt_logs.clear();
+        self.baseline_ic_bases_ptr = std::ptr::null();
+        self.loop_ic_bases_ptr = std::ptr::null();
+        self.turbo_ic_bases_ptr = std::ptr::null();
+        self.set_prop_stub_ptr = std::ptr::null_mut();
+        self.str_elem_stub_ptr = std::ptr::null_mut();
+        self.set_str_elem_stub_ptr = std::ptr::null_mut();
+    }
+
     pub fn set_jit_backend(&mut self, backend: Box<dyn JitBackend>) {
+        assert_eq!(
+            self.jit_depth, 0,
+            "cannot replace JIT backend while JIT frames are active"
+        );
+        // Clear all cached native entry pointers BEFORE dropping any previously installed backend
+        // so stale `ExecMem` pointers can never survive a backend swap.
+        if self.jit.is_some() {
+            self.clear_all_jit_entries();
+        }
         let apex_barriers = backend.fast_tier2_promotion();
         self.jit = Some(backend);
         self.chunk_jit_profile.fill(JIT_PROF_UNKNOWN);
         self.heap.set_jit_write_barriers_active(apex_barriers);
+        self.sync_jit_ptrs();
+    }
+
+    /// Detach and return the active JIT backend after clearing all cached native entry pointers.
+    pub fn detach_jit_backend(&mut self) -> Option<Box<dyn JitBackend>> {
+        assert_eq!(
+            self.jit_depth, 0,
+            "cannot detach JIT backend while JIT frames are active"
+        );
+        self.clear_all_jit_entries();
+        let prev = self.jit.take();
+        self.heap.set_jit_write_barriers_active(false);
+        self.sync_jit_ptrs();
+        prev
+    }
+
+    /// Compute a structural compatibility fingerprint for this VM's current pre-request state.
+    pub fn compute_bundle_snapshot_fp(&self) -> BundleSnapshotFp {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for ch in &self.program.chunks {
+            if std::sync::Arc::strong_count(&ch.shared) >= 2 {
+                mix(&mut h, std::sync::Arc::as_ptr(&ch.shared) as u64);
+            } else {
+                // One-off bootstrap `vm.eval(...)` chunks have a distinct `Arc` allocation per VM
+                // even when their bytecode is identical: hash bytecode content instead of pointer!
+                mix(&mut h, 0x554e_5348_4152_4544u64);
+                mix(&mut h, ch.code.len() as u64);
+                mix(&mut h, ((ch.param_count as u64) << 32) | (ch.max_regs as u64));
+                for ins in ch.code.iter() {
+                    let word = (ins.op as u64)
+                        | ((ins.flags as u64) << 8)
+                        | ((ins.dst as u64) << 16)
+                        | ((ins.a as u64) << 32)
+                        | ((ins.b as u64) << 48);
+                    mix(&mut h, word);
+                }
+            }
+            mix(&mut h, ch.chunk_base as u64);
+        }
+        BundleSnapshotFp {
+            chunks_len: self.program.chunks.len() as u32,
+            chunks_code_hash: h,
+            interner_len: self.interner.len() as u32,
+            shapes_len: self.heap.shapes.shapes.len() as u32,
+            objects_len: self.heap.objects.len() as u32,
+            strings_len: self.heap.strings.len() as u32,
+            upvalues_len: self.heap.upvalues.len() as u32,
+            proto_epoch: self.proto_epoch,
+            object_proto: self.heap.object_proto,
+            array_proto: self.heap.array_proto,
+            string_proto: self.heap.string_proto,
+            array_root_shape: self.heap.array_root_shape,
+        }
+    }
+
+    /// Return the snapshot fingerprint recorded by the most recent [`Vm::capture_request_checkpoint`].
+    #[inline]
+    pub fn last_ckpt_fp(&self) -> Option<BundleSnapshotFp> {
+        self.last_ckpt_fp
+    }
+
+    /// Return the snapshot fingerprint of the [`BaseRuntimeImage`] this VM was cloned from.
+    #[inline]
+    pub fn base_snapshot_fp(&self) -> Option<BundleSnapshotFp> {
+        self.base_snapshot_fp
+    }
+
+    /// Record a Tier-3 Turbo deopt `resume_pc` for `chunk_idx` on this VM (max 16 distinct PCs).
+    #[inline]
+    pub fn record_turbo_deopt_pc(&mut self, chunk_idx: u32, pc: u32) {
+        let entry = self.turbo_deopt_logs.entry(chunk_idx).or_insert(([0u32; 16], 0));
+        let n = (entry.1 as usize).min(16);
+        if !entry.0[..n].contains(&pc) && n < 16 {
+            entry.0[n] = pc;
+            entry.1 = (n + 1) as u32;
+        }
+    }
+
+    /// Slice of previously observed Tier-3 Turbo deopt PCs for `chunk_idx` on this VM.
+    #[inline]
+    pub fn turbo_deopt_pcs(&self, chunk_idx: u32) -> &[u32] {
+        match self.turbo_deopt_logs.get(&chunk_idx) {
+            Some((pcs, len)) => &pcs[..(*len as usize).min(16)],
+            None => &[],
+        }
+    }
+
+    /// Hydrate this VM's JIT dispatch tables & per-VM IC slabs from its backend's attached
+    /// process-wide `SharedJitCodePool` so cold pooled VMs run native x86-64 on Request #1.
+    pub fn hydrate_shared_jit(&mut self) -> usize {
+        if !self.jit_enabled || self.jit_depth != 0 {
+            return 0;
+        }
+        let Some(mut backend) = self.jit.take() else {
+            return 0;
+        };
+        let n = backend.hydrate_shared_entries(self);
+        self.jit = Some(backend);
+        self.sync_jit_ptrs();
+        n
+    }
+
+    #[inline]
+    pub fn has_jit_entry(&self, chunk_idx: usize) -> bool {
+        self.jit_entries.get(chunk_idx).copied().flatten().is_some()
+    }
+
+    #[inline]
+    pub fn has_jit_gen_entry(&self, chunk_idx: usize) -> bool {
+        self.jit_gen_entries
+            .get(chunk_idx)
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
+    /// Install a shared-pool-hydrated normal JIT entry (`Tier-1 Baseline`, `Tier-2 Opt`, or
+    /// `Tier-3 Turbo`) into this VM's dispatch tables and tier promotion counters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_hydrated_chunk(
+        &mut self,
+        chunk_idx: usize,
+        func: JitFn,
+        tier: u8,
+        fn1: Option<JitFn1>,
+        cmp2: Option<JitCmp2Fn>,
+        osr: Option<(usize, JitOsrFn)>,
+        can_upgrade_turbo: bool,
+    ) {
+        if chunk_idx >= self.program.chunks.len() {
+            return;
+        }
+        let n = self.program.chunks.len();
+        if self.jit_entries.len() < n {
+            self.jit_entries.resize(n, None);
+        }
+        if self.jit_tiers.len() < n {
+            self.jit_tiers.resize(n, JIT_TIER_NONE);
+        }
+        if self.jit_attempted.len() < n {
+            self.jit_attempted.resize(n, false);
+        }
+        if self.jit_entry_flags.len() < n {
+            let start = self.jit_entry_flags.len();
+            self.jit_entry_flags.reserve(n - start);
+            for c in &self.program.chunks[start..n] {
+                self.jit_entry_flags.push(Self::compute_chunk_entry_flags(c));
+            }
+        }
+        if self.jit_tier_counters.len() < n {
+            self.jit_tier_counters.resize(n, JIT_TIER_COUNTER_INIT);
+        }
+        if self.jit_tier_counter_inits.len() < n {
+            self.jit_tier_counter_inits.resize(n, 0);
+        }
+        self.jit_entries[chunk_idx] = Some(func);
+        self.jit_tiers[chunk_idx] = tier;
+        self.jit_attempted[chunk_idx] = true;
+        if tier == JIT_TIER_BASELINE {
+            self.jit_entry_flags[chunk_idx] |= JIT_ENTRY_FLAG_IS_BASELINE;
+            let prof = self.chunk_jit_profile(chunk_idx);
+            let raw_counter =
+                Self::compute_initial_tier_counter(&self.program.chunks[chunk_idx], prof);
+            let init_counter = if self.program.chunks[chunk_idx].type_hints.is_none() {
+                Self::compute_fast_tier2_counter(&self.program.chunks[chunk_idx], prof, raw_counter)
+            } else {
+                raw_counter
+            };
+            self.jit_tier_counters[chunk_idx] = init_counter;
+            self.jit_tier_counter_inits[chunk_idx] = init_counter;
+        } else {
+            self.jit_entry_flags[chunk_idx] &= !JIT_ENTRY_FLAG_IS_BASELINE;
+            self.jit_tier_counters[chunk_idx] = if tier == JIT_TIER_OPT && can_upgrade_turbo {
+                4_000
+            } else {
+                i32::MAX / 2
+            };
+        }
+        self.set_jit_fn1_entry(chunk_idx, fn1);
+        self.set_jit_cmp2_entry(chunk_idx, cmp2);
+        if let Some(osr_entry) = osr {
+            self.set_jit_osr_entry(chunk_idx, Some(osr_entry));
+        }
+    }
+
+    /// Install a shared-pool-hydrated sync generator / async baseline entry into this VM.
+    pub fn install_hydrated_generator(&mut self, chunk_idx: usize, func: GenJitFn, num_regs: u16) {
+        if chunk_idx >= self.program.chunks.len() {
+            return;
+        }
+        let req = chunk_idx + 1;
+        if self.jit_gen_attempted.len() < req {
+            self.jit_gen_attempted.resize(req, false);
+        }
+        if self.jit_tiers.len() < self.program.chunks.len() {
+            self.jit_tiers
+                .resize(self.program.chunks.len(), JIT_TIER_NONE);
+        }
+        self.jit_gen_attempted[chunk_idx] = true;
+        self.set_jit_gen_entry(chunk_idx, (func, num_regs));
+        if chunk_idx < self.jit_tiers.len() {
+            self.jit_tiers[chunk_idx] = JIT_TIER_BASELINE;
+        }
     }
 
     fn lookup_global_ctor_proto(&self, ctor_name: &str) -> Option<u32> {
@@ -3015,6 +3373,15 @@ impl Vm {
         self.jit_gen_entries_len = self.jit_gen_raw_ptrs.len();
         self.array_shape_id = self.heap.array_root_shape;
         self.regexp_match_shape_id = self.heap.regexp_match_shape;
+        if let Some(ref jit) = self.jit {
+            let ptrs = jit.vm_ic_ptrs();
+            self.baseline_ic_bases_ptr = ptrs.baseline_ic_bases_ptr;
+            self.loop_ic_bases_ptr = ptrs.loop_ic_bases_ptr;
+            self.turbo_ic_bases_ptr = ptrs.turbo_ic_bases_ptr;
+            self.set_prop_stub_ptr = ptrs.set_prop_stub_ptr;
+            self.str_elem_stub_ptr = ptrs.str_elem_stub_ptr;
+            self.set_str_elem_stub_ptr = ptrs.set_str_elem_stub_ptr;
+        }
         self.poll_jit_gc_request();
     }
 
@@ -3259,6 +3626,7 @@ impl Vm {
             let elapsed_us = t0.elapsed().as_micros() as u64;
             self.jit_stats.compile_time_us += elapsed_us;
             self.jit = Some(backend);
+            self.sync_jit_ptrs();
             if chunk_idx < self.jit_tier_counters.len() {
                 self.jit_tier_counters[chunk_idx] = i32::MAX / 2;
             }
@@ -3309,6 +3677,7 @@ impl Vm {
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
+        self.sync_jit_ptrs();
         if chunk_idx < self.jit_tier_counters.len() {
             self.jit_tier_counters[chunk_idx] = i32::MAX / 2;
         }
@@ -9431,6 +9800,7 @@ impl Vm {
         let elapsed_us = t0.elapsed().as_micros() as u64;
         self.jit_stats.compile_time_us += elapsed_us;
         self.jit = Some(backend);
+        self.sync_jit_ptrs();
         match outcome {
             JitCompileOutcome::Compiled { func: jit_fn, tier } => {
                 for r in new_roots {
@@ -10512,7 +10882,12 @@ impl Vm {
             } else {
                 false
             };
+            let osr_roots = backend.take_last_jit_roots();
             self.jit = Some(backend);
+            self.sync_jit_ptrs();
+            for r in osr_roots {
+                self.push_jit_trace_root(r);
+            }
             let f = match compiled {
                 Some(f) => f,
                 None => {
@@ -17309,6 +17684,7 @@ impl Vm {
                 let compiled = backend.compile_chunk_generator(self, chunk_idx);
                 let dt_us = t0.elapsed().as_micros() as u64;
                 self.jit = Some(backend);
+                self.sync_jit_ptrs();
                 self.jit_stats.compile_time_us = self.jit_stats.compile_time_us.saturating_add(dt_us);
                 if let Some(e) = compiled {
                     self.set_jit_gen_entry(chunk_idx, e);
@@ -17774,6 +18150,7 @@ impl Vm {
                 let compiled = backend.compile_chunk_generator(self, chunk_idx);
                 let dt_us = t0.elapsed().as_micros() as u64;
                 self.jit = Some(backend);
+                self.sync_jit_ptrs();
                 self.jit_stats.compile_time_us = self.jit_stats.compile_time_us.saturating_add(dt_us);
                 if let Some(e) = compiled {
                     self.set_jit_gen_entry(chunk_idx, e);
@@ -24770,6 +25147,7 @@ pub struct BaseRuntimeImage {
     arr_iter_proto: u32,
     orig_arr_iter_next: Option<Value>,
     regexp_proto_clean_epoch: u64,
+    base_snapshot_fp: BundleSnapshotFp,
     orig_regexp_exec_oid: u32,
     orig_str_slice_oid: u32,
     orig_str_char_code_at_oid: u32,
@@ -25433,6 +25811,7 @@ impl Vm {
             orig_math_max_oid: self.orig_math_max_oid,
             clean_iterator_proto_shape: self.clean_iterator_proto_shape,
             clean_arr_iter_proto_shape: self.clean_arr_iter_proto_shape,
+            base_snapshot_fp: self.compute_bundle_snapshot_fp(),
         }
     }
 
@@ -25971,6 +26350,16 @@ impl Vm {
             jit_flushed_finally: Vec::new(),
             gc_unwind_prop_site: false,
             gc_unwind_reexec_pc: false,
+            str_iter_clean_cell: [0, u64::MAX, u64::MAX],
+            baseline_ic_bases_ptr: std::ptr::null(),
+            loop_ic_bases_ptr: std::ptr::null(),
+            turbo_ic_bases_ptr: std::ptr::null(),
+            set_prop_stub_ptr: std::ptr::null_mut(),
+            str_elem_stub_ptr: std::ptr::null_mut(),
+            set_str_elem_stub_ptr: std::ptr::null_mut(),
+            turbo_deopt_logs: FxHashMap::default(),
+            last_ckpt_fp: None,
+            base_snapshot_fp: Some(img.base_snapshot_fp),
         };
         vm.dirty_cards_ptr = vm.dirty_cards_buf.as_mut_ptr();
         vm.rebuild_fast_native_tags();
@@ -26043,6 +26432,45 @@ impl Vm {
         self.ckpt_id != 0 && self.heap.total_gc_runs != self.ckpt_base_gc_runs
     }
 
+    /// `true` iff this VM has an active checkpoint, zero prototypes have been mutated since that
+    /// capture or restore (`proto_epoch == ckpt_base_proto_epoch`), and zero pre-checkpoint
+    /// objects were newly promoted to prototype during the current request.
+    ///
+    /// Notice this stays `true` after a clean `restore_request_checkpoint` even if the restore
+    /// bumped `proto_epoch` (because every pre-checkpoint prototype object was restored bit-for-bit
+    /// to its checkpoint state and `ckpt_base_proto_epoch` was rebased to the new `proto_epoch`).
+    #[inline]
+    pub fn is_proto_clean_for_checkpoint(&self) -> bool {
+        self.ckpt_id != 0
+            && self.proto_epoch == self.ckpt_base_proto_epoch
+            && self.heap.ckpt_proto_journal.is_empty()
+    }
+
+    /// Durably mark a pre-checkpoint prototype object (and its prototype chain) with
+    /// `FLAG_IS_PROTO` during clean-checkpoint shared-JIT hydration, recording it in
+    /// `ckpt_promoted_protos` so future `restore_request_checkpoint` calls preserve the flag
+    /// without treating it as a dirty request-local promotion.
+    pub fn mark_checkpoint_proto_durable(&mut self, mut oid: u32) {
+        let wm = self.heap.ckpt_obj_wm;
+        let mut hops = 0usize;
+        while oid != INVALID_OBJ && (oid as usize) < wm && hops < 32 {
+            hops += 1;
+            let obj = &mut self.heap.objects[oid as usize];
+            if obj.kind == ObjKind::Proxy {
+                self.heap.has_proxy_proto = true;
+            }
+            if (obj.flags & FLAG_IS_PROTO) == 0 {
+                obj.flags |= FLAG_IS_PROTO;
+                self.heap.proto_oids.push(oid);
+                if !self.ckpt_promoted_protos.contains(&oid) {
+                    self.ckpt_promoted_protos.push(oid);
+                }
+            }
+            let shape_id = obj.shape;
+            oid = self.heap.shapes.get(shape_id).proto;
+        }
+    }
+
     /// Install cooperative `setTimeout` / `clearTimeout` globals (used by standalone `kodra-cli`
     /// outside `--sandbox` mode; NOT installed by `Vm::new()` so embedded/Convex sandboxes stay pure).
     pub fn install_cli_timers(&mut self) {
@@ -26099,6 +26527,7 @@ impl Vm {
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.rebase_checkpoint_tracking(id, self.heap.objects.len(), self.heap.strings.len());
         self.ckpt_chunks_len = self.ckpt_chunks_len.min(self.program.chunks.len());
+        self.last_ckpt_fp = Some(self.compute_bundle_snapshot_fp());
         let mut ckpt_accessors = self.heap.accessors.clone();
         if ckpt_accessors.capacity() > ckpt_accessors.len().saturating_mul(2).max(64) {
             ckpt_accessors.shrink_to_fit();
@@ -26305,6 +26734,9 @@ impl Vm {
             }
             if self.chunk_fast_gen.len() > n {
                 self.chunk_fast_gen.truncate(n);
+            }
+            if !self.turbo_deopt_logs.is_empty() {
+                self.turbo_deopt_logs.retain(|&c, _| (c as usize) < n);
             }
         }
 

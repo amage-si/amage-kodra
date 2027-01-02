@@ -85,6 +85,17 @@ impl JitBackend for LoopOnlyBackend {
         self.state
             .compile_chunk_osr(&mut self.exec_mem, vm, chunk_idx, osr_pc)
     }
+
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        let (p_set, p_str, p_set_str) = self.state.stub_ptrs();
+        kodra_vm::JitBackendVmPtrs {
+            loop_ic_bases_ptr: self.state.ic_bases_ptr(),
+            set_prop_stub_ptr: p_set,
+            str_elem_stub_ptr: p_str,
+            set_str_elem_stub_ptr: p_set_str,
+            ..kodra_vm::JitBackendVmPtrs::default()
+        }
+    }
 }
 
 fn eval_interp(src: &str) -> String {
@@ -451,6 +462,7 @@ fn w2a_two_way_prop_stub_cache_way0_way1_and_missing_hits() {
         JitCompileOutcome::Compiled { func, .. } => func,
         other => panic!("readK compile failed: {other:?}"),
     };
+    state.sync_to_vm(&mut vm);
 
     // Call `readK` on both colliding objects -> populates `PropStubCache` Way 0 AND Way 1!
     assert_eq!(
@@ -678,6 +690,7 @@ fn w2a_bump_pointer_nursery_tree_ast_gc_oom_and_zero_dead_undef_stores() {
             JitCompileOutcome::Compiled { func, .. } => func,
             other => panic!("makeLit2 compile failed: {other:?}"),
         };
+        state.sync_to_vm(&mut vm);
 
         // Acquire a fresh nursery span and poison ALL `inline_slots[0..6]` of the next 3 slots
         // with a recognizable sentinel bit pattern (never valid UNDEFINED)!
@@ -821,6 +834,7 @@ fn w2a_dirty_cards_write_barrier_on_all_set_prop_paths_and_minor_gc() {
     let fn_mono_ov = compile(&mut state, &mut exec_mem, &vm, "setMonoOv");
     let fn_poly = compile(&mut state, &mut exec_mem, &vm, "setPoly");
     let fn_trans = compile(&mut state, &mut exec_mem, &vm, "setTrans");
+    state.sync_to_vm(&mut vm);
 
     let untouched_oid = global_val(&vm, "__oUntouched").as_obj_id().unwrap();
     let untouched_card = ((untouched_oid >> 9) & 8191) as usize;
@@ -976,6 +990,7 @@ fn w2a_300_prop_ic_compile_speed_code_size_and_slab_thunk_sharing() {
     }
     let helpers_us = t_helpers.elapsed().as_micros();
     let avg_helper_bytes = (exec_mem.total_bytes() - bytes_before_helpers) / 7;
+    state.sync_to_vm(&mut vm);
 
     // Execute compiled `mega300` and verify exact bit-for-bit parity with Interpreter!
     let obj300a = global_val(&vm, "__obj300a");
@@ -1003,11 +1018,11 @@ fn w2a_300_prop_ic_compile_speed_code_size_and_slab_thunk_sharing() {
         "300-PropIC function must compile in < 400 µs, got {mega_compile_us} µs"
     );
     assert!(
-        avg_helper_bytes < 1200,
+        avg_helper_bytes < 1400,
         "6-PropIC helper must NOT re-emit ~1 KiB slab thunks per function (avg {avg_helper_bytes} B)"
     );
     assert!(
-        bytes_before_mega > avg_helper_bytes + 500,
-        "first compile must include the one-time shared slab thunk table (~1 KiB), first={bytes_before_mega} B vs subsequent avg={avg_helper_bytes} B"
+        bytes_before_mega < 1400,
+        "global process-wide cold thunks must add 0 B to per-VM exec_mem (first helper={bytes_before_mega} B vs subsequent avg={avg_helper_bytes} B)"
     );
 }

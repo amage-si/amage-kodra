@@ -33,6 +33,13 @@ impl JitBackend for BaselineOnlyJit {
         self.0.is_supported()
     }
 
+    fn vm_ic_ptrs(&self) -> kodra_vm::JitBackendVmPtrs {
+        kodra_vm::JitBackendVmPtrs {
+            baseline_ic_bases_ptr: self.0.ic_bases_ptr(),
+            ..Default::default()
+        }
+    }
+
     fn compile_chunk_baseline(&mut self, vm: &Vm, chunk_idx: usize) -> JitCompileOutcome {
         self.0.compile_chunk(vm, chunk_idx)
     }

@@ -4844,8 +4844,15 @@
         let needs_epoch = req.method_atom.is_some()
             || !req.depth2_this_calls.is_empty()
             || req.known_this_props.iter().any(|(_, k)| k.needs_proto_epoch());
-        if needs_epoch && vm.proto_epoch != req.expected_proto_epoch {
-            return false;
+        if needs_epoch {
+            let epoch_ok = if req.expected_proto_epoch == u64::MAX {
+                vm.is_proto_clean_for_checkpoint()
+            } else {
+                vm.proto_epoch == req.expected_proto_epoch
+            };
+            if !epoch_ok {
+                return false;
+            }
         }
         let Some(sh) = vm.heap.shapes.shapes.get(shape_id as usize) else {
             return false;
@@ -4955,8 +4962,15 @@
         } else if (hdr.kind as u8) >= (ObjKind::Proxy as u8) {
             return 0;
         }
-        if desc.has_proto_member && vm_ref.proto_epoch != desc.expected_proto_epoch {
-            return 0;
+        if desc.has_proto_member {
+            let epoch_ok = if desc.expected_proto_epoch == u64::MAX {
+                vm_ref.is_proto_clean_for_checkpoint()
+            } else {
+                vm_ref.proto_epoch == desc.expected_proto_epoch
+            };
+            if !epoch_ok {
+                return 0;
+            }
         }
         for &m in &desc.members {
             if !validate_shape_for_member(vm_ref, hdr.shape, m) {

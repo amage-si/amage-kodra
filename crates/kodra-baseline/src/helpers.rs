@@ -1642,6 +1642,7 @@ const _: () = assert!(std::mem::offset_of!(StrIterCleanCell, vm_id) == 0);
 const _: () = assert!(std::mem::offset_of!(StrIterCleanCell, ckpt_epoch) == 8);
 const _: () = assert!(std::mem::offset_of!(StrIterCleanCell, proto_epoch) == 16);
 
+#[allow(dead_code)]
 impl StrIterCleanCell {
     pub const EMPTY: Self = Self {
         vm_id: 0,
@@ -1870,54 +1871,63 @@ pub struct FusedYsCallOut {
 const _: () = assert!(std::mem::offset_of!(FusedYsCallOut, status_and_argc) == 0);
 const _: () = assert!(std::mem::offset_of!(FusedYsCallOut, cell_ptr) == 8);
 
-/// Open-addressed `str_id` hash table for O(1) interned-string `switch` dispatch in `kodra-baseline`.
-/// Guarded by `vm.heap.total_gc_runs == gc_gen` (which bumps on every GC AND every `RequestCheckpoint::restore`!).
-/// Each slot holds `(case_idx << 32) | sid` (`u64::MAX` = empty).
+/// Open-addressed `str_id` hash table header for O(1) interned-string `switch` dispatch in
+/// `kodra-baseline`. Guarded by `vm.heap.total_gc_runs == gc_gen` (which bumps on every GC AND
+/// every `RequestCheckpoint::restore`!).
+///
+/// The inline `[u64; mask + 1]` table immediately follows this 32-byte header inside the chunk's
+/// contiguous per-VM `ChunkIcSlab` (at byte offset `+32`, each slot `(case_idx << 32) | sid`,
+/// `u64::MAX` = empty). `const_indices_ptr` points into immutable chunk metadata that strictly
+/// outlives every VM slab.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct StrSwitchCell {
     pub gc_gen: u64,
-    pub table_ptr: *mut u64,
+    pub const_indices_ptr: *const u32,
     pub mask: u32,
     pub num_cases: u32,
     pub chunk_idx: u32,
     pub _pad: u32,
-    pub const_indices: Box<[u32]>,
-    pub table_buf: Box<[u64]>,
 }
 
+const _: () = assert!(std::mem::size_of::<StrSwitchCell>() == 32);
 const _: () = assert!(std::mem::offset_of!(StrSwitchCell, gc_gen) == 0);
-const _: () = assert!(std::mem::offset_of!(StrSwitchCell, table_ptr) == 8);
+const _: () = assert!(std::mem::offset_of!(StrSwitchCell, const_indices_ptr) == 8);
 const _: () = assert!(std::mem::offset_of!(StrSwitchCell, mask) == 16);
 
 impl StrSwitchCell {
-    pub fn new(chunk_idx: u32, const_indices: &[u32]) -> Self {
-        let n = const_indices.len();
-        let table_len = (n.saturating_mul(2)).next_power_of_two().clamp(8, 256);
-        let mut table_buf = vec![u64::MAX; table_len].into_boxed_slice();
-        let table_ptr = table_buf.as_mut_ptr();
+    pub fn table_len_for(num_cases: usize) -> usize {
+        (num_cases.saturating_mul(2)).next_power_of_two().clamp(8, 256)
+    }
+
+    pub fn new_header(chunk_idx: u32, const_indices_ptr: *const u32, num_cases: usize) -> Self {
+        let table_len = Self::table_len_for(num_cases);
         Self {
             gc_gen: u64::MAX,
-            table_ptr,
+            const_indices_ptr,
             mask: (table_len - 1) as u32,
-            num_cases: n as u32,
+            num_cases: num_cases as u32,
             chunk_idx,
             _pad: 0,
-            const_indices: const_indices.to_vec().into_boxed_slice(),
-            table_buf,
         }
     }
 }
 
-/// Lazy / post-GC initializer for `StrSwitchCell`.
+/// Lazy / post-GC initializer for inline-slab `StrSwitchCell`.
 #[cold]
 pub extern "C" fn baseline_str_switch_init(vm: *mut Vm, cell_ptr: *mut StrSwitchCell) {
     let vm_ref = unsafe { &mut *vm };
     let cell = unsafe { &mut *cell_ptr };
-    cell.table_buf.fill(u64::MAX);
-    cell.table_ptr = cell.table_buf.as_mut_ptr();
     let mask = cell.mask as usize;
+    let table_len = mask + 1;
+    let table_buf = unsafe {
+        std::slice::from_raw_parts_mut((cell_ptr as *mut u8).add(32) as *mut u64, table_len)
+    };
+    table_buf.fill(u64::MAX);
+    let const_indices =
+        unsafe { std::slice::from_raw_parts(cell.const_indices_ptr, cell.num_cases as usize) };
     let chunk_idx = cell.chunk_idx as usize;
-    for (case_idx, &ci) in cell.const_indices.iter().enumerate() {
+    for (case_idx, &ci) in const_indices.iter().enumerate() {
         let sid = {
             let Some(Constant::Str(s)) = vm_ref
                 .program
@@ -1932,8 +1942,8 @@ pub extern "C" fn baseline_str_switch_init(vm: *mut Vm, cell_ptr: *mut StrSwitch
         };
         let mut slot = ((sid.wrapping_mul(0x9E37_79B1)) >> 16) as usize & mask;
         loop {
-            if cell.table_buf[slot] == u64::MAX {
-                cell.table_buf[slot] = ((case_idx as u64) << 32) | (sid as u64);
+            if table_buf[slot] == u64::MAX {
+                table_buf[slot] = ((case_idx as u64) << 32) | (sid as u64);
                 break;
             }
             slot = (slot + 1) & mask;
